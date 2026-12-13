@@ -27,6 +27,12 @@ export interface StationDefinition {
   readonly visitLimit?: number;
 }
 
+/** One input a state machine declares (ADR-0012). */
+export interface InputDeclaration {
+  /** Whether a run must be started with a value for this input. */
+  readonly required: boolean;
+}
+
 /** A named set of stations and the transitions between them, picked to start a run. */
 export interface StateMachine {
   /** The machine's name, shown in progress updates. */
@@ -37,4 +43,6 @@ export interface StateMachine {
   readonly defaultVisitLimit: number;
   /** Every station, keyed by its name. */
   readonly stations: Readonly<Record<string, StationDefinition>>;
+  /** Every input a run of this machine takes, keyed by its name (ADR-0012). */
+  readonly inputs: Readonly<Record<string, InputDeclaration>>;
 }

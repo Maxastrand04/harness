@@ -14,8 +14,10 @@ import { answerRun, startRun } from "../engine/run.ts";
 import {
   HeadMovedError,
   NoHaltedRunError,
+  MissingInputError,
   RunInProgressError,
   UnknownRunnerError,
+  UnknownStationError,
 } from "../engine/errors.ts";
 
 // ---------------------------------------------------------------------------
@@ -109,13 +111,17 @@ function fakeRunners(script: Record<string, Step[]>): { runners: RunnerTable; ca
 type StationSpec = Partial<StationDefinition>;
 
 /** A machine whose first station is the start, every station on runner `fake` and model `m1`. */
-function machine(stations: Record<string, StationSpec>, defaultVisitLimit = 5): StateMachine {
+function machine(
+  stations: Record<string, StationSpec>,
+  defaultVisitLimit = 5,
+  inputs: StateMachine["inputs"] = {},
+): StateMachine {
   const names = Object.keys(stations);
   const full: Record<string, StationDefinition> = {};
   for (const name of names) {
     full[name] = { skill: `${name}-skill`, runner: "fake", model: "m1", next: {}, ...stations[name] };
   }
-  return { name: "test-machine", start: names[0] ?? "", defaultVisitLimit, stations: full };
+  return { name: "test-machine", start: names[0] ?? "", defaultVisitLimit, stations: full, inputs };
 }
 
 function start(m: StateMachine, host: FakeHost, runners: RunnerTable, inputs: Record<string, string> = {}) {
@@ -654,6 +660,41 @@ describe("starting a run is refused", () => {
     assert.equal(host.saves.length, 0);
   });
 
+  test("when a required input has no value", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [pass()] });
+    const m = machine({ plan: {} }, 5, { ticket: { required: true } });
+    await assert.rejects(start(m, host, runners, {}), MissingInputError);
+  });
+
+  test("before saving any snapshot, when a required input has no value", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [pass()] });
+    const m = machine({ plan: {} }, 5, { ticket: { required: true } });
+    await start(m, host, runners, {}).catch(() => {});
+    assert.equal(host.saves.length, 0);
+  });
+
+  test("when the start station is not in the machine", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [pass()] });
+    const m = { ...machine({ plan: {} }), start: "ghost" };
+    await assert.rejects(start(m, host, runners), UnknownStationError);
+  });
+
+  test("when a station's next names a station not in the machine", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [fail("red")] });
+    await assert.rejects(start(machine({ plan: { next: { fail: "ghost" } } }), host, runners), UnknownStationError);
+  });
+
+  test("before saving any snapshot, when a station is unknown", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [pass()] });
+    await start(machine({ plan: { next: { pass: "ghost" } } }), host, runners).catch(() => {});
+    assert.equal(host.saves.length, 0);
+  });
+
   test("when the branch has a halted run", async () => {
     const host = new FakeHost();
     const { runners } = fakeRunners({ fake: [halt("which db?"), pass()] });
@@ -667,6 +708,40 @@ describe("starting a run is refused", () => {
       fake: [() => assert.rejects(start(machine({ plan: {} }), host, runners), RunInProgressError).then(pass)],
     });
     await start(machine({ plan: {} }), host, runners);
+  });
+});
+
+describe("starting a run with declared inputs", () => {
+  test("is allowed without an optional input", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [pass()] });
+    const m = machine({ plan: {} }, 5, { notes: { required: false } });
+    const end = await start(m, host, runners, {});
+    assert.equal(end.outcome, "pass");
+  });
+});
+
+describe("a new session the runner cannot start", () => {
+  test("ends the run as a halt in that station", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [new Error("claude: command not found")] });
+    const end = await start(machine({ plan: {} }), host, runners);
+    assert.deepEqual([end.outcome, end.station], ["halt", "plan"]);
+  });
+
+  test("says in the halt that the station could not start", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [new Error("claude: command not found")] });
+    const end = await start(machine({ plan: {} }), host, runners);
+    assert.match(end.question ?? "", /claude: command not found/);
+  });
+
+  test("leaves the run ended, so a new run can start on the branch", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [new Error("claude: command not found"), pass()] });
+    await start(machine({ plan: {} }), host, runners);
+    const end = await start(machine({ plan: {} }), host, runners);
+    assert.equal(end.outcome, "pass");
   });
 });
 
