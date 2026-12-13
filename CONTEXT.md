@@ -41,7 +41,7 @@ How a station ended, one of `pass`, `fail` or `halt`, which picks the next trans
 _Avoid_: Result, status
 
 **Halt**:
-An outcome where the station stops to ask the user something, and the run resumes with their answer as added context.
+An outcome where the station stops to ask the user something, and the station's own runner session resumes with their answer.
 _Avoid_: Escalation, pause
 
 **Visit limit**:
@@ -52,9 +52,9 @@ _Avoid_: Retry count, max loops
 
 - A **Station** runs in exactly one **Runner** and is judged by zero or more **Validators**
 - A **State machine** has one or more **Stations**; a **Station** can appear in many **State machines**
-- Each **Outcome** of a **Station** maps to at most one next **Station** in a given **State machine**
+- A `pass` or `fail` **Outcome** of a **Station** maps to at most one next **Station** in a given **State machine**; a **Halt** maps to none, since the answer resumes the same **Station**
 - A **Host** runs many **Runs** over its life; a **Run** belongs to one **Host** and one **State machine**
-- A **Run** starts one **Runner** session per **Station** visit
+- A **Run** starts one **Runner** session per **Station** visit, except a visit that answers a **Halt**, which resumes the halted session
 - A **Validator** is named in a station definition and defined by the **State machine** or by the **Repo config** of the repo the run is in; the **Repo config**'s wins on a name clash
 - A **State machine** declares zero or more **Inputs**; a **Run** gets a value for every required one
 

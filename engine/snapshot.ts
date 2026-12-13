@@ -1,0 +1,54 @@
+import type { Outcome, StateMachine } from "./machine.ts";
+
+/** How far one station got in this run. `pending` means not yet entered. */
+export type StationState = "pending" | "running" | Outcome;
+
+/**
+ * Whether the run is moving, waiting for an answer, or over. A run ended by a
+ * visit limit is `ended`, not `halted`, since no answer can continue it.
+ */
+export type RunStatus = "running" | "halted" | "ended";
+
+/**
+ * Everything the engine needs to know where a run stands: a copy of the
+ * machine it started with, and its position in that machine. The engine saves
+ * one through the host at every transition (ADR-0007).
+ */
+export interface RunSnapshot {
+  /** The branch the run works on, and the key its snapshot is stored under. */
+  readonly branch: string;
+  /** The machine as it was when the run started. Later config edits do not reach it. */
+  readonly machine: StateMachine;
+  /** The inputs the run started with, put into every station's prompt. */
+  readonly inputs: Readonly<Record<string, string>>;
+  /** Whether the run is moving, waiting for an answer, or over. */
+  readonly status: RunStatus;
+  /** The station the run is in, or ended in. */
+  readonly current: string;
+  /** How far each station got, keyed by station name. */
+  readonly stations: Readonly<Record<string, StationState>>;
+  /** How many times the run has entered each station, keyed by station name. */
+  readonly visits: Readonly<Record<string, number>>;
+  /** The reason a failed station carried to the current one, if any. */
+  readonly carried: string | undefined;
+  /** Every answer the user gave, keyed by the station that asked, oldest first. */
+  readonly answers: Readonly<Record<string, readonly string[]>>;
+  /** The question waiting for an answer, while `status` is `halted` or the run ended in a halt. */
+  readonly question: string | undefined;
+  /** The outcome the run ended with, once `status` is `ended`. */
+  readonly outcome: Outcome | undefined;
+  /** The branch's head commit as the engine last saw it. */
+  readonly head: string;
+  /** The runner session of the current station, once the runner has reported one. */
+  readonly session: SessionRef | undefined;
+}
+
+/** A runner session and what it runs on, so a resume goes to the runner that owns it. */
+export interface SessionRef {
+  /** The session id the runner reported. */
+  readonly id: string;
+  /** The runner's name, a key in the runner table. */
+  readonly runner: string;
+  /** The model the session runs on. */
+  readonly model: string;
+}
