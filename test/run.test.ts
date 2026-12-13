@@ -23,7 +23,7 @@ import {
 // top level (PCR-0002).
 // ---------------------------------------------------------------------------
 
-const BRANCH = "4-engine";
+const BRANCH = "feature";
 
 class FakeHost implements Host {
   readonly snapshots = new Map<string, RunSnapshot>();
@@ -132,19 +132,19 @@ async function stored(host: FakeHost): Promise<RunSnapshot> {
   return snapshot;
 }
 
-// ---------------------------------------------------------------------------
-// Behaviour 1 and 2: starting a run
-// ---------------------------------------------------------------------------
-
 describe("starting a run", () => {
-  test("the first snapshot saved marks the start station as current and running", async () => {
+  test("the first snapshot saved names the start station as current", async () => {
     const host = new FakeHost();
     const { runners } = fakeRunners({ fake: [pass()] });
     await start(machine({ plan: {} }), host, runners);
-    const first = host.saves[0];
-    assert.ok(first);
-    assert.equal(first.current, "plan");
-    assert.equal(first.stations["plan"], "running");
+    assert.equal(host.saves[0]?.current, "plan");
+  });
+
+  test("the first snapshot saved marks the start station as running", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [pass()] });
+    await start(machine({ plan: {} }), host, runners);
+    assert.equal(host.saves[0]?.stations["plan"], "running");
   });
 
   test("the start station runs on its runner with its model", async () => {
@@ -161,12 +161,25 @@ describe("starting a run", () => {
     assert.match(calls[0]?.prompt ?? "", /architect-ticket/);
   });
 
-  test("the prompt holds every input value", async () => {
+  test("the prompt holds the first input's value", async () => {
     const host = new FakeHost();
     const { runners, calls } = fakeRunners({ fake: [pass()] });
     await start(machine({ plan: {} }), host, runners, { ticket: "#42", level: "medium" });
     assert.match(calls[0]?.prompt ?? "", /#42/);
+  });
+
+  test("the prompt holds a later input's value", async () => {
+    const host = new FakeHost();
+    const { runners, calls } = fakeRunners({ fake: [pass()] });
+    await start(machine({ plan: {} }), host, runners, { ticket: "#42", level: "medium" });
     assert.match(calls[0]?.prompt ?? "", /medium/);
+  });
+
+  test("the prompt has no inputs section when the run has no inputs", async () => {
+    const host = new FakeHost();
+    const { runners, calls } = fakeRunners({ fake: [pass()] });
+    await start(machine({ plan: {} }), host, runners);
+    assert.doesNotMatch(calls[0]?.prompt ?? "", /Inputs/);
   });
 
   test("the runner gets the station's allow-list additions", async () => {
@@ -190,11 +203,15 @@ describe("starting a run", () => {
     await start(machine({ plan: {} }), host, runners);
     assert.equal((await stored(host)).head, "abc123");
   });
-});
 
-// ---------------------------------------------------------------------------
-// Behaviour 3 and 4: transitions
-// ---------------------------------------------------------------------------
+  test("is allowed on a branch whose earlier run ended", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [pass(), pass()] });
+    await start(machine({ plan: {} }), host, runners);
+    const end = await start(machine({ plan: {} }), host, runners);
+    assert.equal(end.outcome, "pass");
+  });
+});
 
 describe("a pass", () => {
   test("moves the run to the station the pass transition names", async () => {
@@ -233,6 +250,14 @@ describe("a pass", () => {
     await start(machine({ plan: { next: { pass: "build" } }, build: {} }), host, runners);
     assert.equal(seen, "build");
   });
+
+  test("does not carry an earlier failure's reason past it", async () => {
+    const host = new FakeHost();
+    const { runners, calls } = fakeRunners({ fake: [fail("missing null check"), pass(), pass()] });
+    const m = machine({ review: { next: { fail: "fix" } }, fix: { next: { pass: "ship" } }, ship: {} });
+    await start(m, host, runners);
+    assert.doesNotMatch(calls[2]?.prompt ?? "", /missing null check/);
+  });
 });
 
 describe("a fail", () => {
@@ -251,10 +276,6 @@ describe("a fail", () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// Behaviour 5: halts
-// ---------------------------------------------------------------------------
-
 describe("a halt", () => {
   test("ends startRun with a halt naming the station and its question", async () => {
     const host = new FakeHost();
@@ -270,13 +291,25 @@ describe("a halt", () => {
     assert.equal(calls.length, 1);
   });
 
-  test("saves the snapshot as halted with the question", async () => {
+  test("saves the snapshot as halted", async () => {
     const host = new FakeHost();
     const { runners } = fakeRunners({ fake: [halt("which db?")] });
     await start(machine({ plan: {} }), host, runners);
-    const snapshot = await stored(host);
-    assert.equal(snapshot.status, "halted");
-    assert.equal(snapshot.question, "which db?");
+    assert.equal((await stored(host)).status, "halted");
+  });
+
+  test("saves the question in the snapshot", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [halt("which db?")] });
+    await start(machine({ plan: {} }), host, runners);
+    assert.equal((await stored(host)).question, "which db?");
+  });
+
+  test("asks with the reason when the station gave no question", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [{ result: "halt", reason: "no database set", question: undefined }] });
+    const end = await start(machine({ plan: {} }), host, runners);
+    assert.equal(end.question, "no database set");
   });
 
   test("sends the question in a progress update", async () => {
@@ -286,10 +319,6 @@ describe("a halt", () => {
     assert.equal(host.progress.at(-1)?.question, "which db?");
   });
 });
-
-// ---------------------------------------------------------------------------
-// Behaviour 6: answering a halt (ADR-0010)
-// ---------------------------------------------------------------------------
 
 describe("answering a halt", () => {
   test("resumes the halted station's session", async () => {
@@ -339,6 +368,22 @@ describe("answering a halt", () => {
     await answer("postgres", host, runners);
     const resume = calls.find((c) => c.kind === "resume");
     assert.deepEqual([resume?.runner, resume?.model, resume?.sessionId], ["strong", "m2", "strong-1"]);
+  });
+
+  test("resumes with the station's allow-list additions", async () => {
+    const host = new FakeHost();
+    const { runners, calls } = fakeRunners({ fake: [halt("which db?"), pass()] });
+    await start(machine({ plan: { allow: ["Bash(npm test)"] } }), host, runners);
+    await answer("postgres", host, runners);
+    assert.deepEqual(calls[1]?.allow, ["Bash(npm test)"]);
+  });
+
+  test("is refused while the run is still going", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({
+      fake: [() => assert.rejects(answer("postgres", host, runners), NoHaltedRunError).then(pass)],
+    });
+    await start(machine({ plan: {} }), host, runners);
   });
 
   test("is refused when the branch has no run", async () => {
@@ -420,6 +465,16 @@ describe("a resume the runner cannot continue", () => {
     assert.match(end.question ?? "", /fresh-session/);
   });
 
+  test("the halt carries what the resume rejected with when it is not an Error", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({
+      fake: [halt("which db?"), () => Promise.reject("session pruned")],
+    });
+    await start(machine({ plan: {} }), host, runners);
+    const end = await answer("postgres", host, runners);
+    assert.match(end.question ?? "", /session pruned/);
+  });
+
   test("leaves the run ended, so it takes no further answer", async () => {
     const host = new FakeHost();
     const { runners } = fakeRunners({ fake: [halt("which db?"), new Error("No conversation found")] });
@@ -428,10 +483,6 @@ describe("a resume the runner cannot continue", () => {
     assert.equal((await stored(host)).status, "ended");
   });
 });
-
-// ---------------------------------------------------------------------------
-// Behaviour 7: no transition
-// ---------------------------------------------------------------------------
 
 describe("an outcome with no transition", () => {
   test("ends the run with pass when a pass has nowhere to go", async () => {
@@ -504,6 +555,13 @@ describe("visit limits", () => {
     const { runners, calls } = fakeRunners({ fake: [fail("red"), fail("red"), fail("red")] });
     await start(machine({ implement: { visitLimit: 1, next: { fail: "implement" } } }, 3), host, runners);
     assert.equal(calls.length, 1);
+  });
+
+  test("a limit of zero ends the run before the station runs", async () => {
+    const host = new FakeHost();
+    const { runners, calls } = fakeRunners({ fake: [pass()] });
+    const end = await start(machine({ plan: { visitLimit: 0 } }), host, runners);
+    assert.deepEqual([end.outcome, calls.length], ["halt", 0]);
   });
 
   test("a run ended by a limit takes no answer", async () => {
@@ -591,7 +649,8 @@ describe("starting a run is refused", () => {
   test("before saving any snapshot, when a runner is unknown", async () => {
     const host = new FakeHost();
     const { runners } = fakeRunners({ fake: [pass()] });
-    await assert.rejects(start(machine({ plan: { runner: "ghost" } }), host, runners), UnknownRunnerError);
+    // The test above checks the error. This one only checks what reached the host.
+    await start(machine({ plan: { runner: "ghost" } }), host, runners).catch(() => {});
     assert.equal(host.saves.length, 0);
   });
 
@@ -601,21 +660,15 @@ describe("starting a run is refused", () => {
     await start(machine({ plan: {} }), host, runners);
     await assert.rejects(start(machine({ plan: {} }), host, runners), RunInProgressError);
   });
-});
 
-describe("starting a run", () => {
-  test("is allowed on a branch whose earlier run ended", async () => {
+  test("when the branch's run is still going", async () => {
     const host = new FakeHost();
-    const { runners } = fakeRunners({ fake: [pass(), pass()] });
+    const { runners } = fakeRunners({
+      fake: [() => assert.rejects(start(machine({ plan: {} }), host, runners), RunInProgressError).then(pass)],
+    });
     await start(machine({ plan: {} }), host, runners);
-    const end = await start(machine({ plan: {} }), host, runners);
-    assert.equal(end.outcome, "pass");
   });
 });
-
-// ---------------------------------------------------------------------------
-// Progress updates
-// ---------------------------------------------------------------------------
 
 describe("a progress update that fails to send", () => {
   test("does not stop the run", async () => {
