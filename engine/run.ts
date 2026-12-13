@@ -1,6 +1,8 @@
 import type { Host } from "../host/host.ts";
-import type { RunnerTable } from "../runner/runner.ts";
-import type { Outcome, StateMachine } from "./machine.ts";
+import type { Runner, RunnerTable, StationReport } from "../runner/runner.ts";
+import { HeadMovedError, NoHaltedRunError, RunInProgressError, UnknownRunnerError } from "./errors.ts";
+import type { Outcome, StateMachine, StationDefinition } from "./machine.ts";
+import type { RunSnapshot, SessionRef } from "./snapshot.ts";
 
 /** Where a run stopped moving, as `startRun` and `answerRun` report it. */
 export interface RunEnd {
@@ -49,7 +51,27 @@ export interface AnswerRunOptions {
  * @throws {RunInProgressError} The branch already has a run that has not ended.
  */
 export async function startRun(options: StartRunOptions): Promise<RunEnd> {
-  throw new Error("not implemented");
+  const { machine, branch, inputs, host, runners } = options;
+  requireRunners(machine, runners);
+  const earlier = await host.loadSnapshot(branch);
+  if (earlier !== undefined && earlier.status !== "ended") throw new RunInProgressError(branch);
+
+  const run: RunSnapshot = {
+    branch,
+    machine: structuredClone(machine),
+    inputs: { ...inputs },
+    status: "running",
+    current: machine.start,
+    stations: Object.fromEntries(Object.keys(machine.stations).map((name) => [name, "pending"])),
+    visits: {},
+    carried: undefined,
+    answers: {},
+    question: undefined,
+    outcome: undefined,
+    head: await host.headCommit(branch),
+    session: undefined,
+  };
+  return runStation(run, machine.start, host, runners);
 }
 
 /**
@@ -64,5 +86,160 @@ export async function startRun(options: StartRunOptions): Promise<RunEnd> {
  * @throws {UnknownRunnerError} A station's runner or rerun runner is not in the runner table.
  */
 export async function answerRun(options: AnswerRunOptions): Promise<RunEnd> {
-  throw new Error("not implemented");
+  const { branch, answer, host, runners } = options;
+  const run = await host.loadSnapshot(branch);
+  if (run?.status !== "halted" || run.session === undefined) throw new NoHaltedRunError(branch);
+  const head = await host.headCommit(branch);
+  if (head !== run.head) throw new HeadMovedError(branch, run.head, head);
+  requireRunners(run.machine, runners);
+
+  const name = run.current;
+  const session = run.session;
+  const answered: RunSnapshot = {
+    ...run,
+    answers: { ...run.answers, [name]: [...(run.answers[name] ?? []), answer] },
+    question: undefined,
+  };
+  if (atVisitLimit(answered, name)) return endAtVisitLimit(answered, name, host);
+
+  const resumed = enter(answered, name, session);
+  await record(resumed, host);
+  let report: StationReport;
+  try {
+    report = await runnerNamed(session.runner, host, runners).resume({
+      sessionId: session.id,
+      prompt: answer,
+      model: session.model,
+      allow: stationNamed(resumed.machine, name).allow ?? [],
+    });
+  } catch (error) {
+    const cause = error instanceof Error ? error.message : String(error);
+    return end(resumed, "halt", `Station "${name}" could not resume session "${session.id}": ${cause}`, host);
+  }
+  if (report.sessionId !== session.id) {
+    const question = `Station "${name}" asked to resume session "${session.id}" but the runner reported "${report.sessionId}"`;
+    return end(resumed, "halt", question, host);
+  }
+  return follow(resumed, report, session, host, runners);
+}
+
+/** Enter a station in a new runner session, and drive the run on from there. */
+async function runStation(run: RunSnapshot, name: string, host: Host, runners: RunnerTable): Promise<RunEnd> {
+  if (atVisitLimit(run, name)) return endAtVisitLimit(run, name, host);
+
+  const station = stationNamed(run.machine, name);
+  const rerun = run.stations[name] === "fail";
+  const runner = (rerun ? station.rerunRunner : undefined) ?? station.runner;
+  const model = (rerun ? station.rerunModel : undefined) ?? station.model;
+
+  const entered = enter(run, name, undefined);
+  await record(entered, host);
+  const report = await runnerNamed(runner, host, runners).run({
+    prompt: promptFor(station, entered),
+    model,
+    allow: station.allow ?? [],
+  });
+  return follow(entered, report, { id: report.sessionId, runner, model }, host, runners);
+}
+
+/** Take the current station's report to the next station, a halt, or the end of the run. */
+async function follow(
+  run: RunSnapshot,
+  report: StationReport,
+  session: SessionRef,
+  host: Host,
+  runners: RunnerTable,
+): Promise<RunEnd> {
+  const reported: RunSnapshot = {
+    ...run,
+    session,
+    head: await host.headCommit(run.branch),
+    stations: { ...run.stations, [run.current]: report.result },
+  };
+  if (report.result === "halt") {
+    const question = report.question ?? report.reason;
+    await record({ ...reported, status: "halted", question }, host);
+    return { outcome: "halt", station: run.current, question };
+  }
+
+  const next = stationNamed(run.machine, run.current).next[report.result];
+  if (next === undefined) return end(reported, report.result, undefined, host);
+  const carried = report.result === "fail" ? report.reason : undefined;
+  return runStation({ ...reported, carried }, next, host, runners);
+}
+
+/** The snapshot with a station current, running and counted as one more visit. */
+function enter(run: RunSnapshot, name: string, session: SessionRef | undefined): RunSnapshot {
+  return {
+    ...run,
+    status: "running",
+    current: name,
+    stations: { ...run.stations, [name]: "running" },
+    visits: { ...run.visits, [name]: (run.visits[name] ?? 0) + 1 },
+    session,
+  };
+}
+
+function visitLimit(machine: StateMachine, name: string): number {
+  return stationNamed(machine, name).visitLimit ?? machine.defaultVisitLimit;
+}
+
+function atVisitLimit(run: RunSnapshot, name: string): boolean {
+  return (run.visits[name] ?? 0) >= visitLimit(run.machine, name);
+}
+
+function endAtVisitLimit(run: RunSnapshot, name: string, host: Host): Promise<RunEnd> {
+  const stopped: RunSnapshot = {
+    ...run,
+    current: name,
+    stations: { ...run.stations, [name]: "halt" },
+    session: undefined,
+  };
+  const question = `Station "${name}" reached its visit limit of ${visitLimit(run.machine, name)}`;
+  return end(stopped, "halt", question, host);
+}
+
+/** End the run in its current station. It takes no further answer. */
+async function end(run: RunSnapshot, outcome: Outcome, question: string | undefined, host: Host): Promise<RunEnd> {
+  const stations = { ...run.stations, [run.current]: outcome };
+  await record({ ...run, status: "ended", stations, outcome, question }, host);
+  return { outcome, station: run.current, question };
+}
+
+/** Save a transition and show it. A progress update that fails does not stop the run. */
+async function record(run: RunSnapshot, host: Host): Promise<void> {
+  await host.saveSnapshot(run);
+  try {
+    await host.sendProgress(run);
+  } catch {
+    // The saved snapshot is the record. The update is only a view of it.
+  }
+}
+
+function promptFor(station: StationDefinition, run: RunSnapshot): string {
+  const parts = [`Run the ${station.skill} skill.`];
+  const inputs = Object.entries(run.inputs).map(([key, value]) => `- ${key}: ${value}`);
+  if (inputs.length > 0) parts.push(["Inputs:", ...inputs].join("\n"));
+  if (run.carried !== undefined) parts.push(`The previous station failed:\n${run.carried}`);
+  return parts.join("\n\n");
+}
+
+function stationNamed(machine: StateMachine, name: string): StationDefinition {
+  const station = machine.stations[name];
+  if (station === undefined) throw new Error(`State machine "${machine.name}" has no station "${name}"`);
+  return station;
+}
+
+function runnerNamed(name: string, host: Host, runners: RunnerTable): Runner {
+  const factory = runners[name];
+  if (factory === undefined) throw new UnknownRunnerError(name);
+  return factory(host);
+}
+
+function requireRunners(machine: StateMachine, runners: RunnerTable): void {
+  for (const station of Object.values(machine.stations)) {
+    for (const name of [station.runner, station.rerunRunner]) {
+      if (name !== undefined && !Object.hasOwn(runners, name)) throw new UnknownRunnerError(name);
+    }
+  }
 }

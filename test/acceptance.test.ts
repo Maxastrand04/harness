@@ -545,7 +545,7 @@ describe("re-entering a station", () => {
 
   test("after it passed, uses its own runner even when it has a rerun runner", async () => {
     const host = new FakeHost();
-    const { runners, calls } = fakeRunners({ fake: [pass(), fail("red"), pass()], strong: [pass()] });
+    const { runners, calls } = fakeRunners({ fake: [pass(), fail("red"), pass(), pass()], strong: [pass()] });
     const m = machine({
       build: { rerunRunner: "strong", next: { pass: "review" } },
       review: { next: { fail: "build" } },
