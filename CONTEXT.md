@@ -1,0 +1,63 @@
+# Harness
+
+An orchestrator that runs coding agents through a chosen sequence of stations, validates between them, and shows progress in a pane beside the chat.
+
+## Language
+
+**Station**:
+One step of a run: a skill run in a fresh agent session on a set runner and model.
+_Avoid_: Stage, step, leg
+
+**Runner**:
+An agent CLI a station runs in, such as Claude Code, Codex or OpenCode.
+_Avoid_: Harness, agent, provider
+
+**Host**:
+The program the engine runs inside, which gives it processes, storage and a place to show progress; the Claude Code mod is the first.
+_Avoid_: Front-end, client, pane (the pane is one part of a host)
+
+**Run**:
+One pass of a state machine on one branch, from its start station until it ends in done, stop or halt.
+_Avoid_: Job, execution, session (a session belongs to a runner)
+
+**Validator**:
+A named check the orchestrator runs after a station, either the PR's CI checks or a shell command that passes on exit 0.
+_Avoid_: Gate, test step
+
+**Repo config**:
+The `.harness/` folder inside a project repo, which defines that repo's validators.
+_Avoid_: Project settings, `.config`
+
+**State machine**:
+A named set of stations and the transitions between them, picked by the user to start a run.
+_Avoid_: Route, pipeline, workflow
+
+**Outcome**:
+How a station ended, one of `pass`, `fail` or `halt`, which picks the next transition.
+_Avoid_: Result, status
+
+**Halt**:
+An outcome where the station stops to ask the user something, and the run resumes with their answer as added context.
+_Avoid_: Escalation, pause
+
+**Visit limit**:
+The most times one run may enter a station, set in the state machine's config; passing it ends the run as a halt.
+_Avoid_: Retry count, max loops
+
+## Relationships
+
+- A **Station** runs in exactly one **Runner** and is judged by zero or more **Validators**
+- A **State machine** has one or more **Stations**; a **Station** can appear in many **State machines**
+- Each **Outcome** of a **Station** maps to at most one next **Station** in a given **State machine**
+- A **Host** runs many **Runs** over its life; a **Run** belongs to one **Host** and one **State machine**
+- A **Run** starts one **Runner** session per **Station** visit
+- A **Validator** is named in a station definition and defined in the **Repo config** of the repo the run is in
+
+## Example dialogue
+
+> **Dev:** "Does the implement **Station** know to run `pytest`?"
+> **Domain expert:** "No. It names the `tests` **Validator**. This repo's **Repo config** says `tests` means `pytest -x`, and another repo can say `npm test`."
+
+## Flagged ambiguities
+
+- "harness" meant both this whole project and the agent CLI a station runs in (Custom-skills ADR-0018). Resolved: the agent CLI is a **Runner**. "Harness" is only the project name.
