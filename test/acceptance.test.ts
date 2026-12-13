@@ -404,6 +404,22 @@ describe("a resume the runner cannot continue", () => {
     assert.deepEqual([end.outcome, end.station], ["halt", "plan"]);
   });
 
+  test("the halt for a resume that throws says the session could not resume", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [halt("which db?"), new Error("No conversation found")] });
+    await start(machine({ plan: {} }), host, runners);
+    const end = await answer("postgres", host, runners);
+    assert.match(end.question ?? "", /resume.*fake-1/);
+  });
+
+  test("the halt for a resume with a different session id says so", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [halt("which db?"), { ...pass(), sessionId: "fresh-session" }] });
+    await start(machine({ plan: { next: { pass: "build" } }, build: {} }), host, runners);
+    const end = await answer("postgres", host, runners);
+    assert.match(end.question ?? "", /fresh-session/);
+  });
+
   test("leaves the run ended, so it takes no further answer", async () => {
     const host = new FakeHost();
     const { runners } = fakeRunners({ fake: [halt("which db?"), new Error("No conversation found")] });
