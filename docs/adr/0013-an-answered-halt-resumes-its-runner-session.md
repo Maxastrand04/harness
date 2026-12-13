@@ -1,4 +1,4 @@
-# ADR-0010: An answered halt resumes the halted runner session
+# ADR-0013: An answered halt resumes the halted runner session
 
 **Decision:** When the user answers a halted station, the engine MUST resume that station's runner session by its id and send the answer into it, and MUST NOT start a fresh session for the station.
 
