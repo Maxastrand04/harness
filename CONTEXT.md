@@ -21,8 +21,12 @@ One pass of a state machine on one branch, from its start station until it ends 
 _Avoid_: Job, execution, session (a session belongs to a runner)
 
 **Validator**:
-A named check the orchestrator runs after a station, either the PR's CI checks or a shell command that passes on exit 0.
+A named check the orchestrator runs after a station, either the PR's CI checks or a shell command that passes on exit 0, defined by a state machine or by a repo's repo config.
 _Avoid_: Gate, test step
+
+**Input**:
+A named value a state machine declares and a run is started with, such as a ticket or an acceptance command, passed to every station's prompt.
+_Avoid_: Argument, parameter
 
 **Repo config**:
 The `.harness/` folder inside a project repo, which defines that repo's validators.
@@ -51,7 +55,8 @@ _Avoid_: Retry count, max loops
 - A `pass` or `fail` **Outcome** of a **Station** maps to at most one next **Station** in a given **State machine**; a **Halt** maps to none, since the answer resumes the same **Station**
 - A **Host** runs many **Runs** over its life; a **Run** belongs to one **Host** and one **State machine**
 - A **Run** starts one **Runner** session per **Station** visit
-- A **Validator** is named in a station definition and defined in the **Repo config** of the repo the run is in
+- A **Validator** is named in a station definition and defined by the **State machine** or by the **Repo config** of the repo the run is in; the **Repo config**'s wins on a name clash
+- A **State machine** declares zero or more **Inputs**; a **Run** gets a value for every required one
 
 ## Example dialogue
 
