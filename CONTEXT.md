@@ -48,7 +48,7 @@ _Avoid_: Retry count, max loops
 
 - A **Station** runs in exactly one **Runner** and is judged by zero or more **Validators**
 - A **State machine** has one or more **Stations**; a **Station** can appear in many **State machines**
-- Each **Outcome** of a **Station** maps to at most one next **Station** in a given **State machine**
+- A `pass` or `fail` **Outcome** of a **Station** maps to at most one next **Station** in a given **State machine**; a **Halt** maps to none, since the answer resumes the same **Station**
 - A **Host** runs many **Runs** over its life; a **Run** belongs to one **Host** and one **State machine**
 - A **Run** starts one **Runner** session per **Station** visit
 - A **Validator** is named in a station definition and defined in the **Repo config** of the repo the run is in
