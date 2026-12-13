@@ -1,6 +1,13 @@
 /** A station names a runner the runner table has no entry for. */
 export class UnknownRunnerError extends Error {
+  /** The runner name the table lacks. */
   readonly runner: string;
+
+  /**
+   * Build the error for a missing runner.
+   *
+   * @param runner The runner name the table lacks.
+   */
   constructor(runner: string) {
     super(`No runner named "${runner}" in the runner table`);
     this.name = "UnknownRunnerError";
@@ -10,7 +17,14 @@ export class UnknownRunnerError extends Error {
 
 /** The branch already has a run that has not ended. */
 export class RunInProgressError extends Error {
+  /** The branch whose run has not ended. */
   readonly branch: string;
+
+  /**
+   * Build the error for a branch that is still running or halted.
+   *
+   * @param branch The branch whose run has not ended.
+   */
   constructor(branch: string) {
     super(`Branch "${branch}" already has a run that has not ended`);
     this.name = "RunInProgressError";
@@ -20,7 +34,14 @@ export class RunInProgressError extends Error {
 
 /** The branch has no run waiting for an answer. */
 export class NoHaltedRunError extends Error {
+  /** The branch with no halted run. */
   readonly branch: string;
+
+  /**
+   * Build the error for a branch with nothing to answer.
+   *
+   * @param branch The branch with no halted run.
+   */
   constructor(branch: string) {
     super(`Branch "${branch}" has no run waiting for an answer`);
     this.name = "NoHaltedRunError";
@@ -30,9 +51,20 @@ export class NoHaltedRunError extends Error {
 
 /** The branch's head commit moved since the run last saw it (ADR-0007). */
 export class HeadMovedError extends Error {
+  /** The branch whose head moved. */
   readonly branch: string;
+  /** The head commit the snapshot holds. */
   readonly expected: string;
+  /** The head commit the branch has now. */
   readonly actual: string;
+
+  /**
+   * Build the error for a branch whose head no longer matches the snapshot.
+   *
+   * @param branch The branch whose head moved.
+   * @param expected The head commit the snapshot holds.
+   * @param actual The head commit the branch has now.
+   */
   constructor(branch: string, expected: string, actual: string) {
     super(`Branch "${branch}" head is ${actual}, but the run last saw ${expected}`);
     this.name = "HeadMovedError";

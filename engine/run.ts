@@ -40,6 +40,12 @@ export interface AnswerRunOptions {
   readonly runners: RunnerTable;
 }
 
+/** The host and runner table a run is driven through. */
+interface Wiring {
+  readonly host: Host;
+  readonly runners: RunnerTable;
+}
+
 /**
  * Start a run of a state machine on a branch, and drive it station by station
  * until it ends or halts. Saves a snapshot and sends a progress update at
@@ -71,7 +77,7 @@ export async function startRun(options: StartRunOptions): Promise<RunEnd> {
     head: await host.headCommit(branch),
     session: undefined,
   };
-  return runStation(run, machine.start, host, runners);
+  return runStation(run, machine.start, { host, runners });
 }
 
 /**
@@ -92,21 +98,29 @@ export async function answerRun(options: AnswerRunOptions): Promise<RunEnd> {
   const head = await host.headCommit(branch);
   if (head !== run.head) throw new HeadMovedError(branch, run.head, head);
   requireRunners(run.machine, runners);
+  return resumeStation(withAnswer(run, answer), run.session, answer, { host, runners });
+}
 
+/** The halted snapshot with the answer stored under the station that asked, and its question cleared. */
+function withAnswer(run: RunSnapshot, answer: string): RunSnapshot {
   const name = run.current;
-  const session = run.session;
-  const answered: RunSnapshot = {
+  return {
     ...run,
     answers: { ...run.answers, [name]: [...(run.answers[name] ?? []), answer] },
     question: undefined,
   };
-  if (atVisitLimit(answered, name)) return endAtVisitLimit(answered, name, host);
+}
 
-  const resumed = enter(answered, name, session);
-  await record(resumed, host);
+/** Re-enter the current station in its halted runner session with the answer, and drive the run on from there. */
+async function resumeStation(run: RunSnapshot, session: SessionRef, answer: string, wiring: Wiring): Promise<RunEnd> {
+  const name = run.current;
+  if (atVisitLimit(run, name)) return endAtVisitLimit(run, name, wiring.host);
+
+  const resumed = enter(run, name, session);
+  await record(resumed, wiring.host);
   let report: StationReport;
   try {
-    report = await runnerNamed(session.runner, host, runners).resume({
+    report = await runnerNamed(session.runner, wiring).resume({
       sessionId: session.id,
       prompt: answer,
       model: session.model,
@@ -114,18 +128,18 @@ export async function answerRun(options: AnswerRunOptions): Promise<RunEnd> {
     });
   } catch (error) {
     const cause = error instanceof Error ? error.message : String(error);
-    return end(resumed, "halt", `Station "${name}" could not resume session "${session.id}": ${cause}`, host);
+    return end(resumed, "halt", `Station "${name}" could not resume session "${session.id}": ${cause}`, wiring.host);
   }
   if (report.sessionId !== session.id) {
     const question = `Station "${name}" asked to resume session "${session.id}" but the runner reported "${report.sessionId}"`;
-    return end(resumed, "halt", question, host);
+    return end(resumed, "halt", question, wiring.host);
   }
-  return follow(resumed, report, session, host, runners);
+  return follow(resumed, report, session, wiring);
 }
 
 /** Enter a station in a new runner session, and drive the run on from there. */
-async function runStation(run: RunSnapshot, name: string, host: Host, runners: RunnerTable): Promise<RunEnd> {
-  if (atVisitLimit(run, name)) return endAtVisitLimit(run, name, host);
+async function runStation(run: RunSnapshot, name: string, wiring: Wiring): Promise<RunEnd> {
+  if (atVisitLimit(run, name)) return endAtVisitLimit(run, name, wiring.host);
 
   const station = stationNamed(run.machine, name);
   const rerun = run.stations[name] === "fail";
@@ -133,23 +147,18 @@ async function runStation(run: RunSnapshot, name: string, host: Host, runners: R
   const model = (rerun ? station.rerunModel : undefined) ?? station.model;
 
   const entered = enter(run, name, undefined);
-  await record(entered, host);
-  const report = await runnerNamed(runner, host, runners).run({
+  await record(entered, wiring.host);
+  const report = await runnerNamed(runner, wiring).run({
     prompt: promptFor(station, entered),
     model,
     allow: station.allow ?? [],
   });
-  return follow(entered, report, { id: report.sessionId, runner, model }, host, runners);
+  return follow(entered, report, { id: report.sessionId, runner, model }, wiring);
 }
 
 /** Take the current station's report to the next station, a halt, or the end of the run. */
-async function follow(
-  run: RunSnapshot,
-  report: StationReport,
-  session: SessionRef,
-  host: Host,
-  runners: RunnerTable,
-): Promise<RunEnd> {
+async function follow(run: RunSnapshot, report: StationReport, session: SessionRef, wiring: Wiring): Promise<RunEnd> {
+  const { host } = wiring;
   const reported: RunSnapshot = {
     ...run,
     session,
@@ -165,7 +174,7 @@ async function follow(
   const next = stationNamed(run.machine, run.current).next[report.result];
   if (next === undefined) return end(reported, report.result, undefined, host);
   const carried = report.result === "fail" ? report.reason : undefined;
-  return runStation({ ...reported, carried }, next, host, runners);
+  return runStation({ ...reported, carried }, next, wiring);
 }
 
 /** The snapshot with a station current, running and counted as one more visit. */
@@ -189,12 +198,7 @@ function atVisitLimit(run: RunSnapshot, name: string): boolean {
 }
 
 function endAtVisitLimit(run: RunSnapshot, name: string, host: Host): Promise<RunEnd> {
-  const stopped: RunSnapshot = {
-    ...run,
-    current: name,
-    stations: { ...run.stations, [name]: "halt" },
-    session: undefined,
-  };
+  const stopped: RunSnapshot = { ...run, current: name, session: undefined };
   const question = `Station "${name}" reached its visit limit of ${visitLimit(run.machine, name)}`;
   return end(stopped, "halt", question, host);
 }
@@ -206,14 +210,15 @@ async function end(run: RunSnapshot, outcome: Outcome, question: string | undefi
   return { outcome, station: run.current, question };
 }
 
-/** Save a transition and show it. A progress update that fails does not stop the run. */
+/**
+ * Save a transition and show it. A progress update that fails does not stop
+ * the run, since the saved snapshot is the record and the update only a view of it.
+ */
 async function record(run: RunSnapshot, host: Host): Promise<void> {
   await host.saveSnapshot(run);
   try {
     await host.sendProgress(run);
-  } catch {
-    // The saved snapshot is the record. The update is only a view of it.
-  }
+  } catch {}
 }
 
 function promptFor(station: StationDefinition, run: RunSnapshot): string {
@@ -230,10 +235,10 @@ function stationNamed(machine: StateMachine, name: string): StationDefinition {
   return station;
 }
 
-function runnerNamed(name: string, host: Host, runners: RunnerTable): Runner {
-  const factory = runners[name];
+function runnerNamed(name: string, wiring: Wiring): Runner {
+  const factory = wiring.runners[name];
   if (factory === undefined) throw new UnknownRunnerError(name);
-  return factory(host);
+  return factory(wiring.host);
 }
 
 function requireRunners(machine: StateMachine, runners: RunnerTable): void {
