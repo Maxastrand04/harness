@@ -28,6 +28,10 @@ _Avoid_: Gate, test step
 A named value a state machine declares and a run is started with, such as a ticket or an acceptance command, passed to every station's prompt.
 _Avoid_: Argument, parameter
 
+**Global config**:
+The one JSON file holding a user's runners, stations, state machines and host settings, at `~/.config/harness/config.json` unless `HARNESS_CONFIG` names another path.
+_Avoid_: User config, userConfig, settings
+
 **Repo config**:
 The `.harness/` folder inside a project repo, which defines that repo's validators.
 _Avoid_: Project settings, `.config`
@@ -57,6 +61,7 @@ _Avoid_: Retry count, max loops
 - A **Run** starts one **Runner** session per **Station** visit, except a visit that answers a **Halt**, which resumes the halted session
 - A **Validator** is named in a station definition and defined by the **State machine** or by the **Repo config** of the repo the run is in; the **Repo config**'s wins on a name clash
 - A **State machine** declares zero or more **Inputs**; a **Run** gets a value for every required one
+- A **Run** reads one **Global config** and the **Repo config** of the repo it runs in
 
 ## Example dialogue
 
