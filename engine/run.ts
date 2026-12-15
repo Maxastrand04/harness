@@ -8,6 +8,7 @@ import {
   UnknownInputError,
   UnknownRunnerError,
   UnknownStationError,
+  messageOf,
 } from "./errors.ts";
 import type { Outcome, StateMachine, StationDefinition } from "./machine.ts";
 import type { RunSnapshot, SessionRef } from "./snapshot.ts";
@@ -140,8 +141,8 @@ async function resumeStation(run: RunSnapshot, session: SessionRef, answer: stri
       allow: stationNamed(resumed.machine, name).allow ?? [],
     });
   } catch (error) {
-    const cause = error instanceof Error ? error.message : String(error);
-    return end(resumed, "halt", `Station "${name}" could not resume session "${session.id}": ${cause}`, wiring.host);
+    const question = `Station "${name}" could not resume session "${session.id}": ${messageOf(error)}`;
+    return end(resumed, "halt", question, wiring.host);
   }
   if (report.sessionId !== session.id) {
     const question = `Station "${name}" asked to resume session "${session.id}" but the runner reported "${report.sessionId}"`;
@@ -169,8 +170,8 @@ async function runStation(run: RunSnapshot, name: string, wiring: Wiring): Promi
       allow: station.allow ?? [],
     });
   } catch (error) {
-    const cause = error instanceof Error ? error.message : String(error);
-    return end(entered, "halt", `Station "${name}" could not start on runner "${runner}": ${cause}`, wiring.host);
+    const question = `Station "${name}" could not start on runner "${runner}": ${messageOf(error)}`;
+    return end(entered, "halt", question, wiring.host);
   }
   return follow(entered, report, { id: report.sessionId, runner, model }, wiring);
 }

@@ -1,7 +1,18 @@
 import { MissingFileError } from "../host/host.ts";
 import type { Host } from "../host/host.ts";
 import type { RunnerTable } from "../runner/runner.ts";
-import type { InputDeclaration, StateMachine, StationDefinition, ValidatorDefinition } from "./machine.ts";
+import { checkGlobal, checkRepo, escapePointer } from "./config-checks.ts";
+import type {
+  Check,
+  GlobalConfig,
+  MachineSource,
+  RepoConfig,
+  RunnerSource,
+  StationSource,
+  TransitionsSource,
+} from "./config-checks.ts";
+import { messageOf } from "./errors.ts";
+import type { StateMachine, StationDefinition, ValidatorDefinition } from "./machine.ts";
 
 /** One runner's settings from the global config's `runners` section (ADR-0002). */
 export interface RunnerSettings {
@@ -81,330 +92,232 @@ export interface LoadConfigOptions {
  */
 export async function loadConfig(options: LoadConfigOptions): Promise<LoadResult> {
   const { machine: machineName, repoRoot, host, runners } = options;
-  const problems: ConfigProblem[] = [];
+  const globalPath = await globalConfigPath(host);
+  const repoPath = `${withoutTrailingSlash(repoRoot)}/.harness/config.json`;
 
-  const override = await host.environmentVariable("HARNESS_CONFIG");
-  const globalPath =
-    override !== undefined && override !== ""
-      ? override
-      : `${(await host.homeFolder()).replace(/\/+$/, "")}/.config/harness/config.json`;
-  const repoPath = `${repoRoot.replace(/\/+$/, "")}/.harness/config.json`;
+  const globalFile = await readJson(host, globalPath, "required");
+  const repoFile = await readJson(host, repoPath, "optional");
+  const fileProblems = [
+    ...globalFile.problems,
+    ...repoFile.problems,
+    ...schemaProblems(globalPath, globalFile.value, checkGlobal),
+    ...schemaProblems(repoPath, repoFile.value, checkRepo),
+  ];
+  if (fileProblems.length > 0) return { ok: false, problems: fileProblems };
 
-  const global = await readJson(host, globalPath, true, problems);
-  const repo = await readJson(host, repoPath, false, problems);
+  const config = globalFile.value as GlobalConfig;
+  const repoConfig = (repoFile.value ?? {}) as RepoConfig;
+  const machine = ownValue(config.stateMachines, machineName);
+  if (machine === undefined) return { ok: false, problems: [unknownMachine(globalPath, machineName)] };
 
-  const globalFound = global.present ? checkGlobal(global.value, "") : [];
-  const repoFound = repo.present ? checkRepo(repo.value, "") : [];
-  for (const found of globalFound) problems.push({ kind: "schema", file: globalPath, ...found });
-  for (const found of repoFound) problems.push({ kind: "schema", file: repoPath, ...found });
-  if (problems.length > 0) return { ok: false, problems };
-
-  // Both files passed the schema checks, so these casts only name what was checked.
-  const config = global.value as GlobalConfig;
-  const repoConfig = (repo.present ? repo.value : {}) as RepoConfig;
-
-  const machine = Object.hasOwn(config.stateMachines, machineName) ? config.stateMachines[machineName] : undefined;
-  if (machine === undefined) {
-    problems.push({
-      kind: "unknown-machine",
-      file: globalPath,
-      pointer: `/stateMachines/${escapePointer(machineName)}`,
-      message: `The config defines no state machine named "${machineName}"`,
-    });
-    return { ok: false, problems };
-  }
-
-  const validators: Record<string, ValidatorDefinition> = Object.fromEntries([
-    ...Object.entries(machine.validators ?? {}),
-    ...Object.entries(repoConfig.validators ?? {}),
-  ]);
-  const at = `/stateMachines/${escapePointer(machineName)}`;
-
-  if (!Object.hasOwn(machine.stations, machine.start)) {
-    problems.push(unknownStation(globalPath, `${at}/start`, machine.start));
-  }
-  const stations: Record<string, StationDefinition> = {};
-  const checkedRunners = new Set<string>();
-  for (const [name, transitions] of Object.entries(machine.stations)) {
-    const stationAt = `/stations/${escapePointer(name)}`;
-    for (const outcome of ["pass", "fail"] as const) {
-      const target = transitions.next?.[outcome];
-      if (target !== undefined && !Object.hasOwn(machine.stations, target)) {
-        problems.push(unknownStation(globalPath, `${at}/stations/${escapePointer(name)}/next/${outcome}`, target));
-      }
-    }
-    const station = Object.hasOwn(config.stations, name) ? config.stations[name] : undefined;
-    if (station === undefined) {
-      problems.push(unknownStation(globalPath, `${at}/stations/${escapePointer(name)}`, name));
-      continue;
-    }
-
-    for (const key of ["runner", "rerunRunner"] as const) {
-      const runnerName = station[key];
-      if (runnerName === undefined) continue;
-      if (!Object.hasOwn(config.runners, runnerName)) {
-        problems.push({
-          kind: "unknown-runner",
-          file: globalPath,
-          pointer: `${stationAt}/${key}`,
-          message: `Station "${name}" names the runner "${runnerName}", which the runners section does not define`,
-        });
-      } else if (!checkedRunners.has(runnerName)) {
-        checkedRunners.add(runnerName);
-        const factory = Object.hasOwn(runners, runnerName) ? runners[runnerName] : undefined;
-        if (factory === undefined || !(await factory(host).installed())) {
-          problems.push({
-            kind: "runner-not-installed",
-            file: globalPath,
-            pointer: `${stationAt}/${key}`,
-            message: `The runner "${runnerName}", which station "${name}" uses, is not installed`,
-          });
-        }
-      }
-    }
-
-    (station.validators ?? []).forEach((validator, index) => {
-      if (!Object.hasOwn(validators, validator)) {
-        problems.push({
-          kind: "unknown-validator",
-          file: globalPath,
-          pointer: `${stationAt}/validators/${index}`,
-          message: `Station "${name}" names the validator "${validator}", which neither the state machine nor the repo config defines`,
-        });
-      }
-    });
-
-    stations[name] = {
-      skill: station.skill,
-      runner: station.runner,
-      model: station.model,
-      ...(station.rerunRunner !== undefined ? { rerunRunner: station.rerunRunner } : {}),
-      ...(station.rerunModel !== undefined ? { rerunModel: station.rerunModel } : {}),
-      ...(station.allow !== undefined ? { allow: station.allow } : {}),
-      ...(station.validators !== undefined ? { validators: station.validators } : {}),
-      next: { ...(transitions.next ?? {}) },
-      ...(transitions.visitLimit !== undefined ? { visitLimit: transitions.visitLimit } : {}),
-    };
-  }
-  if (problems.length > 0) return { ok: false, problems };
+  const validators = { ...machine.validators, ...repoConfig.validators };
+  const broken = await nameProblems({ machineName, machine, config, validators, host, runners });
+  if (broken.length > 0) return { ok: false, problems: broken.map((problem) => ({ ...problem, file: globalPath })) };
 
   return {
     ok: true,
     config: {
-      machine: {
-        name: machineName,
-        start: machine.start,
-        defaultVisitLimit: machine.defaultVisitLimit,
-        stations,
-        inputs: { ...(machine.inputs ?? {}) },
-        validators,
-      },
+      machine: buildMachine(machineName, machine, config.stations, validators),
       runners: Object.fromEntries(
-        Object.entries(config.runners).map(([name, settings]): [string, RunnerSettings] => [
-          name,
-          {
-            allow: settings.allow ?? [],
-            deny: settings.deny ?? [],
-            extraFolders: settings.extraFolders ?? [],
-            budget: settings.budget,
-          },
-        ]),
+        Object.entries(config.runners).map(([name, source]) => [name, runnerSettings(source)]),
       ),
-      keybindings: { ...(config.keybindings ?? {}) },
-      hosts: { ...(config.hosts ?? {}) },
+      keybindings: { ...config.keybindings },
+      hosts: { ...config.hosts },
     },
   };
 }
 
 // ---------------------------------------------------------------------------
-// The shapes the schema checks guarantee (see `config.schema.json`).
+// Finding and reading the files
 // ---------------------------------------------------------------------------
 
-interface GlobalConfig {
-  readonly runners: Record<string, Partial<Omit<RunnerSettings, "budget">> & { budget?: number }>;
-  readonly stations: Record<string, StationDefinitionSource>;
-  readonly stateMachines: Record<string, MachineSource>;
-  readonly keybindings?: Record<string, string>;
-  readonly hosts?: Record<string, unknown>;
+async function globalConfigPath(host: Host): Promise<string> {
+  const override = await host.environmentVariable("HARNESS_CONFIG");
+  if (override !== undefined && override !== "") return override;
+  return `${withoutTrailingSlash(await host.homeFolder())}/.config/harness/config.json`;
 }
 
-type StationDefinitionSource = Omit<StationDefinition, "next" | "visitLimit">;
-
-interface MachineSource {
-  readonly start: string;
-  readonly defaultVisitLimit: number;
-  readonly inputs?: Record<string, InputDeclaration>;
-  readonly validators?: Record<string, ValidatorDefinition>;
-  readonly stations: Record<string, { readonly next?: { readonly pass?: string; readonly fail?: string }; readonly visitLimit?: number }>;
+function withoutTrailingSlash(folder: string): string {
+  return folder.replace(/\/+$/, "");
 }
 
-interface RepoConfig {
-  readonly validators?: Record<string, ValidatorDefinition>;
+/** A config file's parsed value, `undefined` when there is none to check, and what went wrong reading it. */
+interface JsonFile {
+  readonly value: unknown;
+  readonly problems: readonly ConfigProblem[];
 }
 
-function unknownStation(file: string, pointer: string, name: string): ConfigProblem {
-  return { kind: "unknown-station", file, pointer, message: `No station named "${name}" in the state machine` };
-}
-
-// ---------------------------------------------------------------------------
-// Reading files
-// ---------------------------------------------------------------------------
-
-type Read = { readonly present: true; readonly value: unknown } | { readonly present: false; readonly value: undefined };
-
-/** Read and parse one config file, adding a problem when it is missing (if required) or not JSON. */
-async function readJson(host: Host, path: string, required: boolean, problems: ConfigProblem[]): Promise<Read> {
+/** Read and parse one config file. A missing file is a problem only when it is required. */
+async function readJson(host: Host, path: string, presence: "required" | "optional"): Promise<JsonFile> {
   let text: string;
   try {
     text = await host.readTextFile(path);
   } catch (error) {
     if (!(error instanceof MissingFileError)) throw error;
-    if (required) {
-      problems.push({ kind: "missing-file", file: path, pointer: "", message: `No config file at ${path}` });
-    }
-    return { present: false, value: undefined };
+    const missing = wholeFileProblem("missing-file", path, `No config file at ${path}`);
+    return { value: undefined, problems: presence === "required" ? [missing] : [] };
   }
   try {
-    return { present: true, value: JSON.parse(text) };
+    return { value: JSON.parse(text), problems: [] };
   } catch (error) {
-    const cause = error instanceof Error ? error.message : String(error);
-    problems.push({ kind: "invalid-json", file: path, pointer: "", message: `${path} is not valid JSON: ${cause}` });
-    return { present: false, value: undefined };
+    const invalid = wholeFileProblem("invalid-json", path, `${path} is not valid JSON: ${messageOf(error)}`);
+    return { value: undefined, problems: [invalid] };
   }
 }
 
+function wholeFileProblem(kind: ConfigProblemKind, file: string, message: string): ConfigProblem {
+  return { kind, file, pointer: "", message };
+}
+
+function schemaProblems(file: string, value: unknown, check: Check): ConfigProblem[] {
+  if (value === undefined) return [];
+  return check(value, "").map((finding) => ({ kind: "schema", file, ...finding }));
+}
+
 // ---------------------------------------------------------------------------
-// Schema checks, written by hand beside the schema files (ADR-0017).
+// Checking the names the requested machine uses, all in the global config
 // ---------------------------------------------------------------------------
 
-interface Found {
-  readonly pointer: string;
-  readonly message: string;
+type NameProblem = Omit<ConfigProblem, "file">;
+
+/** The requested machine, and everything its names are looked up in. */
+interface NameLookup {
+  readonly machineName: string;
+  readonly machine: MachineSource;
+  readonly config: GlobalConfig;
+  readonly validators: Readonly<Record<string, ValidatorDefinition>>;
+  readonly host: Host;
+  readonly runners: RunnerTable;
 }
 
-/** Checks one value found at a JSON Pointer and lists what is wrong with it. */
-type Check = (value: unknown, at: string) => Found[];
-
-function escapePointer(key: string): string {
-  return key.replaceAll("~", "~0").replaceAll("/", "~1");
-}
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function wrong(at: string, message: string): Found[] {
-  return [{ pointer: at, message }];
-}
-
-const text: Check = (value, at) =>
-  typeof value === "string" && value.length > 0 ? [] : wrong(at, "must be a non-empty string");
-
-const anyText: Check = (value, at) => (typeof value === "string" ? [] : wrong(at, "must be a string"));
-
-const positiveNumber: Check = (value, at) =>
-  typeof value === "number" && Number.isFinite(value) && value > 0 ? [] : wrong(at, "must be a number above 0");
-
-const visitLimit: Check = (value, at) =>
-  typeof value === "number" && Number.isInteger(value) && value >= 1 ? [] : wrong(at, "must be a whole number of at least 1");
-
-const flag: Check = (value, at) => (typeof value === "boolean" ? [] : wrong(at, "must be true or false"));
-
-const anything: Check = () => [];
-
-const names: Check = (value, at) => {
-  if (!Array.isArray(value)) return wrong(at, "must be a list of non-empty strings");
-  return value.flatMap((item, index) => text(item, `${at}/${index}`));
-};
-
-interface ObjectShape {
-  /** Keys that must be present. */
-  readonly required?: readonly string[];
-  /** The check for each known key. */
-  readonly props?: Readonly<Record<string, Check>>;
-  /** The check for every other key, or `false` when no other key is allowed. */
-  readonly extra: Check | false;
-  /** The fewest keys the object must hold. */
-  readonly minKeys?: number;
-}
-
-function object(shape: ObjectShape): Check {
-  return (value, at) => {
-    if (!isObject(value)) return wrong(at, "must be an object");
-    const found: Found[] = [];
-    for (const key of shape.required ?? []) {
-      if (!Object.hasOwn(value, key)) found.push(...wrong(at, `is missing the required key "${key}"`));
+async function nameProblems(lookup: NameLookup): Promise<NameProblem[]> {
+  const { machine, config, validators } = lookup;
+  const machineAt = machinePointer(lookup.machineName);
+  const problems: NameProblem[] = [];
+  if (!Object.hasOwn(machine.stations, machine.start)) {
+    problems.push(unknownStation(`${machineAt}/start`, machine.start));
+  }
+  const askedRunners = new Set<string>();
+  for (const [name, transitions] of Object.entries(machine.stations)) {
+    const entryAt = `${machineAt}/stations/${escapePointer(name)}`;
+    problems.push(...transitionProblems(transitions, machine, entryAt));
+    const station = ownValue(config.stations, name);
+    if (station === undefined) {
+      problems.push(unknownStation(entryAt, name));
+      continue;
     }
-    if (shape.minKeys !== undefined && Object.keys(value).length < shape.minKeys) {
-      found.push(...wrong(at, `must hold at least ${shape.minKeys} key`));
+    problems.push(...(await runnerProblems(name, station, lookup, askedRunners)));
+    problems.push(...validatorProblems(name, station, validators));
+  }
+  return problems;
+}
+
+function transitionProblems(transitions: TransitionsSource, machine: MachineSource, entryAt: string): NameProblem[] {
+  const problems: NameProblem[] = [];
+  for (const outcome of ["pass", "fail"] as const) {
+    const target = transitions.next?.[outcome];
+    if (target !== undefined && !Object.hasOwn(machine.stations, target)) {
+      problems.push(unknownStation(`${entryAt}/next/${outcome}`, target));
     }
-    for (const [key, item] of Object.entries(value)) {
-      const itemAt = `${at}/${escapePointer(key)}`;
-      const known = shape.props !== undefined && Object.hasOwn(shape.props, key) ? shape.props[key] : undefined;
-      if (known !== undefined) found.push(...known(item, itemAt));
-      else if (shape.extra === false) found.push(...wrong(itemAt, `is not a key this file accepts`));
-      else found.push(...shape.extra(item, itemAt));
+  }
+  return problems;
+}
+
+/** Check a station's runners, adding each one it asks to `askedRunners` so that no runner is asked or reported twice. */
+async function runnerProblems(
+  name: string,
+  station: StationSource,
+  lookup: NameLookup,
+  askedRunners: Set<string>,
+): Promise<NameProblem[]> {
+  const problems: NameProblem[] = [];
+  for (const key of ["runner", "rerunRunner"] as const) {
+    const runner = station[key];
+    if (runner === undefined) continue;
+    const pointer = `${stationPointer(name)}/${key}`;
+    if (!Object.hasOwn(lookup.config.runners, runner)) {
+      const message = `Station "${name}" names the runner "${runner}", which the runners section does not define`;
+      problems.push({ kind: "unknown-runner", pointer, message });
+    } else if (!askedRunners.has(runner)) {
+      askedRunners.add(runner);
+      if (await isInstalled(runner, lookup)) continue;
+      const message = `The runner "${runner}", which station "${name}" uses, is not installed`;
+      problems.push({ kind: "runner-not-installed", pointer, message });
     }
-    return found;
+  }
+  return problems;
+}
+
+async function isInstalled(runner: string, { runners, host }: NameLookup): Promise<boolean> {
+  const factory = ownValue(runners, runner);
+  return factory !== undefined && (await factory(host).installed());
+}
+
+function validatorProblems(
+  name: string,
+  station: StationSource,
+  validators: Readonly<Record<string, ValidatorDefinition>>,
+): NameProblem[] {
+  return (station.validators ?? []).flatMap((validator, index): NameProblem[] => {
+    if (Object.hasOwn(validators, validator)) return [];
+    const pointer = `${stationPointer(name)}/validators/${index}`;
+    const message = `Station "${name}" names the validator "${validator}", which neither the state machine nor the repo config defines`;
+    return [{ kind: "unknown-validator", pointer, message }];
+  });
+}
+
+function unknownMachine(file: string, name: string): ConfigProblem {
+  const message = `The config defines no state machine named "${name}"`;
+  return { kind: "unknown-machine", file, pointer: machinePointer(name), message };
+}
+
+function unknownStation(pointer: string, name: string): NameProblem {
+  return { kind: "unknown-station", pointer, message: `No station named "${name}" in the state machine` };
+}
+
+function machinePointer(name: string): string {
+  return `/stateMachines/${escapePointer(name)}`;
+}
+
+function stationPointer(name: string): string {
+  return `/stations/${escapePointer(name)}`;
+}
+
+/** The value under a key, or `undefined` when the record has no such key of its own. */
+function ownValue<T>(record: Readonly<Record<string, T>>, key: string): T | undefined {
+  return Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Building what the loader returns
+// ---------------------------------------------------------------------------
+
+function buildMachine(
+  name: string,
+  source: MachineSource,
+  stations: GlobalConfig["stations"],
+  validators: StateMachine["validators"],
+): StateMachine {
+  const built: Record<string, StationDefinition> = {};
+  for (const [stationName, transitions] of Object.entries(source.stations)) {
+    const station = ownValue(stations, stationName);
+    if (station !== undefined) built[stationName] = { ...station, next: {}, ...transitions };
+  }
+  return {
+    name,
+    start: source.start,
+    defaultVisitLimit: source.defaultVisitLimit,
+    stations: built,
+    inputs: { ...source.inputs },
+    validators,
   };
 }
 
-/** A validator is a shell command, or the PR's CI checks. */
-const validator: Check = (value, at) => {
-  if (isObject(value) && Object.hasOwn(value, "command")) {
-    return object({ props: { command: text }, extra: false })(value, at);
-  }
-  if (isObject(value) && Object.hasOwn(value, "ci")) {
-    const isTrue: Check = (item, itemAt) => (item === true ? [] : wrong(itemAt, "must be true"));
-    return object({ props: { ci: isTrue }, extra: false })(value, at);
-  }
-  return wrong(at, 'must be an object with either a "command" or "ci": true');
-};
-
-const runnerCheck = object({
-  props: { allow: names, deny: names, extraFolders: names, budget: positiveNumber },
-  extra: false,
-});
-
-const stationCheck = object({
-  required: ["skill", "runner", "model"],
-  props: { skill: text, runner: text, model: text, rerunRunner: text, rerunModel: text, allow: names, validators: names },
-  extra: false,
-});
-
-const transitionsCheck = object({
-  props: { next: object({ props: { pass: text, fail: text }, extra: false }), visitLimit },
-  extra: false,
-});
-
-const stateMachineCheck = object({
-  required: ["start", "defaultVisitLimit", "stations"],
-  props: {
-    start: text,
-    defaultVisitLimit: visitLimit,
-    inputs: object({ extra: object({ required: ["required"], props: { required: flag }, extra: false }) }),
-    validators: object({ extra: validator }),
-    stations: object({ minKeys: 1, extra: transitionsCheck }),
-  },
-  extra: false,
-});
-
-/** Check a value against `config.schema.json`. */
-const checkGlobal: Check = object({
-  required: ["runners", "stations", "stateMachines"],
-  props: {
-    $schema: anyText,
-    runners: object({ extra: runnerCheck }),
-    stations: object({ extra: stationCheck }),
-    stateMachines: object({ extra: stateMachineCheck }),
-    keybindings: object({ extra: anyText }),
-    hosts: object({ extra: anything }),
-  },
-  extra: false,
-});
-
-/** Check a value against `repo-config.schema.json`. */
-const checkRepo: Check = object({
-  props: { $schema: anyText, validators: object({ extra: validator }) },
-  extra: false,
-});
+function runnerSettings(source: RunnerSource): RunnerSettings {
+  return {
+    allow: source.allow ?? [],
+    deny: source.deny ?? [],
+    extraFolders: source.extraFolders ?? [],
+    budget: source.budget,
+  };
+}
