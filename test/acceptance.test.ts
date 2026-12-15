@@ -235,6 +235,12 @@ describe("building the requested state machine", () => {
     assert.equal(loaded(await load()).machine.stations["refactor"]?.model, "sonnet");
   });
 
+  test("a station gets its rerun runner from the global stations section", async () => {
+    const config = globalConfig();
+    config["stations"].implement.rerunRunner = "codex";
+    assert.equal(loaded(await load({ global: config })).machine.stations["implement"]?.rerunRunner, "codex");
+  });
+
   test("a station gets its rerun model from the global stations section", async () => {
     assert.equal(loaded(await load()).machine.stations["implement"]?.rerunModel, "opus-big");
   });
@@ -472,6 +478,13 @@ describe("a state machine that names what does not exist", () => {
     assert.deepEqual(kinds(await load({ global: config })), ["unknown-validator"]);
   });
 
+  test("a station naming a validator only the repo config defines loads", async () => {
+    const config = globalConfig();
+    config["stations"].refactor.validators = ["lint"];
+    const result = await load({ global: config, repo: { validators: { lint: { command: "npm run lint" } } } });
+    assert.deepEqual(loaded(result).machine.stations["refactor"]?.validators, ["lint"]);
+  });
+
   test("a refused validator points at the station's validator entry", async () => {
     const config = globalConfig();
     config["stations"].refactor.validators = ["tests", "lint"];
@@ -539,6 +552,11 @@ describe("checking a run's inputs", () => {
   test("a run missing a required input the loaded machine declares is refused", async () => {
     const { run } = await startLoaded({});
     await assert.rejects(run, MissingInputError);
+  });
+
+  test("the refusal of a missing required input names the input", async () => {
+    const { run } = await startLoaded({});
+    await assert.rejects(run, (error: unknown) => error instanceof MissingInputError && error.input === "ticket");
   });
 
   test("a run with an input the machine does not declare is refused", async () => {
