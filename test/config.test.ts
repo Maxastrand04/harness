@@ -8,7 +8,6 @@ import type { Runner, RunnerTable, StationReport } from "../runner/runner.ts";
 import { loadConfig } from "../engine/config.ts";
 import type { ConfigProblem, LoadResult, LoadedConfig } from "../engine/config.ts";
 import { startRun } from "../engine/run.ts";
-import { MissingInputError, UnknownInputError } from "../engine/errors.ts";
 
 // ---------------------------------------------------------------------------
 // Fakes (PCR-0003). State lives in values each test builds, never at module
@@ -121,6 +120,7 @@ interface Setup {
   readonly installed?: Record<string, boolean>;
   readonly machine?: string;
   readonly at?: string;
+  readonly repoRoot?: string;
 }
 
 /** Write the files into a fake host and load the config. */
@@ -133,7 +133,7 @@ async function load(setup: Setup = {}): Promise<LoadResult> {
   }
   for (const [name, value] of Object.entries(setup.env ?? {})) host.env.set(name, value);
   const { runners } = fakeRunners(setup.installed ?? { claude: true, codex: true });
-  return loadConfig({ machine: setup.machine ?? "medium", repoRoot: REPO, host, runners });
+  return loadConfig({ machine: setup.machine ?? "medium", repoRoot: setup.repoRoot ?? REPO, host, runners });
 }
 
 function loaded(result: LoadResult): LoadedConfig {
@@ -155,7 +155,7 @@ function pointers(result: LoadResult): string[] {
 }
 
 // ---------------------------------------------------------------------------
-// Behaviour 1: finding and reading the files
+// Finding and reading the files
 // ---------------------------------------------------------------------------
 
 describe("finding the global config", () => {
@@ -179,8 +179,24 @@ describe("finding the global config", () => {
     assert.equal(loaded(result).machine.start, "implement");
   });
 
+  test("an empty HARNESS_CONFIG falls back to the default path", async () => {
+    const result = await load({ env: { HARNESS_CONFIG: "" } });
+    assert.equal(loaded(result).machine.start, "implement");
+  });
+
   test("a repo with no repo config loads", async () => {
     const result = await load();
+    assert.ok(result.ok);
+  });
+
+  test("a repo root written with a trailing slash still finds the repo config", async () => {
+    const config = globalConfig();
+    config["stations"].refactor.validators = ["lint"];
+    const result = await load({
+      global: config,
+      repo: { validators: { lint: { command: "npm run lint" } } },
+      repoRoot: `${REPO}/`,
+    });
     assert.ok(result.ok);
   });
 });
@@ -203,7 +219,7 @@ describe("a missing global config", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Behaviour 2: building the requested machine
+// Building the requested machine
 // ---------------------------------------------------------------------------
 
 describe("building the requested state machine", () => {
@@ -316,9 +332,16 @@ describe("the sections the host reads", () => {
     assert.equal(loaded(await load()).runners["claude"]?.budget, 5);
   });
 
-  test("a runner that sets no lists gets empty ones", async () => {
-    const codex = loaded(await load()).runners["codex"];
-    assert.deepEqual([codex?.allow, codex?.deny, codex?.extraFolders], [[], [], []]);
+  test("a runner that sets no allow list gets an empty one", async () => {
+    assert.deepEqual(loaded(await load()).runners["codex"]?.allow, []);
+  });
+
+  test("a runner that sets no deny list gets an empty one", async () => {
+    assert.deepEqual(loaded(await load()).runners["codex"]?.deny, []);
+  });
+
+  test("a runner that sets no extra folders gets an empty list", async () => {
+    assert.deepEqual(loaded(await load()).runners["codex"]?.extraFolders, []);
   });
 
   test("a runner that sets no budget has none", async () => {
@@ -389,6 +412,11 @@ describe("a config that breaks the schema", () => {
     assert.deepEqual(kinds(await load({ global: config })), ["schema"]);
   });
 
+  test("a $schema key is not an unknown key", async () => {
+    const result = await load({ global: { ...globalConfig(), $schema: "./config.schema.json" } });
+    assert.ok(result.ok);
+  });
+
   test("a config missing a required section is a schema problem", async () => {
     const config = globalConfig();
     delete config["stations"];
@@ -439,6 +467,10 @@ describe("a config that breaks the schema", () => {
 describe("a state machine that names what does not exist", () => {
   test("a requested machine the config does not define is refused", async () => {
     assert.deepEqual(kinds(await load({ machine: "huge" })), ["unknown-machine"]);
+  });
+
+  test("a requested machine named like an inherited object property is refused", async () => {
+    assert.deepEqual(kinds(await load({ machine: "constructor" })), ["unknown-machine"]);
   });
 
   test("a transition naming a station the machine does not list is refused", async () => {
@@ -533,51 +565,5 @@ describe("a runner that is not installed", () => {
   test("a runner only another machine uses need not be installed", async () => {
     const result = await load({ installed: { claude: true, codex: false } });
     assert.ok(result.ok);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Behaviour 3: the run's inputs against the machine's declared inputs
-// ---------------------------------------------------------------------------
-
-describe("checking a run's inputs", () => {
-  async function startLoaded(inputs: Record<string, string>): Promise<{ run: Promise<unknown>; models: string[] }> {
-    const host = new FakeHost();
-    host.files.set(DEFAULT_PATH, JSON.stringify(globalConfig()));
-    const { runners, models } = fakeRunners({ claude: true, codex: true });
-    const machine = loaded(await loadConfig({ machine: "medium", repoRoot: REPO, host, runners })).machine;
-    return { run: startRun({ machine, branch: "b", inputs, host, runners }), models };
-  }
-
-  test("a run missing a required input the loaded machine declares is refused", async () => {
-    const { run } = await startLoaded({});
-    await assert.rejects(run, MissingInputError);
-  });
-
-  test("the refusal of a missing required input names the input", async () => {
-    const { run } = await startLoaded({});
-    await assert.rejects(run, (error: unknown) => error instanceof MissingInputError && error.input === "ticket");
-  });
-
-  test("a run with an input the machine does not declare is refused", async () => {
-    const { run } = await startLoaded({ ticket: "#5", colour: "red" });
-    await assert.rejects(run, UnknownInputError);
-  });
-
-  test("the refusal of an undeclared input names the input", async () => {
-    const { run } = await startLoaded({ ticket: "#5", colour: "red" });
-    await assert.rejects(run, (error: unknown) => error instanceof UnknownInputError && error.input === "colour");
-  });
-
-  test("a run with an undeclared input starts no station", async () => {
-    const { run, models } = await startLoaded({ ticket: "#5", colour: "red" });
-    await run.catch(() => {});
-    assert.deepEqual(models, []);
-  });
-
-  test("a run without an optional input starts its first station", async () => {
-    const { run, models } = await startLoaded({ ticket: "#5" });
-    await run;
-    assert.deepEqual(models, ["opus", "sonnet"]);
   });
 });

@@ -16,6 +16,7 @@ import {
   NoHaltedRunError,
   MissingInputError,
   RunInProgressError,
+  UnknownInputError,
   UnknownRunnerError,
   UnknownStationError,
 } from "../engine/errors.ts";
@@ -684,6 +685,38 @@ describe("starting a run is refused", () => {
     await assert.rejects(start(m, host, runners, {}), MissingInputError);
   });
 
+  test("the refusal of a missing required input names the input", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [pass()] });
+    const m = machine({ plan: {} }, 5, { ticket: { required: true } });
+    await assert.rejects(start(m, host, runners, {}), (error: unknown) => error instanceof MissingInputError && error.input === "ticket");
+  });
+
+  test("when the run has an input the machine does not declare", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [pass()] });
+    const m = machine({ plan: {} }, 5, { ticket: { required: true } });
+    await assert.rejects(start(m, host, runners, { ticket: "#5", colour: "red" }), UnknownInputError);
+  });
+
+  test("the refusal of an undeclared input names the input", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [pass()] });
+    const m = machine({ plan: {} }, 5, { ticket: { required: true } });
+    await assert.rejects(
+      start(m, host, runners, { ticket: "#5", colour: "red" }),
+      (error: unknown) => error instanceof UnknownInputError && error.input === "colour",
+    );
+  });
+
+  test("a run with an undeclared input starts no station", async () => {
+    const host = new FakeHost();
+    const { runners, calls } = fakeRunners({ fake: [pass()] });
+    const m = machine({ plan: {} }, 5, { ticket: { required: true } });
+    await start(m, host, runners, { ticket: "#5", colour: "red" }).catch(() => {});
+    assert.equal(calls.length, 0);
+  });
+
   test("before saving any snapshot, when a required input has no value", async () => {
     const host = new FakeHost();
     const { runners } = fakeRunners({ fake: [pass()] });
@@ -735,6 +768,14 @@ describe("starting a run with declared inputs", () => {
     const m = machine({ plan: {} }, 5, { notes: { required: false } });
     const end = await start(m, host, runners, {});
     assert.equal(end.outcome, "pass");
+  });
+
+  test("a run without an optional input starts its first station", async () => {
+    const host = new FakeHost();
+    const { runners, calls } = fakeRunners({ fake: [pass()] });
+    const m = machine({ plan: {} }, 5, { ticket: { required: true }, notes: { required: false } });
+    await start(m, host, runners, { ticket: "#5" });
+    assert.equal(calls[0]?.kind, "run");
   });
 });
 
