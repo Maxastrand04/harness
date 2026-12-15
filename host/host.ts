@@ -11,8 +11,9 @@ export class MissingFileError extends Error {
    * @param path The path no file exists at.
    */
   constructor(path: string) {
-    super();
-    throw new Error("not implemented");
+    super(`No file at "${path}"`);
+    this.name = "MissingFileError";
+    this.path = path;
   }
 }
 

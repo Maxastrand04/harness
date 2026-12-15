@@ -5,6 +5,7 @@ import {
   MissingInputError,
   NoHaltedRunError,
   RunInProgressError,
+  UnknownInputError,
   UnknownRunnerError,
   UnknownStationError,
 } from "./errors.ts";
@@ -280,5 +281,8 @@ function requireStations(machine: StateMachine): void {
 function requireInputs(machine: StateMachine, inputs: Readonly<Record<string, string>>): void {
   for (const [name, declaration] of Object.entries(machine.inputs)) {
     if (declaration.required && !Object.hasOwn(inputs, name)) throw new MissingInputError(name);
+  }
+  for (const name of Object.keys(inputs)) {
+    if (!Object.hasOwn(machine.inputs, name)) throw new UnknownInputError(name);
   }
 }

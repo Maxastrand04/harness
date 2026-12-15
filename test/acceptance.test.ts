@@ -560,6 +560,6 @@ describe("checking a run's inputs", () => {
   test("a run without an optional input starts its first station", async () => {
     const { run, models } = await startLoaded({ ticket: "#5" });
     await run;
-    assert.deepEqual(models, ["opus"]);
+    assert.deepEqual(models, ["opus", "sonnet"]);
   });
 });

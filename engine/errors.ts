@@ -102,8 +102,9 @@ export class UnknownInputError extends Error {
    * @param input The input the machine does not declare.
    */
   constructor(input: string) {
-    super();
-    throw new Error("not implemented");
+    super(`The state machine declares no input named "${input}"`);
+    this.name = "UnknownInputError";
+    this.input = input;
   }
 }
 
