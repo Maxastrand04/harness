@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Maxastrand04/harness/engine/repo-config.schema.json",
+  "title": "Harness repo config",
+  "description": "A repo's `.harness/config.json`: validators specific to this repo, which win over a state machine's on a name clash (ADR-0010).",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "type": "string" },
+    "validators": {
+      "type": "object",
+      "additionalProperties": { "$ref": "config.schema.json#/$defs/validator" }
+    }
+  }
+}

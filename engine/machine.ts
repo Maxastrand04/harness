@@ -18,6 +18,8 @@ export interface StationDefinition {
   readonly rerunModel?: string;
   /** Allow-list entries this station adds to its runner's own list (ADR-0002). */
   readonly allow?: readonly string[];
+  /** The validators that judge this station, in the order they run. Each is a key in the machine's `validators`. */
+  readonly validators?: readonly string[];
   /**
    * The station each outcome moves to. An outcome with no entry ends the run
    * with that outcome. A halt never moves: the run stops and waits for an answer.
@@ -26,6 +28,12 @@ export interface StationDefinition {
   /** The most times one run may enter this station. Defaults to the machine's `defaultVisitLimit`. */
   readonly visitLimit?: number;
 }
+
+/**
+ * A named check run after a station: a shell command that passes on exit 0,
+ * or the PR's CI checks (ADR-0009).
+ */
+export type ValidatorDefinition = { readonly command: string } | { readonly ci: true };
 
 /** One input a state machine declares (ADR-0012). */
 export interface InputDeclaration {
@@ -45,4 +53,9 @@ export interface StateMachine {
   readonly stations: Readonly<Record<string, StationDefinition>>;
   /** Every input a run of this machine takes, keyed by its name (ADR-0012). */
   readonly inputs: Readonly<Record<string, InputDeclaration>>;
+  /**
+   * Every validator a station of this machine may name, keyed by its name: the
+   * machine's own, with the repo config's winning on a name clash (ADR-0010).
+   */
+  readonly validators: Readonly<Record<string, ValidatorDefinition>>;
 }

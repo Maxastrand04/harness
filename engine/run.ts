@@ -63,6 +63,7 @@ interface Wiring {
  * @throws {UnknownRunnerError} A station's runner or rerun runner is not in the runner table.
  * @throws {RunInProgressError} The branch already has a run that has not ended.
  * @throws {MissingInputError} A required input the machine declares has no value.
+ * @throws {UnknownInputError} An input has a value but the machine does not declare it.
  * @throws {UnknownStationError} The machine's `start` or a station's `next` names a station it does not define.
  */
 export async function startRun(options: StartRunOptions): Promise<RunEnd> {

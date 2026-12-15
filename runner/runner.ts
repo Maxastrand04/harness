@@ -56,6 +56,15 @@ export interface Runner {
    * @throws {Error} The session cannot be continued, such as an unknown or pruned id.
    */
   resume(request: ResumeRequest): Promise<StationReport>;
+
+  /**
+   * Check whether this runner's CLI is on this machine, such as by looking for
+   * its command. The config loader calls it for every runner a state machine
+   * names, before the run starts (ADR-0016).
+   *
+   * @returns `true` when a station on this runner can start.
+   */
+  installed(): Promise<boolean>;
 }
 
 /** Builds a runner on the host the engine runs in, so the runner can start its CLI. */
