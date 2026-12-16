@@ -1,4 +1,5 @@
 import type { Host, HostProcess } from "../host/host.ts";
+import { UnknownValidatorError } from "./errors/unknown-validator.ts";
 import type { StateMachine, ValidatorDefinition } from "./machine.ts";
 
 /** One minute, in milliseconds. */
@@ -67,13 +68,15 @@ interface NamedValidator {
  * @param machine The machine that defines the station and its validators.
  * @param station The station's name, a key in the machine's `stations`.
  * @returns Each validator's name and definition, in the order they run.
+ * @throws {UnknownValidatorError} The station names a validator the machine does not define.
  */
 export function validatorsOf(machine: StateMachine, station: string): NamedValidator[] {
   const definition = machine.stations[station];
   if (definition === undefined || definition.onValidatorFail === "yolo") return [];
-  return (definition.validators ?? []).flatMap((name) => {
+  return (definition.validators ?? []).map((name) => {
     const found = machine.validators[name];
-    return found === undefined ? [] : [{ name, definition: found }];
+    if (found === undefined) throw new UnknownValidatorError(name);
+    return { name, definition: found };
   });
 }
 
@@ -164,9 +167,10 @@ function stateOf(entry: RollupEntry): Check["state"] {
   return result === "SUCCESS" || result === "SKIPPED" || result === "NEUTRAL" ? "pass" : "fail";
 }
 
-/** Read the one JSON object in what `gh` printed, which can have stderr lines around it. */
-function pullRequestIn(text: string): PullRequest {
-  return JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1)) as PullRequest;
+/** Read the one line of JSON `gh` printed, which can have stderr lines around it. */
+function pullRequestIn(text: string): PullRequest | undefined {
+  const json = text.split("\n").find((line) => line.startsWith("{"));
+  return json === undefined ? undefined : (JSON.parse(json) as PullRequest);
 }
 
 /** The PR's checks on this commit, or why there are none to read yet. */
@@ -175,8 +179,9 @@ async function readChecks(host: Host, branch: string, commit: string): Promise<r
   const { text, exitCode } = await finish(process);
   if (exitCode !== 0) return `gh found no PR for branch "${branch}", or could not read it (exit code ${exitCode})`;
   const pr = pullRequestIn(text);
+  if (pr === undefined) return `gh printed no JSON for branch "${branch}"`;
   if (pr.headRefOid !== commit) {
-    return `The PR's head is ${pr.headRefOid}, not ${commit}, so there are no checks for it. Is the commit pushed?`;
+    return `The PR's head is ${pr.headRefOid}, not ${commit}, so there are no checks for it. The commit may not be pushed`;
   }
   const checks = (pr.statusCheckRollup ?? []).map(checkFrom);
   return checks.length > 0 ? checks : "There are no CI checks on the head commit";
@@ -192,6 +197,7 @@ async function judgeChecks(host: Host, branch: string, commit: string): Promise<
       if (appearing >= CHECKS_APPEAR_LIMIT) return { runIds: [], reason: checks };
       appearing += CHECKS_POLL_INTERVAL;
     } else {
+      appearing = 0;
       const running = checks.filter((check) => check.state === "pending");
       if (running.length === 0 || finishing >= CHECKS_FINISH_LIMIT) return verdictOn(checks);
       finishing += CHECKS_POLL_INTERVAL;

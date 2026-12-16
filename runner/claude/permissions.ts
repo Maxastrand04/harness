@@ -206,9 +206,10 @@ export function commandsIn(command: string): string[] {
   return parts.map((found) => found.trim()).filter((found) => found !== "");
 }
 
-/** Whether the `&` at this position belongs to a redirection, such as `2>&1`. */
+/** Whether the `&` at this position belongs to a redirection, such as `2>&1` or `0<&3`. */
 function redirects(command: string, at: number): boolean {
-  return command.charAt(at - 1) === ">" || command.charAt(at + 1) === ">";
+  const before = command.charAt(at - 1);
+  return before === ">" || before === "<" || command.charAt(at + 1) === ">";
 }
 
 function literal(text: string): string {

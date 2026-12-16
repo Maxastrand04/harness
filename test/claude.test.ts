@@ -317,6 +317,11 @@ describe("the allow list of a session", () => {
     assert.deepEqual(["Bash(just build)", "Bash(just lint)"].filter((rule) => !rules.includes(rule)), []);
   });
 
+  test("keeps an input redirection with <& together in one rule", async () => {
+    const rules = valuesOf(await startArgs({}, [], ["cat 0<&3"]), "--allowedTools");
+    assert.ok(rules.includes("Bash(cat 0<&3)"));
+  });
+
   test("leaves out gh api by default", async () => {
     /** Base rules stay generic (ADR-0002) and cannot merge or close via the API (ADR-0019). */
     const allowed = valuesOf(await startArgs(), "--allowedTools");

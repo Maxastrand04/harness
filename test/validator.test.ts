@@ -1,6 +1,7 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 
+import { UnknownValidatorError } from "../engine/errors/unknown-validator.ts";
 import type { StateMachine } from "../engine/machine.ts";
 import type { RunSnapshot } from "../engine/snapshot.ts";
 import { CHECKS_APPEAR_LIMIT, CHECKS_FINISH_LIMIT, runValidators } from "../engine/validator.ts";
@@ -34,6 +35,8 @@ interface PullRequest {
 class FakeHost implements Host {
   /** The PR as GitHub reports it after this many milliseconds, or `undefined` when the branch has none. */
   github: (elapsed: number) => PullRequest | undefined = () => undefined;
+  /** When set, `gh pr view` fails transiently with this message and exit code 1. */
+  transientError: ((elapsed: number) => string | undefined) | undefined;
   /** A line `gh` prints to stderr ahead of its JSON. */
   warning: string | undefined;
   elapsed = 0;
@@ -46,6 +49,8 @@ class FakeHost implements Host {
     if (command !== "gh" || args.slice(0, 2).join(" ") !== "pr view") {
       throw new Error(`the fake host runs only "gh pr view", not "${command} ${args.join(" ")}"`);
     }
+    const transient = this.transientError?.(this.elapsed);
+    if (transient !== undefined) return ended([transient], 1);
     const pr = this.github(this.elapsed);
     if (pr === undefined) return ended([`no pull requests found for branch "${BRANCH}"`], 1);
     const json = JSON.stringify({ headRefOid: pr.head, statusCheckRollup: pr.checks.map(rollup) });
@@ -253,6 +258,38 @@ describe("the CI validator", () => {
   });
 
   test("fails when the branch has no PR", async () => {
-    assert.equal((await ciFailure(new FakeHost())).validator, "pipeline");
+    const host = new FakeHost();
+    assert.equal((await ciFailure(host)).validator, "pipeline");
+  });
+
+  test("reads the checks past a warning with braces", async () => {
+    const host = hostWithChecks(GREEN);
+    host.warning = "warning: ignoring {legacy} config";
+    assert.deepEqual(await judge(host), []);
+  });
+
+  test("survives scattered gh errors during a long CI wait", async () => {
+    const host = new FakeHost();
+    const blips = new Set([60_000, 120_000, 180_000, 240_000, 300_000, 360_000, 420_000]);
+    host.transientError = (elapsed) => (blips.has(elapsed) ? "HTTP 502: Bad Gateway" : undefined);
+    host.github = (elapsed) => ({ head: HEAD, checks: [elapsed < 500_000 ? PENDING : GREEN] });
+    assert.deepEqual(await judge(host), []);
+  });
+});
+
+describe("command validators and definitions", () => {
+  test("throws UnknownValidatorError when a station names an undefined validator", async () => {
+    const machine: StateMachine = {
+      name: "test-machine",
+      start: "build",
+      defaultVisitLimit: 5,
+      inputs: {},
+      validators: {},
+      stations: { build: { skill: "build-skill", runner: "fake", model: "m1", next: {}, validators: ["missing"] } },
+    };
+    await assert.rejects(
+      runValidators({ machine, station: "build", branch: BRANCH, host: new FakeHost() }),
+      UnknownValidatorError,
+    );
   });
 });
