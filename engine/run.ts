@@ -1,15 +1,13 @@
 import type { Host } from "../host/host.ts";
 import type { Runner, RunnerTable, StationReport } from "../runner/runner.ts";
-import {
-  HeadMovedError,
-  MissingInputError,
-  NoHaltedRunError,
-  RunInProgressError,
-  UnknownInputError,
-  UnknownRunnerError,
-  UnknownStationError,
-  messageOf,
-} from "./errors.ts";
+import { HeadMovedError } from "./errors/head-moved.ts";
+import { MissingInputError } from "./errors/missing-input.ts";
+import { NoHaltedRunError } from "./errors/no-halted-run.ts";
+import { RunInProgressError } from "./errors/run-in-progress.ts";
+import { UnknownInputError } from "./errors/unknown-input.ts";
+import { UnknownRunnerError } from "./errors/unknown-runner.ts";
+import { UnknownStationError } from "./errors/unknown-station.ts";
+import { messageOf } from "./message.ts";
 import type { Outcome, StateMachine, StationDefinition } from "./machine.ts";
 import type { RunSnapshot, SessionRef } from "./snapshot.ts";
 
@@ -67,6 +65,7 @@ interface Wiring {
  * @throws {MissingInputError} A required input the machine declares has no value.
  * @throws {UnknownInputError} An input has a value but the machine does not declare it.
  * @throws {UnknownStationError} The machine's `start` or a station's `next` names a station it does not define.
+ * @throws {UnknownValidatorError} A station names a validator the machine does not define.
  */
 export async function startRun(options: StartRunOptions): Promise<RunEnd> {
   const { machine, branch, inputs, host, runners } = options;
@@ -85,6 +84,7 @@ export async function startRun(options: StartRunOptions): Promise<RunEnd> {
     stations: Object.fromEntries(Object.keys(machine.stations).map((name) => [name, "pending"])),
     visits: {},
     carried: undefined,
+    haltedOn: [],
     answers: {},
     question: undefined,
     outcome: undefined,
@@ -139,6 +139,7 @@ async function resumeStation(run: RunSnapshot, session: SessionRef, answer: stri
       prompt: answer,
       model: session.model,
       allow: stationNamed(resumed.machine, name).allow ?? [],
+      commands: [],
     });
   } catch (error) {
     const question = `Station "${name}" could not resume session "${session.id}": ${messageOf(error)}`;
@@ -168,6 +169,7 @@ async function runStation(run: RunSnapshot, name: string, wiring: Wiring): Promi
       prompt: promptFor(station, entered),
       model,
       allow: station.allow ?? [],
+      commands: [],
     });
   } catch (error) {
     const question = `Station "${name}" could not start on runner "${runner}": ${messageOf(error)}`;
@@ -193,7 +195,10 @@ async function follow(run: RunSnapshot, report: StationReport, session: SessionR
 
   const next = stationNamed(run.machine, run.current).next[report.result];
   if (next === undefined) return end(reported, report.result, undefined, host);
-  const carried = report.result === "fail" ? report.reason : undefined;
+  const carried =
+    report.result === "fail"
+      ? { station: run.current, reason: report.reason, validators: [], answer: undefined }
+      : undefined;
   return runStation({ ...reported, carried }, next, wiring);
 }
 
@@ -245,7 +250,7 @@ function promptFor(station: StationDefinition, run: RunSnapshot): string {
   const parts = [`Run the ${station.skill} skill.`];
   const inputs = Object.entries(run.inputs).map(([key, value]) => `- ${key}: ${value}`);
   if (inputs.length > 0) parts.push(["Inputs:", ...inputs].join("\n"));
-  if (run.carried !== undefined) parts.push(`The previous station failed:\n${run.carried}`);
+  if (run.carried !== undefined) parts.push(`The previous station failed:\n${run.carried.reason}`);
   return parts.join("\n\n");
 }
 

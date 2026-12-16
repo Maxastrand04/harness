@@ -97,11 +97,20 @@ export interface Host {
   homeFolder(): Promise<string>;
 
   /**
-   * Start a process, for a runner to run its CLI in.
+   * Start a process in the project root, for a runner's CLI or a validator's command.
    *
    * @param command The program to run.
    * @param args Its arguments, passed as given with no shell.
    * @returns The running process.
    */
   startProcess(command: string, args: readonly string[]): HostProcess;
+
+  /**
+   * Let time pass, such as between two looks at the PR's CI checks. The engine
+   * waits only through this (ADR-0006).
+   *
+   * @param milliseconds How long to wait.
+   * @returns Resolves once that time has passed.
+   */
+  wait(milliseconds: number): Promise<void>;
 }

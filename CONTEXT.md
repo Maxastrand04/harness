@@ -45,8 +45,12 @@ How a station ended, one of `pass`, `fail` or `halt`, which picks the next trans
 _Avoid_: Result, status
 
 **Halt**:
-An outcome where the station stops to ask the user something, and the station's own runner session resumes with their answer.
+An outcome where the run stops to ask the user something, either the station's own question, whose answer resumes the session that asked, or a **Validator halt**.
 _Avoid_: Escalation, pause
+
+**Validator halt**:
+A halt the engine makes, not the station: the station reported `pass`, a validator failed, and the station is set to ask the user first.
+_Avoid_: Failed halt, CI halt
 
 **Denied call**:
 A tool call a station's session asked for and was refused that no allow or deny rule covers, reported so the user can add a rule for it.
@@ -60,10 +64,11 @@ _Avoid_: Retry count, max loops
 
 - A **Station** runs in exactly one **Runner** and is judged by zero or more **Validators**
 - A **State machine** has one or more **Stations**; a **Station** can appear in many **State machines**
-- A `pass` or `fail` **Outcome** of a **Station** maps to at most one next **Station** in a given **State machine**; a **Halt** maps to none, since the answer resumes the same **Station**
+- A `pass` or `fail` **Outcome** of a **Station** maps to at most one next **Station** in a given **State machine**, and `fail` may map to `resume`, which continues the same session; a station's own question maps to none, since the answer resumes the same **Station**
+- A **Validator halt** follows the **Station**'s `fail` transition once the user has answered
 - A **Station** reports zero or more **Denied calls** beside its **Outcome**, and they never change it
 - A **Host** runs many **Runs** over its life; a **Run** belongs to one **Host** and one **State machine**
-- A **Run** starts one **Runner** session per **Station** visit, except a visit that answers a **Halt**, which resumes the halted session
+- A **Run** starts one **Runner** session per **Station** visit, except a visit that answers a station's own question or follows `resume`, which continues the earlier session
 - A **Validator** is named in a station definition and defined by the **State machine** or by the **Repo config** of the repo the run is in; the **Repo config**'s wins on a name clash
 - A **State machine** declares zero or more **Inputs**; a **Run** gets a value for every required one and for none the **State machine** does not declare
 - A **Run** reads one **Global config** and the **Repo config** of the repo it runs in

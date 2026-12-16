@@ -69,6 +69,8 @@ class FakeHost implements Host {
   async environmentVariable(): Promise<string | undefined> {
     return undefined;
   }
+
+  async wait(): Promise<void> {}
 }
 
 type Json = Record<string, unknown>;
@@ -135,7 +137,7 @@ function runnerOn(host: FakeHost, changes: Partial<RunnerSettings> = {}): Runner
 
 /** Run one station on a scripted session and give back its report. */
 function report(script: Script, changes: Partial<RunnerSettings> = {}, allow: string[] = []): Promise<StationReport> {
-  return runnerOn(new FakeHost(script), changes).run({ prompt: "Do it.", model: "sonnet", allow });
+  return runnerOn(new FakeHost(script), changes).run({ prompt: "Do it.", model: "sonnet", allow, commands: [] });
 }
 
 async function denied(script: Script, changes: Partial<RunnerSettings> = {}, allow: string[] = []): Promise<readonly DeniedCall[]> {
@@ -145,14 +147,14 @@ async function denied(script: Script, changes: Partial<RunnerSettings> = {}, all
 /** Run one station and give back the arguments Claude was started with. */
 async function startArgs(changes: Partial<RunnerSettings> = {}, allow: string[] = []): Promise<readonly string[]> {
   const host = new FakeHost(session());
-  await runnerOn(host, changes).run({ prompt: "Do it.", model: "sonnet", allow });
+  await runnerOn(host, changes).run({ prompt: "Do it.", model: "sonnet", allow, commands: [] });
   return host.started[0]?.args ?? [];
 }
 
 /** Resume one session and give back the arguments Claude was started with. */
 async function resumeArgs(changes: Partial<RunnerSettings> = {}, allow: string[] = []): Promise<readonly string[]> {
   const host = new FakeHost(session());
-  await runnerOn(host, changes).resume({ sessionId: SESSION, prompt: "Use Postgres.", model: "sonnet", allow });
+  await runnerOn(host, changes).resume({ sessionId: SESSION, prompt: "Use Postgres.", model: "sonnet", allow, commands: [] });
   return host.started[0]?.args ?? [];
 }
 
@@ -185,7 +187,7 @@ describe("starting a Claude session", () => {
   test("starts the claude command", async () => {
     /** A station runs in Claude Code. */
     const host = new FakeHost(session());
-    await runnerOn(host).run({ prompt: "Do it.", model: "sonnet", allow: [] });
+    await runnerOn(host).run({ prompt: "Do it.", model: "sonnet", allow: [], commands: [] });
     assert.deepEqual(host.started.map((process) => process.command), ["claude"]);
   });
 
@@ -652,7 +654,7 @@ describe("resuming a Claude session", () => {
   test("returns the resumed session's report", async () => {
     /** The engine gets the outcome the session reached after the answer. */
     const runner = runnerOn(new FakeHost(session({ ...PASS, reason: "used Postgres" })));
-    const resumed = await runner.resume({ sessionId: SESSION, prompt: "Use Postgres.", model: "sonnet", allow: [] });
+    const resumed = await runner.resume({ sessionId: SESSION, prompt: "Use Postgres.", model: "sonnet", allow: [], commands: [] });
     assert.equal(resumed.reason, "used Postgres");
   });
 
@@ -660,14 +662,14 @@ describe("resuming a Claude session", () => {
     /** An unknown or pruned id fails the resume with Claude's own words. */
     const line = `No conversation found with session ID: ${SESSION}`;
     const runner = runnerOn(new FakeHost({ lines: [line], exit: 1 }));
-    const error = await failure(runner.resume({ sessionId: SESSION, prompt: "Go on.", model: "sonnet", allow: [] }));
+    const error = await failure(runner.resume({ sessionId: SESSION, prompt: "Go on.", model: "sonnet", allow: [], commands: [] }));
     assert.equal(error.printed, line);
   });
 
   test("fails when Claude starts a different session", async () => {
     /** A fresh session's report never stands in for the one asked for (ADR-0013). */
     const runner = runnerOn(new FakeHost(session(PASS, {}, "11111111-1111-4111-8111-111111111111")));
-    await failure(runner.resume({ sessionId: SESSION, prompt: "Go on.", model: "sonnet", allow: [] }));
+    await failure(runner.resume({ sessionId: SESSION, prompt: "Go on.", model: "sonnet", allow: [], commands: [] }));
   });
 });
 
@@ -675,7 +677,7 @@ describe("a model Claude rejects", () => {
   test("fails the session, naming the model", async () => {
     /** The user learns which model to fix in the config. */
     const runner = runnerOn(new FakeHost(modelRejected()));
-    const error = await failure(runner.run({ prompt: "Do it.", model: "no-such-model", allow: [] }));
+    const error = await failure(runner.run({ prompt: "Do it.", model: "no-such-model", allow: [], commands: [] }));
     assert.match(error.message, /no-such-model/);
   });
 

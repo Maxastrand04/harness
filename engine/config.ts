@@ -11,7 +11,7 @@ import type {
   StationSource,
   TransitionsSource,
 } from "./config-checks.ts";
-import { messageOf } from "./errors.ts";
+import { messageOf } from "./message.ts";
 import type { StateMachine, StationDefinition, ValidatorDefinition } from "./machine.ts";
 
 /** One runner's settings from the global config's `runners` section (ADR-0002). */
@@ -48,7 +48,8 @@ export type ConfigProblemKind =
   | "unknown-station"
   | "unknown-runner"
   | "runner-not-installed"
-  | "unknown-validator";
+  | "unknown-validator"
+  | "reserved-station-name";
 
 /** One thing wrong with the config, and where it is. */
 export interface ConfigProblem {

@@ -59,6 +59,8 @@ class FakeHost implements Host {
   startProcess(): HostProcess {
     throw new Error("the fake host starts no process");
   }
+
+  async wait(): Promise<void> {}
 }
 
 /** Runners that pass every station, recording each station's model. `installed` says which report themselves installed. */

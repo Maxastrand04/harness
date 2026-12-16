@@ -11,15 +11,13 @@ import type {
   StationRequest,
 } from "../runner/runner.ts";
 import { answerRun, startRun } from "../engine/run.ts";
-import {
-  HeadMovedError,
-  NoHaltedRunError,
-  MissingInputError,
-  RunInProgressError,
-  UnknownInputError,
-  UnknownRunnerError,
-  UnknownStationError,
-} from "../engine/errors.ts";
+import { HeadMovedError } from "../engine/errors/head-moved.ts";
+import { MissingInputError } from "../engine/errors/missing-input.ts";
+import { NoHaltedRunError } from "../engine/errors/no-halted-run.ts";
+import { RunInProgressError } from "../engine/errors/run-in-progress.ts";
+import { UnknownInputError } from "../engine/errors/unknown-input.ts";
+import { UnknownRunnerError } from "../engine/errors/unknown-runner.ts";
+import { UnknownStationError } from "../engine/errors/unknown-station.ts";
 
 // ---------------------------------------------------------------------------
 // Fakes (PCR-0003). State lives in values each test builds, never at module
@@ -69,6 +67,8 @@ class FakeHost implements Host {
   startProcess(): HostProcess {
     throw new Error("the fake host starts no process");
   }
+
+  async wait(): Promise<void> {}
 }
 
 interface Call {
