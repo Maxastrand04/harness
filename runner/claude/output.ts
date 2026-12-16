@@ -3,7 +3,11 @@ import type { DeniedCall, StationReport } from "../runner.ts";
 
 type Message = Record<string, unknown>;
 
-/** The API's "not found", which Claude passes on for a model it does not know. */
+/**
+ * The API's "not found" status. Claude does not label a rejected model any
+ * other way, so we currently treat any 404 API error as a rejected model;
+ * another 404 from the API would be reported the same way.
+ */
 const UNKNOWN_MODEL_STATUS = 404;
 
 /** What one `claude` process printed with `--output-format stream-json`, and how it exited. */

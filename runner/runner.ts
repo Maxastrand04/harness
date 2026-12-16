@@ -11,7 +11,11 @@ export interface StationReport {
   readonly question: string | undefined;
   /** The runner session the station ran in, for resuming it later. */
   readonly sessionId: string;
-  /** Each distinct call the session was refused that no allow or deny rule covers, in the order first asked. */
+  /**
+   * Each distinct call the session was refused that no allow or deny rule
+   * covers, in the order first asked. Empty when a session crashed before
+   * writing its closing report.
+   */
   readonly denied: readonly DeniedCall[];
 }
 

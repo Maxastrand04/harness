@@ -16,7 +16,7 @@ const NO_SUCH_COMMAND = 127;
  * Make the runner that runs stations in headless Claude Code sessions. Call it
  * when building the runner table, with the settings `loadConfig` returned for
  * this runner. Before the config is loaded, pass empty settings, since
- * `installed` reads none.
+ * `installed` reads none. User and project settings still load.
  *
  * @param settings The user's allow and deny rules, extra folders and budget, laid over `BASE_PERMISSIONS`.
  * @returns The factory the runner table holds, which builds the runner on a host.

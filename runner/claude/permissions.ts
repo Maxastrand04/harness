@@ -73,11 +73,6 @@ export const BASE_PERMISSIONS: Permissions = {
     "Bash(gh pr reopen:*)",
     "Bash(gh repo view:*)",
     "Bash(gh run view:*)",
-    // Reading a PR's comments, and editing one by its id, such as the decisions comment.
-    "Bash(gh api repos/*/*/issues/*/comments*)",
-    "Bash(gh api -X GET repos/*/*/issues/*/comments *)",
-    "Bash(gh api -X GET repos/*/*/issues/comments/* *)",
-    "Bash(gh api -X PATCH repos/*/*/issues/comments/* *)",
     // Common test runners and type checkers.
     "Bash(npm test:*)",
     "Bash(npm run test:*)",
@@ -100,9 +95,19 @@ export const BASE_PERMISSIONS: Permissions = {
     "Bash(git push --force-with-lease:*)",
     "Bash(git push -f:*)",
     "Bash(git push --delete:*)",
+    "Bash(git push -d:*)",
+    "Bash(git push --mirror:*)",
+    "Bash(git push --prune:*)",
     "Bash(git push * --force*)",
     "Bash(git push * -f*)",
     "Bash(git push * --delete*)",
+    "Bash(git push * -d*)",
+    "Bash(git push * --mirror*)",
+    "Bash(git push * --prune*)",
+    "Bash(git push * +*)",
+    "Bash(git push * :*)",
+    "Bash(git diff --no-index:*)",
+    "Bash(git diff * --no-index*)",
     ...SECRET_PATHS.flatMap((path) => [`Read(${path})`, `Glob(${path})`, `Grep(${path})`]),
   ],
   extraFolders: ["~/.claude/skills", "/tmp"],
@@ -209,9 +214,9 @@ function wildcardSource(pattern: string): string {
   return pattern.split("*").map(literal).join(".*");
 }
 
-/** A Bash rule's pattern. A final `:*` or ` *` lets any arguments follow, or none. */
+/** A Bash rule's pattern. A final `:*` (not preceded by a space) or ` *` lets any arguments follow, or none. */
 function commandPattern(pattern: string): RegExp {
-  const open = pattern.endsWith(":*") || pattern.endsWith(" *");
+  const open = (pattern.endsWith(":*") && !pattern.endsWith(" :*")) || pattern.endsWith(" *");
   const body = wildcardSource(open ? pattern.slice(0, -2) : pattern);
   return new RegExp(`^${body}${open ? "(?:\\s.*)?" : ""}$`, "s");
 }

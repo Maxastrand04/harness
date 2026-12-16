@@ -288,6 +288,12 @@ describe("the allow list of a session", () => {
     /** A station's extra allowed tools are added to the allow list. */
     assert.ok(valuesOf(await startArgs({}, ["Bash(just:*)"]), "--allowedTools").includes("Bash(just:*)"));
   });
+
+  test("leaves out gh api by default", async () => {
+    /** Base rules stay generic (ADR-0002) and cannot merge or close via the API (ADR-0019). */
+    const allowed = valuesOf(await startArgs(), "--allowedTools");
+    assert.ok(!allowed.some((rule) => rule.startsWith("Bash(gh api")));
+  });
 });
 
 describe("the deny list of a session", () => {
@@ -448,6 +454,38 @@ describe("the denied calls of a report", () => {
   test("leave out a force push whose flag comes last", async () => {
     /** A deny rule with a wildcard in the middle covers the calls it matches. */
     assert.deepEqual(await denied(refused(["Bash", { command: "git push origin main --force" }])), []);
+  });
+
+  test("leave out a refspec force push", async () => {
+    /** A leading + on a refspec forces that branch (ADR-0018). */
+    assert.deepEqual(await denied(refused(["Bash", { command: "git push origin +main" }])), []);
+  });
+
+  test("leave out a refspec remote delete", async () => {
+    /** A leading : on a refspec deletes the remote branch (ADR-0018). */
+    assert.deepEqual(await denied(refused(["Bash", { command: "git push origin :old-branch" }])), []);
+  });
+
+  test("leave out a short-flag remote delete", async () => {
+    /** -d deletes a remote branch just like --delete (ADR-0018). */
+    assert.deepEqual(await denied(refused(["Bash", { command: "git push origin -d old-branch" }])), []);
+  });
+
+  test("leave out a mirror or prune push", async () => {
+    /** --mirror and --prune can delete or overwrite remote refs (ADR-0018). */
+    const script = refused(
+      ["Bash", { command: "git push --mirror origin" }],
+      ["Bash", { command: "git push origin --prune" }],
+    );
+    assert.deepEqual(await denied(script), []);
+  });
+
+  test("leave out a no-index git diff", async () => {
+    /** git diff --no-index can read files outside git, including secrets. */
+    assert.deepEqual(
+      await denied(refused(["Bash", { command: "git diff --no-index /dev/null ~/.ssh/id_ed25519" }])),
+      [],
+    );
   });
 
   test("leave out a command a config deny rule covers", async () => {
@@ -661,6 +699,11 @@ describe("a session that crashes", () => {
   test("keeps its session id in the halt", async () => {
     /** The answer can resume the crashed session. */
     assert.equal((await report(crashMidway())).sessionId, SESSION);
+  });
+
+  test("reports no denied calls when it crashed before closing", async () => {
+    /** Denied calls come from the closing report, which a crashed session never wrote. */
+    assert.deepEqual((await report(crashMidway())).denied, []);
   });
 
   test("fails for good when Claude gave no session id", async () => {
