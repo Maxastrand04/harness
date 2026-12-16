@@ -8,6 +8,7 @@ import type { Runner, RunnerTable, StationReport } from "../runner/runner.ts";
 import { loadConfig } from "../engine/config.ts";
 import type { ConfigProblem, LoadResult, LoadedConfig } from "../engine/config.ts";
 import { startRun } from "../engine/run.ts";
+import { RESUME } from "../engine/machine.ts";
 
 // ---------------------------------------------------------------------------
 // Fakes (PCR-0003). State lives in values each test builds, never at module
@@ -223,25 +224,33 @@ describe("a missing global config", () => {
   });
 });
 
+/** Load the config with one of its files failing to read. */
+async function loadUnreadable(path: string, why: string): Promise<readonly ConfigProblem[]> {
+  const host = new FakeHost();
+  host.files.set(DEFAULT_PATH, JSON.stringify(globalConfig()));
+  host.readErrors.set(path, new Error(why));
+  const { runners } = fakeRunners({ claude: true, codex: true });
+  return problems(await loadConfig({ machine: "medium", repoRoot: REPO, host, runners }));
+}
+
 describe("an unreadable config file", () => {
   test("an unreadable global config is refused as an unreadable file", async () => {
-    const host = new FakeHost();
-    host.readErrors.set(DEFAULT_PATH, new Error("permission denied"));
-    const { runners } = fakeRunners({ claude: true, codex: true });
-    const result = await loadConfig({ machine: "medium", repoRoot: REPO, host, runners });
-    const found = problems(result);
+    const found = await loadUnreadable(DEFAULT_PATH, "permission denied");
     assert.deepEqual(found.map((p) => [p.kind, p.file]), [["unreadable-file", DEFAULT_PATH]]);
+  });
+
+  test("an unreadable global config's problem says why it could not be read", async () => {
+    const found = await loadUnreadable(DEFAULT_PATH, "permission denied");
     assert.match(found[0]?.message ?? "", /permission denied/);
   });
 
   test("an unreadable repo config is refused as an unreadable file naming its path", async () => {
-    const host = new FakeHost();
-    host.files.set(DEFAULT_PATH, JSON.stringify(globalConfig()));
-    host.readErrors.set(REPO_PATH, new Error("is a directory"));
-    const { runners } = fakeRunners({ claude: true, codex: true });
-    const result = await loadConfig({ machine: "medium", repoRoot: REPO, host, runners });
-    const found = problems(result);
+    const found = await loadUnreadable(REPO_PATH, "is a directory");
     assert.deepEqual(found.map((p) => [p.kind, p.file]), [["unreadable-file", REPO_PATH]]);
+  });
+
+  test("an unreadable repo config's problem says why it could not be read", async () => {
+    const found = await loadUnreadable(REPO_PATH, "is a directory");
     assert.match(found[0]?.message ?? "", /is a directory/);
   });
 });
@@ -602,6 +611,17 @@ describe("a runner that is not installed", () => {
   });
 
   test("a station whose runner throws during its installed check is refused as not installed", async () => {
+    const found = await loadWithFailingCheck();
+    assert.deepEqual(found.map((p) => p.kind), ["runner-not-installed"]);
+  });
+
+  test("a runner whose installed check throws is reported with what it threw", async () => {
+    const found = await loadWithFailingCheck();
+    assert.match(found[0]?.message ?? "", /spawn failed/);
+  });
+
+  /** Load the config with a `claude` runner whose installed check throws. */
+  async function loadWithFailingCheck(): Promise<readonly ConfigProblem[]> {
     const host = new FakeHost();
     host.files.set(DEFAULT_PATH, JSON.stringify(globalConfig()));
     const runners: RunnerTable = {
@@ -617,9 +637,50 @@ describe("a runner that is not installed", () => {
         },
       }),
     };
-    const result = await loadConfig({ machine: "medium", repoRoot: REPO, host, runners });
-    const found = problems(result);
-    assert.deepEqual(found.map((p) => p.kind), ["runner-not-installed"]);
-    assert.match(found[0]?.message ?? "", /spawn failed/);
+    return problems(await loadConfig({ machine: "medium", repoRoot: REPO, host, runners }));
+  }
+});
+
+describe("what a station does when a validator fails", () => {
+  test("gives a station the top-level onValidatorFail when it sets none", async () => {
+    const result = await load({ global: { ...globalConfig(), onValidatorFail: "halt" } });
+    assert.equal(loaded(result).machine.stations["implement"]?.onValidatorFail, "halt");
+  });
+
+  test("lets a station's own onValidatorFail win over the top-level one", async () => {
+    const config = globalConfig();
+    config["stations"].implement.onValidatorFail = "yolo";
+    const result = await load({ global: { ...config, onValidatorFail: "halt" } });
+    assert.equal(loaded(result).machine.stations["implement"]?.onValidatorFail, "yolo");
+  });
+
+  test("refuses an unknown onValidatorFail, naming the values it takes", async () => {
+    const result = await load({ global: { ...globalConfig(), onValidatorFail: "skip" } });
+    assert.match(problems(result)[0]?.message ?? "", /fail.*halt.*yolo/);
+  });
+
+  test("accepts resume as a fail transition", async () => {
+    const config = globalConfig();
+    config["stateMachines"].medium.stations.implement.next.fail = RESUME;
+    assert.equal(loaded(await load({ global: config })).machine.stations["implement"]?.next.fail, RESUME);
+  });
+
+  test("refuses a station named resume", async () => {
+    const config = globalConfig();
+    config["stations"][RESUME] = config["stations"].refactor;
+    config["stateMachines"].medium.stations[RESUME] = {};
+    assert.deepEqual(kinds(await load({ global: config })), ["reserved-station-name"]);
+  });
+});
+
+describe("the user's station rules", () => {
+  test("gives the machine the user's station rules", async () => {
+    const result = await load({ global: { ...globalConfig(), stationRules: ["Never amend an ADR."] } });
+    assert.deepEqual(loaded(result).machine.stationRules, ["Never amend an ADR."]);
+  });
+
+  test("station rules that are not a list are a schema problem", async () => {
+    const result = await load({ global: { ...globalConfig(), stationRules: "Never amend an ADR." } });
+    assert.deepEqual(pointers(result), ["/stationRules"]);
   });
 });

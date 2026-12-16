@@ -145,16 +145,24 @@ async function denied(script: Script, changes: Partial<RunnerSettings> = {}, all
 }
 
 /** Run one station and give back the arguments Claude was started with. */
-async function startArgs(changes: Partial<RunnerSettings> = {}, allow: string[] = []): Promise<readonly string[]> {
+async function startArgs(
+  changes: Partial<RunnerSettings> = {},
+  allow: string[] = [],
+  commands: string[] = [],
+): Promise<readonly string[]> {
   const host = new FakeHost(session());
-  await runnerOn(host, changes).run({ prompt: "Do it.", model: "sonnet", allow, commands: [] });
+  await runnerOn(host, changes).run({ prompt: "Do it.", model: "sonnet", allow, commands });
   return host.started[0]?.args ?? [];
 }
 
 /** Resume one session and give back the arguments Claude was started with. */
-async function resumeArgs(changes: Partial<RunnerSettings> = {}, allow: string[] = []): Promise<readonly string[]> {
+async function resumeArgs(
+  changes: Partial<RunnerSettings> = {},
+  allow: string[] = [],
+  commands: string[] = [],
+): Promise<readonly string[]> {
   const host = new FakeHost(session());
-  await runnerOn(host, changes).resume({ sessionId: SESSION, prompt: "Use Postgres.", model: "sonnet", allow, commands: [] });
+  await runnerOn(host, changes).resume({ sessionId: SESSION, prompt: "Use Postgres.", model: "sonnet", allow, commands });
   return host.started[0]?.args ?? [];
 }
 
@@ -289,6 +297,24 @@ describe("the allow list of a session", () => {
   test("holds the station's rules", async () => {
     /** A station's extra allowed tools are added to the allow list. */
     assert.ok(valuesOf(await startArgs({}, ["Bash(just:*)"]), "--allowedTools").includes("Bash(just:*)"));
+  });
+
+  test("gets a rule for each command in a new session", async () => {
+    /** The session can rerun what its station is judged by. */
+    const args = await startArgs({}, [], ["just lint"]);
+    assert.ok(valuesOf(args, "--allowedTools").includes("Bash(just lint)"));
+  });
+
+  test("gets a rule for each command in a resumed session", async () => {
+    /** A resumed session can rerun them too. */
+    const args = await resumeArgs({}, [], ["just lint"]);
+    assert.ok(valuesOf(args, "--allowedTools").includes("Bash(just lint)"));
+  });
+
+  test("gets one rule per part of a joined command, since Claude checks each part", async () => {
+    /** A rule for the whole chain would cover none of it. */
+    const rules = valuesOf(await startArgs({}, [], ["just build && just lint"]), "--allowedTools");
+    assert.deepEqual(["Bash(just build)", "Bash(just lint)"].filter((rule) => !rules.includes(rule)), []);
   });
 
   test("leaves out gh api by default", async () => {
