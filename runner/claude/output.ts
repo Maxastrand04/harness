@@ -3,6 +3,9 @@ import type { DeniedCall, StationReport } from "../runner.ts";
 
 type Message = Record<string, unknown>;
 
+/** The API's "not found", which Claude passes on for a model it does not know. */
+const UNKNOWN_MODEL_STATUS = 404;
+
 /** What one `claude` process printed with `--output-format stream-json`, and how it exited. */
 export interface SessionOutput {
   readonly sessionId: string | undefined;
@@ -29,7 +32,13 @@ function messageIn(line: string): Message | undefined {
   }
 }
 
-/** Read a `claude` process to its end. */
+/**
+ * Read a `claude` process to its end. Call it on every process the runner
+ * starts, before asking anything about how the session went.
+ *
+ * @param process The running process.
+ * @returns What it printed and how it exited.
+ */
 export async function readSession(process: HostProcess): Promise<SessionOutput> {
   let sessionId: string | undefined;
   let cwd = "";
@@ -51,7 +60,12 @@ export async function readSession(process: HostProcess): Promise<SessionOutput> 
   return { sessionId, cwd, closing, stray, lastLine, exit: await process.exited };
 }
 
-/** What Claude said about a session that did not end well. */
+/**
+ * Pick out what Claude said about a session that did not end well, to show the user.
+ *
+ * @param output What the session printed.
+ * @returns Claude's errors and stray lines, one per line, or the last line printed when there are none.
+ */
 export function printedBy(output: SessionOutput): string {
   const { closing, stray, lastLine } = output;
   const said: string[] = [...stray];
@@ -63,13 +77,34 @@ export function printedBy(output: SessionOutput): string {
   return said.length > 0 ? said.join("\n") : lastLine;
 }
 
-/** Whether the session ran to its end without an error. */
+/**
+ * Check whether the session ran to its end without an error.
+ *
+ * @param output What the session printed.
+ * @returns `true` when its final message can be read as a report.
+ */
 export function finished(output: SessionOutput): boolean {
   const { closing, exit } = output;
   return exit === 0 && closing?.["subtype"] === "success" && closing["is_error"] !== true;
 }
 
-/** The part of the report the model wrote, or `undefined` when it does not match `REPORT_SCHEMA`. */
+/**
+ * Check whether Claude refused to run on the model it was given.
+ *
+ * @param output What the session printed.
+ * @returns `true` when the session closed on an unknown model.
+ */
+export function modelRejected(output: SessionOutput): boolean {
+  const { closing } = output;
+  return closing?.["is_error"] === true && closing["api_error_status"] === UNKNOWN_MODEL_STATUS;
+}
+
+/**
+ * Read the part of the report the model wrote. Call it on a session that finished.
+ *
+ * @param output What the session printed.
+ * @returns The result, reason and question, or `undefined` when they do not match `REPORT_SCHEMA`.
+ */
 export function answerIn(output: SessionOutput): Pick<StationReport, "result" | "reason" | "question"> | undefined {
   const answer = output.closing?.["structured_output"];
   if (!isObject(answer) || Object.keys(answer).length !== 3) return undefined;
@@ -79,7 +114,12 @@ export function answerIn(output: SessionOutput): Pick<StationReport, "result" | 
   return { result, reason, question: question ?? undefined };
 }
 
-/** Every call the session was refused, in the order asked, repeats included. */
+/**
+ * List the calls the session was refused, whether or not a rule covers them.
+ *
+ * @param output What the session printed.
+ * @returns Every refused call in the order asked, repeats included.
+ */
 export function refusedCalls(output: SessionOutput): DeniedCall[] {
   const denials = output.closing?.["permission_denials"];
   if (!Array.isArray(denials)) return [];

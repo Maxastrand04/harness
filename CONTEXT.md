@@ -48,6 +48,10 @@ _Avoid_: Result, status
 An outcome where the station stops to ask the user something, and the station's own runner session resumes with their answer.
 _Avoid_: Escalation, pause
 
+**Denied call**:
+A tool call a station's session asked for and was refused that no allow or deny rule covers, reported so the user can add a rule for it.
+_Avoid_: Blocked call, permission error
+
 **Visit limit**:
 The most times one run may enter a station, set in the state machine's config; passing it ends the run as a halt.
 _Avoid_: Retry count, max loops
@@ -57,6 +61,7 @@ _Avoid_: Retry count, max loops
 - A **Station** runs in exactly one **Runner** and is judged by zero or more **Validators**
 - A **State machine** has one or more **Stations**; a **Station** can appear in many **State machines**
 - A `pass` or `fail` **Outcome** of a **Station** maps to at most one next **Station** in a given **State machine**; a **Halt** maps to none, since the answer resumes the same **Station**
+- A **Station** reports zero or more **Denied calls** beside its **Outcome**, and they never change it
 - A **Host** runs many **Runs** over its life; a **Run** belongs to one **Host** and one **State machine**
 - A **Run** starts one **Runner** session per **Station** visit, except a visit that answers a **Halt**, which resumes the halted session
 - A **Validator** is named in a station definition and defined by the **State machine** or by the **Repo config** of the repo the run is in; the **Repo config**'s wins on a name clash
