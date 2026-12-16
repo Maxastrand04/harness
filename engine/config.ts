@@ -41,6 +41,7 @@ export interface LoadedConfig {
 /** What kind of problem the loader found. */
 export type ConfigProblemKind =
   | "missing-file"
+  | "unreadable-file"
   | "invalid-json"
   | "schema"
   | "unknown-machine"
@@ -153,9 +154,12 @@ async function readJson(host: Host, path: string, presence: "required" | "option
   try {
     text = await host.readTextFile(path);
   } catch (error) {
-    if (!(error instanceof MissingFileError)) throw error;
-    const missing = wholeFileProblem("missing-file", path, `No config file at ${path}`);
-    return { value: undefined, problems: presence === "required" ? [missing] : [] };
+    if (error instanceof MissingFileError) {
+      const missing = wholeFileProblem("missing-file", path, `No config file at ${path}`);
+      return { value: undefined, problems: presence === "required" ? [missing] : [] };
+    }
+    const unreadable = wholeFileProblem("unreadable-file", path, `Could not read ${path}: ${messageOf(error)}`);
+    return { value: undefined, problems: [unreadable] };
   }
   try {
     return { value: JSON.parse(text), problems: [] };
@@ -203,7 +207,8 @@ async function nameProblems(lookup: NameLookup): Promise<NameProblem[]> {
     problems.push(...transitionProblems(transitions, machine, entryAt));
     const station = ownValue(config.stations, name);
     if (station === undefined) {
-      problems.push(unknownStation(entryAt, name));
+      const message = `State machine "${lookup.machineName}" names the station "${name}", which the stations section does not define`;
+      problems.push({ kind: "unknown-station", pointer: entryAt, message });
       continue;
     }
     problems.push(...(await runnerProblems(name, station, lookup, askedRunners)));
@@ -240,17 +245,30 @@ async function runnerProblems(
       problems.push({ kind: "unknown-runner", pointer, message });
     } else if (!askedRunners.has(runner)) {
       askedRunners.add(runner);
-      if (await isInstalled(runner, lookup)) continue;
-      const message = `The runner "${runner}", which station "${name}" uses, is not installed`;
-      problems.push({ kind: "runner-not-installed", pointer, message });
+      const problem = await installedProblem(runner, name, pointer, lookup);
+      if (problem !== undefined) problems.push(problem);
     }
   }
   return problems;
 }
 
-async function isInstalled(runner: string, { runners, host }: NameLookup): Promise<boolean> {
+async function installedProblem(
+  runner: string,
+  station: string,
+  pointer: string,
+  { runners, host }: NameLookup,
+): Promise<NameProblem | undefined> {
   const factory = ownValue(runners, runner);
-  return factory !== undefined && (await factory(host).installed());
+  if (factory !== undefined) {
+    try {
+      if (await factory(host).installed()) return undefined;
+    } catch (error) {
+      const message = `Could not check whether runner "${runner}", which station "${station}" uses, is installed: ${messageOf(error)}`;
+      return { kind: "runner-not-installed", pointer, message };
+    }
+  }
+  const message = `The runner "${runner}", which station "${station}" uses, is not installed`;
+  return { kind: "runner-not-installed", pointer, message };
 }
 
 function validatorProblems(

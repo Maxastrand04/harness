@@ -22,10 +22,13 @@ const REPO_PATH = "/work/repo/.harness/config.json";
 
 class FakeHost implements Host {
   readonly files = new Map<string, string>();
+  readonly readErrors = new Map<string, Error>();
   readonly env = new Map<string, string>();
   readonly snapshots = new Map<string, RunSnapshot>();
 
   async readTextFile(path: string): Promise<string> {
+    const error = this.readErrors.get(path);
+    if (error !== undefined) throw error;
     const text = this.files.get(path);
     if (text === undefined) throw new MissingFileError(path);
     return text;
@@ -215,6 +218,29 @@ describe("a missing global config", () => {
   test("a missing global config names the HARNESS_CONFIG path it looked for", async () => {
     const result = await load({ env: { HARNESS_CONFIG: CUSTOM_PATH } });
     assert.equal(problems(result)[0]?.file, CUSTOM_PATH);
+  });
+});
+
+describe("an unreadable config file", () => {
+  test("an unreadable global config is refused as an unreadable file", async () => {
+    const host = new FakeHost();
+    host.readErrors.set(DEFAULT_PATH, new Error("permission denied"));
+    const { runners } = fakeRunners({ claude: true, codex: true });
+    const result = await loadConfig({ machine: "medium", repoRoot: REPO, host, runners });
+    const found = problems(result);
+    assert.deepEqual(found.map((p) => [p.kind, p.file]), [["unreadable-file", DEFAULT_PATH]]);
+    assert.match(found[0]?.message ?? "", /permission denied/);
+  });
+
+  test("an unreadable repo config is refused as an unreadable file naming its path", async () => {
+    const host = new FakeHost();
+    host.files.set(DEFAULT_PATH, JSON.stringify(globalConfig()));
+    host.readErrors.set(REPO_PATH, new Error("is a directory"));
+    const { runners } = fakeRunners({ claude: true, codex: true });
+    const result = await loadConfig({ machine: "medium", repoRoot: REPO, host, runners });
+    const found = problems(result);
+    assert.deepEqual(found.map((p) => [p.kind, p.file]), [["unreadable-file", REPO_PATH]]);
+    assert.match(found[0]?.message ?? "", /is a directory/);
   });
 });
 
@@ -497,6 +523,12 @@ describe("a state machine that names what does not exist", () => {
     assert.deepEqual(pointers(await load({ global: config })), ["/stateMachines/medium/stations/deploy"]);
   });
 
+  test("a machine listing a station the global stations section lacks names the stations section", async () => {
+    const config = globalConfig();
+    config["stateMachines"].medium.stations.deploy = {};
+    assert.match(problems(await load({ global: config }))[0]?.message ?? "", /stations section/);
+  });
+
   test("a station naming a runner the runners section lacks is refused", async () => {
     const config = globalConfig();
     config["stations"].refactor.runner = "gemini";
@@ -565,5 +597,27 @@ describe("a runner that is not installed", () => {
   test("a runner only another machine uses need not be installed", async () => {
     const result = await load({ installed: { claude: true, codex: false } });
     assert.ok(result.ok);
+  });
+
+  test("a station whose runner throws during its installed check is refused as not installed", async () => {
+    const host = new FakeHost();
+    host.files.set(DEFAULT_PATH, JSON.stringify(globalConfig()));
+    const runners: RunnerTable = {
+      claude: (): Runner => ({
+        async run(): Promise<StationReport> {
+          throw new Error("no run");
+        },
+        async resume(): Promise<StationReport> {
+          throw new Error("no resume");
+        },
+        async installed(): Promise<boolean> {
+          throw new Error("spawn failed");
+        },
+      }),
+    };
+    const result = await loadConfig({ machine: "medium", repoRoot: REPO, host, runners });
+    const found = problems(result);
+    assert.deepEqual(found.map((p) => p.kind), ["runner-not-installed"]);
+    assert.match(found[0]?.message ?? "", /spawn failed/);
   });
 });
