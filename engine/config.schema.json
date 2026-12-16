@@ -1,0 +1,129 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Maxastrand04/harness/engine/config.schema.json",
+  "title": "Harness global config",
+  "description": "The user's runners, stations, state machines and host settings (ADR-0014).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["runners", "stations", "stateMachines"],
+  "properties": {
+    "$schema": { "type": "string" },
+    "runners": {
+      "description": "Each runner's settings, keyed by the runner's name (ADR-0002).",
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/runner" }
+    },
+    "stations": {
+      "description": "Every station any state machine may use, keyed by the station's name.",
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/station" }
+    },
+    "stateMachines": {
+      "description": "Every state machine a run may start, keyed by the machine's name.",
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/stateMachine" }
+    },
+    "keybindings": {
+      "description": "Action names mapped to chords, read by every host and never by the engine (ADR-0015).",
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
+    "hosts": {
+      "description": "Each host's own settings, keyed by the host's name, read by that host and never by the engine.",
+      "type": "object"
+    }
+  },
+  "$defs": {
+    "names": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "runner": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allow": { "$ref": "#/$defs/names", "description": "Tools a session may use, in the runner's own syntax." },
+        "deny": { "$ref": "#/$defs/names", "description": "Tools a session may never use, in the runner's own syntax." },
+        "extraFolders": { "$ref": "#/$defs/names", "description": "Folders outside the project a session may read." },
+        "budget": { "type": "number", "exclusiveMinimum": 0, "description": "The most one session may spend, in US dollars." }
+      }
+    },
+    "station": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["skill", "runner", "model"],
+      "properties": {
+        "skill": { "type": "string", "minLength": 1, "description": "The skill the station's prompt tells the runner to run." },
+        "runner": { "type": "string", "minLength": 1, "description": "The runner's name, a key in `runners`." },
+        "model": { "type": "string", "minLength": 1, "description": "The model name, in the runner's own spelling." },
+        "rerunRunner": { "type": "string", "minLength": 1, "description": "The runner after a fail. Defaults to `runner`." },
+        "rerunModel": { "type": "string", "minLength": 1, "description": "The model after a fail. Defaults to `model`." },
+        "allow": { "$ref": "#/$defs/names", "description": "Allow-list entries added to the runner's own list (ADR-0002)." },
+        "validators": { "$ref": "#/$defs/names", "description": "Validator names, run in this order after the station passes." }
+      }
+    },
+    "stateMachine": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["start", "defaultVisitLimit", "stations"],
+      "properties": {
+        "start": { "type": "string", "minLength": 1, "description": "The station a run enters first, a key in `stations`." },
+        "defaultVisitLimit": { "type": "integer", "minimum": 1, "description": "The visit limit of every station that sets none." },
+        "inputs": {
+          "description": "Every input a run takes, keyed by its name (ADR-0012).",
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["required"],
+            "properties": { "required": { "type": "boolean" } }
+          }
+        },
+        "validators": {
+          "description": "Validators this machine ships, keyed by name (ADR-0010).",
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/validator" }
+        },
+        "stations": {
+          "description": "The machine's stations, each a key in the global `stations`, with where each outcome goes.",
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": { "$ref": "#/$defs/transitions" }
+        }
+      }
+    },
+    "transitions": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "next": {
+          "description": "The station each outcome moves to. An outcome with no entry ends the run.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "pass": { "type": "string", "minLength": 1 },
+            "fail": { "type": "string", "minLength": 1 }
+          }
+        },
+        "visitLimit": { "type": "integer", "minimum": 1, "description": "The most times one run may enter this station." }
+      }
+    },
+    "validator": {
+      "description": "A shell command that passes on exit 0, or the PR's CI checks.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["command"],
+          "properties": { "command": { "type": "string", "minLength": 1 } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["ci"],
+          "properties": { "ci": { "const": true } }
+        }
+      ]
+    }
+  }
+}

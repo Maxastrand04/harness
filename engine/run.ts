@@ -5,8 +5,10 @@ import {
   MissingInputError,
   NoHaltedRunError,
   RunInProgressError,
+  UnknownInputError,
   UnknownRunnerError,
   UnknownStationError,
+  messageOf,
 } from "./errors.ts";
 import type { Outcome, StateMachine, StationDefinition } from "./machine.ts";
 import type { RunSnapshot, SessionRef } from "./snapshot.ts";
@@ -63,6 +65,7 @@ interface Wiring {
  * @throws {UnknownRunnerError} A station's runner or rerun runner is not in the runner table.
  * @throws {RunInProgressError} The branch already has a run that has not ended.
  * @throws {MissingInputError} A required input the machine declares has no value.
+ * @throws {UnknownInputError} An input has a value but the machine does not declare it.
  * @throws {UnknownStationError} The machine's `start` or a station's `next` names a station it does not define.
  */
 export async function startRun(options: StartRunOptions): Promise<RunEnd> {
@@ -138,8 +141,8 @@ async function resumeStation(run: RunSnapshot, session: SessionRef, answer: stri
       allow: stationNamed(resumed.machine, name).allow ?? [],
     });
   } catch (error) {
-    const cause = error instanceof Error ? error.message : String(error);
-    return end(resumed, "halt", `Station "${name}" could not resume session "${session.id}": ${cause}`, wiring.host);
+    const question = `Station "${name}" could not resume session "${session.id}": ${messageOf(error)}`;
+    return end(resumed, "halt", question, wiring.host);
   }
   if (report.sessionId !== session.id) {
     const question = `Station "${name}" asked to resume session "${session.id}" but the runner reported "${report.sessionId}"`;
@@ -167,8 +170,8 @@ async function runStation(run: RunSnapshot, name: string, wiring: Wiring): Promi
       allow: station.allow ?? [],
     });
   } catch (error) {
-    const cause = error instanceof Error ? error.message : String(error);
-    return end(entered, "halt", `Station "${name}" could not start on runner "${runner}": ${cause}`, wiring.host);
+    const question = `Station "${name}" could not start on runner "${runner}": ${messageOf(error)}`;
+    return end(entered, "halt", question, wiring.host);
   }
   return follow(entered, report, { id: report.sessionId, runner, model }, wiring);
 }
@@ -279,5 +282,8 @@ function requireStations(machine: StateMachine): void {
 function requireInputs(machine: StateMachine, inputs: Readonly<Record<string, string>>): void {
   for (const [name, declaration] of Object.entries(machine.inputs)) {
     if (declaration.required && !Object.hasOwn(inputs, name)) throw new MissingInputError(name);
+  }
+  for (const name of Object.keys(inputs)) {
+    if (!Object.hasOwn(machine.inputs, name)) throw new UnknownInputError(name);
   }
 }

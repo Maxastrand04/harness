@@ -33,7 +33,7 @@ The one JSON file holding a user's runners, stations, state machines and host se
 _Avoid_: User config, userConfig, settings
 
 **Repo config**:
-The `.harness/` folder inside a project repo, which defines that repo's validators.
+The `.harness/` folder inside a project repo, whose `config.json` defines that repo's validators; a repo without one adds none.
 _Avoid_: Project settings, `.config`
 
 **State machine**:
@@ -60,7 +60,7 @@ _Avoid_: Retry count, max loops
 - A **Host** runs many **Runs** over its life; a **Run** belongs to one **Host** and one **State machine**
 - A **Run** starts one **Runner** session per **Station** visit, except a visit that answers a **Halt**, which resumes the halted session
 - A **Validator** is named in a station definition and defined by the **State machine** or by the **Repo config** of the repo the run is in; the **Repo config**'s wins on a name clash
-- A **State machine** declares zero or more **Inputs**; a **Run** gets a value for every required one
+- A **State machine** declares zero or more **Inputs**; a **Run** gets a value for every required one and for none the **State machine** does not declare
 - A **Run** reads one **Global config** and the **Repo config** of the repo it runs in
 
 ## Example dialogue

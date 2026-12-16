@@ -1,0 +1,623 @@
+import { describe, test } from "node:test";
+import assert from "node:assert/strict";
+
+import { MissingFileError } from "../host/host.ts";
+import type { Host, HostProcess } from "../host/host.ts";
+import type { RunSnapshot } from "../engine/snapshot.ts";
+import type { Runner, RunnerTable, StationReport } from "../runner/runner.ts";
+import { loadConfig } from "../engine/config.ts";
+import type { ConfigProblem, LoadResult, LoadedConfig } from "../engine/config.ts";
+import { startRun } from "../engine/run.ts";
+
+// ---------------------------------------------------------------------------
+// Fakes (PCR-0003). State lives in values each test builds, never at module
+// top level (PCR-0002).
+// ---------------------------------------------------------------------------
+
+const HOME = "/home/user";
+const DEFAULT_PATH = "/home/user/.config/harness/config.json";
+const CUSTOM_PATH = "/elsewhere/harness.json";
+const REPO = "/work/repo";
+const REPO_PATH = "/work/repo/.harness/config.json";
+
+class FakeHost implements Host {
+  readonly files = new Map<string, string>();
+  readonly readErrors = new Map<string, Error>();
+  readonly env = new Map<string, string>();
+  readonly snapshots = new Map<string, RunSnapshot>();
+
+  async readTextFile(path: string): Promise<string> {
+    const error = this.readErrors.get(path);
+    if (error !== undefined) throw error;
+    const text = this.files.get(path);
+    if (text === undefined) throw new MissingFileError(path);
+    return text;
+  }
+
+  async environmentVariable(name: string): Promise<string | undefined> {
+    return this.env.get(name);
+  }
+
+  async homeFolder(): Promise<string> {
+    return HOME;
+  }
+
+  async saveSnapshot(snapshot: RunSnapshot): Promise<void> {
+    this.snapshots.set(snapshot.branch, structuredClone(snapshot));
+  }
+
+  async loadSnapshot(branch: string): Promise<RunSnapshot | undefined> {
+    return this.snapshots.get(branch);
+  }
+
+  async headCommit(): Promise<string> {
+    return "c0";
+  }
+
+  async sendProgress(): Promise<void> {}
+
+  startProcess(): HostProcess {
+    throw new Error("the fake host starts no process");
+  }
+}
+
+/** Runners that pass every station, recording each station's model. `installed` says which report themselves installed. */
+function fakeRunners(installed: Record<string, boolean>): { runners: RunnerTable; models: string[] } {
+  const models: string[] = [];
+  const runners: Record<string, RunnerTable[string]> = {};
+  for (const [name, isInstalled] of Object.entries(installed)) {
+    runners[name] = (): Runner => ({
+      async run(request): Promise<StationReport> {
+        models.push(request.model);
+        return { result: "pass", reason: "done", question: undefined, sessionId: `${name}-1` };
+      },
+      async resume(): Promise<StationReport> {
+        throw new Error("no resume in these tests");
+      },
+      async installed(): Promise<boolean> {
+        return isInstalled;
+      },
+    });
+  }
+  return { runners, models };
+}
+
+type Json = Record<string, any>;
+
+/** A valid global config: two machines over three shared stations, on runners `claude` and `codex`. */
+function globalConfig(): Json {
+  return {
+    runners: {
+      claude: { allow: ["Bash(npm test)"], deny: ["Read(~/.ssh/**)"], extraFolders: ["/tmp/shared"], budget: 5 },
+      codex: {},
+    },
+    stations: {
+      implement: { skill: "implement-ticket", runner: "claude", model: "opus", rerunModel: "opus-big", validators: ["tests"] },
+      refactor: { skill: "refactor-ticket", runner: "claude", model: "sonnet", allow: ["Bash(git mv *)"] },
+      review: { skill: "review-diff", runner: "codex", model: "gpt" },
+    },
+    stateMachines: {
+      medium: {
+        start: "implement",
+        defaultVisitLimit: 2,
+        inputs: { ticket: { required: true }, note: { required: false } },
+        validators: { tests: { command: "npm test" }, ci: { ci: true } },
+        stations: {
+          implement: { next: { pass: "refactor", fail: "implement" }, visitLimit: 3 },
+          refactor: {},
+        },
+      },
+      review: {
+        start: "review",
+        defaultVisitLimit: 1,
+        stations: { review: {} },
+      },
+    },
+  };
+}
+
+interface Setup {
+  readonly global?: Json | string;
+  readonly repo?: Json | string;
+  readonly env?: Record<string, string>;
+  readonly installed?: Record<string, boolean>;
+  readonly machine?: string;
+  readonly at?: string;
+  readonly repoRoot?: string;
+}
+
+/** Write the files into a fake host and load the config. */
+async function load(setup: Setup = {}): Promise<LoadResult> {
+  const host = new FakeHost();
+  const global = setup.global ?? globalConfig();
+  host.files.set(setup.at ?? DEFAULT_PATH, typeof global === "string" ? global : JSON.stringify(global));
+  if (setup.repo !== undefined) {
+    host.files.set(REPO_PATH, typeof setup.repo === "string" ? setup.repo : JSON.stringify(setup.repo));
+  }
+  for (const [name, value] of Object.entries(setup.env ?? {})) host.env.set(name, value);
+  const { runners } = fakeRunners(setup.installed ?? { claude: true, codex: true });
+  return loadConfig({ machine: setup.machine ?? "medium", repoRoot: setup.repoRoot ?? REPO, host, runners });
+}
+
+function loaded(result: LoadResult): LoadedConfig {
+  assert.ok(result.ok, `expected the config to load, got ${JSON.stringify(result.ok ? [] : result.problems)}`);
+  return result.config;
+}
+
+function problems(result: LoadResult): readonly ConfigProblem[] {
+  assert.ok(!result.ok, "expected the config to be refused");
+  return result.problems;
+}
+
+function kinds(result: LoadResult): string[] {
+  return problems(result).map((p) => p.kind);
+}
+
+function pointers(result: LoadResult): string[] {
+  return problems(result).map((p) => p.pointer);
+}
+
+// ---------------------------------------------------------------------------
+// Finding and reading the files
+// ---------------------------------------------------------------------------
+
+describe("finding the global config", () => {
+  test("the global config is read from the home folder's .config/harness/config.json when HARNESS_CONFIG is not set", async () => {
+    const result = await load();
+    assert.equal(loaded(result).machine.start, "implement");
+  });
+
+  test("the global config is read from the path HARNESS_CONFIG names", async () => {
+    const result = await load({ env: { HARNESS_CONFIG: CUSTOM_PATH }, at: CUSTOM_PATH });
+    assert.equal(loaded(result).machine.start, "implement");
+  });
+
+  test("HARNESS_CONFIG wins over a file at the default path", async () => {
+    const host = new FakeHost();
+    host.files.set(DEFAULT_PATH, JSON.stringify({ ...globalConfig(), stateMachines: {} }));
+    host.files.set(CUSTOM_PATH, JSON.stringify(globalConfig()));
+    host.env.set("HARNESS_CONFIG", CUSTOM_PATH);
+    const { runners } = fakeRunners({ claude: true, codex: true });
+    const result = await loadConfig({ machine: "medium", repoRoot: REPO, host, runners });
+    assert.equal(loaded(result).machine.start, "implement");
+  });
+
+  test("an empty HARNESS_CONFIG falls back to the default path", async () => {
+    const result = await load({ env: { HARNESS_CONFIG: "" } });
+    assert.equal(loaded(result).machine.start, "implement");
+  });
+
+  test("a repo with no repo config loads", async () => {
+    const result = await load();
+    assert.ok(result.ok);
+  });
+
+  test("a repo root written with a trailing slash still finds the repo config", async () => {
+    const config = globalConfig();
+    config["stations"].refactor.validators = ["lint"];
+    const result = await load({
+      global: config,
+      repo: { validators: { lint: { command: "npm run lint" } } },
+      repoRoot: `${REPO}/`,
+    });
+    assert.ok(result.ok);
+  });
+});
+
+describe("a missing global config", () => {
+  test("a missing global config is refused as a missing file", async () => {
+    const result = await load({ at: "/nowhere.json" });
+    assert.deepEqual(kinds(result), ["missing-file"]);
+  });
+
+  test("a missing global config names the default path it looked for", async () => {
+    const result = await load({ at: "/nowhere.json" });
+    assert.equal(problems(result)[0]?.file, DEFAULT_PATH);
+  });
+
+  test("a missing global config names the HARNESS_CONFIG path it looked for", async () => {
+    const result = await load({ env: { HARNESS_CONFIG: CUSTOM_PATH } });
+    assert.equal(problems(result)[0]?.file, CUSTOM_PATH);
+  });
+});
+
+describe("an unreadable config file", () => {
+  test("an unreadable global config is refused as an unreadable file", async () => {
+    const host = new FakeHost();
+    host.readErrors.set(DEFAULT_PATH, new Error("permission denied"));
+    const { runners } = fakeRunners({ claude: true, codex: true });
+    const result = await loadConfig({ machine: "medium", repoRoot: REPO, host, runners });
+    const found = problems(result);
+    assert.deepEqual(found.map((p) => [p.kind, p.file]), [["unreadable-file", DEFAULT_PATH]]);
+    assert.match(found[0]?.message ?? "", /permission denied/);
+  });
+
+  test("an unreadable repo config is refused as an unreadable file naming its path", async () => {
+    const host = new FakeHost();
+    host.files.set(DEFAULT_PATH, JSON.stringify(globalConfig()));
+    host.readErrors.set(REPO_PATH, new Error("is a directory"));
+    const { runners } = fakeRunners({ claude: true, codex: true });
+    const result = await loadConfig({ machine: "medium", repoRoot: REPO, host, runners });
+    const found = problems(result);
+    assert.deepEqual(found.map((p) => [p.kind, p.file]), [["unreadable-file", REPO_PATH]]);
+    assert.match(found[0]?.message ?? "", /is a directory/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Building the requested machine
+// ---------------------------------------------------------------------------
+
+describe("building the requested state machine", () => {
+  test("the machine carries the requested machine's name", async () => {
+    assert.equal(loaded(await load()).machine.name, "medium");
+  });
+
+  test("the machine carries the requested machine's start station", async () => {
+    assert.equal(loaded(await load({ machine: "review" })).machine.start, "review");
+  });
+
+  test("the machine carries its default visit limit", async () => {
+    assert.equal(loaded(await load()).machine.defaultVisitLimit, 2);
+  });
+
+  test("the machine holds exactly the stations it lists", async () => {
+    assert.deepEqual(Object.keys(loaded(await load()).machine.stations).sort(), ["implement", "refactor"]);
+  });
+
+  test("a station gets its skill from the global stations section", async () => {
+    assert.equal(loaded(await load()).machine.stations["implement"]?.skill, "implement-ticket");
+  });
+
+  test("a station gets its runner from the global stations section", async () => {
+    assert.equal(loaded(await load()).machine.stations["implement"]?.runner, "claude");
+  });
+
+  test("a station gets its model from the global stations section", async () => {
+    assert.equal(loaded(await load()).machine.stations["refactor"]?.model, "sonnet");
+  });
+
+  test("a station gets its rerun runner from the global stations section", async () => {
+    const config = globalConfig();
+    config["stations"].implement.rerunRunner = "codex";
+    assert.equal(loaded(await load({ global: config })).machine.stations["implement"]?.rerunRunner, "codex");
+  });
+
+  test("a station gets its rerun model from the global stations section", async () => {
+    assert.equal(loaded(await load()).machine.stations["implement"]?.rerunModel, "opus-big");
+  });
+
+  test("a station gets its allow-list additions from the global stations section", async () => {
+    assert.deepEqual(loaded(await load()).machine.stations["refactor"]?.allow, ["Bash(git mv *)"]);
+  });
+
+  test("a station gets its validator names from the global stations section", async () => {
+    assert.deepEqual(loaded(await load()).machine.stations["implement"]?.validators, ["tests"]);
+  });
+
+  test("a station gets its transitions from the machine", async () => {
+    const next = loaded(await load()).machine.stations["implement"]?.next;
+    assert.deepEqual(next, { pass: "refactor", fail: "implement" });
+  });
+
+  test("a station the machine gives no transitions ends the run on every outcome", async () => {
+    assert.deepEqual(loaded(await load()).machine.stations["refactor"]?.next, {});
+  });
+
+  test("a station gets its visit limit from the machine", async () => {
+    assert.equal(loaded(await load()).machine.stations["implement"]?.visitLimit, 3);
+  });
+
+  test("the machine carries its declared inputs", async () => {
+    const inputs = loaded(await load()).machine.inputs;
+    assert.deepEqual(inputs, { ticket: { required: true }, note: { required: false } });
+  });
+
+  test("a machine that declares no inputs carries none", async () => {
+    assert.deepEqual(loaded(await load({ machine: "review" })).machine.inputs, {});
+  });
+
+  test("the machine carries its own validators", async () => {
+    assert.deepEqual(loaded(await load()).machine.validators["ci"], { ci: true });
+  });
+
+  test("the machine carries a validator only the repo config defines", async () => {
+    const result = await load({ repo: { validators: { lint: { command: "npm run lint" } } } });
+    assert.deepEqual(loaded(result).machine.validators["lint"], { command: "npm run lint" });
+  });
+
+  test("the repo config's validator wins over the machine's of the same name", async () => {
+    const result = await load({ repo: { validators: { tests: { command: "npm run test:all" } } } });
+    assert.deepEqual(loaded(result).machine.validators["tests"], { command: "npm run test:all" });
+  });
+
+  test("a loaded machine runs its start station on the station's model", async () => {
+    const host = new FakeHost();
+    host.files.set(DEFAULT_PATH, JSON.stringify(globalConfig()));
+    const { runners, models } = fakeRunners({ claude: true, codex: true });
+    const result = await loadConfig({ machine: "medium", repoRoot: REPO, host, runners });
+    await startRun({ machine: loaded(result).machine, branch: "b", inputs: { ticket: "#5" }, host, runners });
+    assert.equal(models[0], "opus");
+  });
+});
+
+describe("the sections the host reads", () => {
+  test("a runner's settings carry its allow list", async () => {
+    assert.deepEqual(loaded(await load()).runners["claude"]?.allow, ["Bash(npm test)"]);
+  });
+
+  test("a runner's settings carry its deny list", async () => {
+    assert.deepEqual(loaded(await load()).runners["claude"]?.deny, ["Read(~/.ssh/**)"]);
+  });
+
+  test("a runner's settings carry its extra folders", async () => {
+    assert.deepEqual(loaded(await load()).runners["claude"]?.extraFolders, ["/tmp/shared"]);
+  });
+
+  test("a runner's settings carry its budget", async () => {
+    assert.equal(loaded(await load()).runners["claude"]?.budget, 5);
+  });
+
+  test("a runner that sets no allow list gets an empty one", async () => {
+    assert.deepEqual(loaded(await load()).runners["codex"]?.allow, []);
+  });
+
+  test("a runner that sets no deny list gets an empty one", async () => {
+    assert.deepEqual(loaded(await load()).runners["codex"]?.deny, []);
+  });
+
+  test("a runner that sets no extra folders gets an empty list", async () => {
+    assert.deepEqual(loaded(await load()).runners["codex"]?.extraFolders, []);
+  });
+
+  test("a runner that sets no budget has none", async () => {
+    const codex = loaded(await load()).runners["codex"];
+    assert.ok(codex !== undefined && codex.budget === undefined);
+  });
+
+  test("the keybindings section reaches the host as written", async () => {
+    const result = await load({ global: { ...globalConfig(), keybindings: { "pane.toggle": "ctrl+h" } } });
+    assert.deepEqual(loaded(result).keybindings, { "pane.toggle": "ctrl+h" });
+  });
+
+  test("a config with no keybindings section gives none", async () => {
+    assert.deepEqual(loaded(await load()).keybindings, {});
+  });
+
+  test("the hosts section reaches the host as written, whatever each block holds", async () => {
+    const hosts = { claudeCode: { paneWidth: 40, nested: { anything: [1, "two"] } }, opencode: "dark" };
+    const result = await load({ global: { ...globalConfig(), hosts } });
+    assert.deepEqual(loaded(result).hosts, hosts);
+  });
+
+  test("a config with no hosts section gives none", async () => {
+    assert.deepEqual(loaded(await load()).hosts, {});
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A config that breaks the schema
+// ---------------------------------------------------------------------------
+
+describe("a config that breaks the schema", () => {
+  test("a value of the wrong type is a schema problem", async () => {
+    const config = globalConfig();
+    config["stations"].implement.model = 5;
+    assert.deepEqual(kinds(await load({ global: config })), ["schema"]);
+  });
+
+  test("a schema problem points at the value at fault", async () => {
+    const config = globalConfig();
+    config["stations"].implement.model = 5;
+    assert.deepEqual(pointers(await load({ global: config })), ["/stations/implement/model"]);
+  });
+
+  test("a schema problem names the global config's path", async () => {
+    const config = globalConfig();
+    config["stations"].implement.model = 5;
+    assert.equal(problems(await load({ global: config }))[0]?.file, DEFAULT_PATH);
+  });
+
+  test("every schema problem in the file is listed", async () => {
+    const config = globalConfig();
+    config["stations"].implement.model = 5;
+    config["runners"].claude.budget = "lots";
+    const found = pointers(await load({ global: config })).sort();
+    assert.deepEqual(found, ["/runners/claude/budget", "/stations/implement/model"]);
+  });
+
+  test("a station missing a required setting is a schema problem", async () => {
+    const config = globalConfig();
+    delete config["stations"].refactor.model;
+    assert.deepEqual(kinds(await load({ global: config })), ["schema"]);
+  });
+
+  test("an unknown key is a schema problem", async () => {
+    const config = globalConfig();
+    config["stations"].implement.modle = "opus";
+    assert.deepEqual(kinds(await load({ global: config })), ["schema"]);
+  });
+
+  test("a $schema key is not an unknown key", async () => {
+    const result = await load({ global: { ...globalConfig(), $schema: "./config.schema.json" } });
+    assert.ok(result.ok);
+  });
+
+  test("a config missing a required section is a schema problem", async () => {
+    const config = globalConfig();
+    delete config["stations"];
+    assert.deepEqual(kinds(await load({ global: config })), ["schema"]);
+  });
+
+  test("a visit limit of zero is a schema problem", async () => {
+    const config = globalConfig();
+    config["stateMachines"].medium.stations.implement.visitLimit = 0;
+    assert.deepEqual(pointers(await load({ global: config })), ["/stateMachines/medium/stations/implement/visitLimit"]);
+  });
+
+  test("a validator that is neither a command nor CI is a schema problem", async () => {
+    const config = globalConfig();
+    config["stateMachines"].medium.validators.tests = { script: "npm test" };
+    assert.deepEqual(kinds(await load({ global: config })), ["schema"]);
+  });
+
+  test("a keybinding whose chord is not text is a schema problem", async () => {
+    const result = await load({ global: { ...globalConfig(), keybindings: { "pane.toggle": 7 } } });
+    assert.deepEqual(pointers(result), ["/keybindings/pane.toggle"]);
+  });
+
+  test("a schema problem in the repo config names the repo config's path", async () => {
+    const result = await load({ repo: { validators: { lint: { command: 3 } } } });
+    assert.equal(problems(result)[0]?.file, REPO_PATH);
+  });
+
+  test("an unknown key in the repo config is a schema problem", async () => {
+    const result = await load({ repo: { stations: {} } });
+    assert.deepEqual(kinds(result), ["schema"]);
+  });
+
+  test("a global config that is not JSON is refused as invalid JSON", async () => {
+    assert.deepEqual(kinds(await load({ global: "{ not json" })), ["invalid-json"]);
+  });
+
+  test("a repo config that is not JSON is refused as invalid JSON naming its path", async () => {
+    const found = problems(await load({ repo: "{ not json" }));
+    assert.deepEqual(found.map((p) => [p.kind, p.file]), [["invalid-json", REPO_PATH]]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Names that point at nothing
+// ---------------------------------------------------------------------------
+
+describe("a state machine that names what does not exist", () => {
+  test("a requested machine the config does not define is refused", async () => {
+    assert.deepEqual(kinds(await load({ machine: "huge" })), ["unknown-machine"]);
+  });
+
+  test("a requested machine named like an inherited object property is refused", async () => {
+    assert.deepEqual(kinds(await load({ machine: "constructor" })), ["unknown-machine"]);
+  });
+
+  test("a transition naming a station the machine does not list is refused", async () => {
+    const config = globalConfig();
+    config["stateMachines"].medium.stations.refactor = { next: { pass: "deploy" } };
+    assert.deepEqual(kinds(await load({ global: config })), ["unknown-station"]);
+  });
+
+  test("a refused transition points at the transition", async () => {
+    const config = globalConfig();
+    config["stateMachines"].medium.stations.refactor = { next: { pass: "deploy" } };
+    assert.deepEqual(pointers(await load({ global: config })), ["/stateMachines/medium/stations/refactor/next/pass"]);
+  });
+
+  test("a start naming a station the machine does not list is refused", async () => {
+    const config = globalConfig();
+    config["stateMachines"].medium.start = "review";
+    assert.deepEqual(kinds(await load({ global: config })), ["unknown-station"]);
+  });
+
+  test("a machine listing a station the global stations section lacks is refused", async () => {
+    const config = globalConfig();
+    config["stateMachines"].medium.stations.deploy = {};
+    assert.deepEqual(pointers(await load({ global: config })), ["/stateMachines/medium/stations/deploy"]);
+  });
+
+  test("a machine listing a station the global stations section lacks names the stations section", async () => {
+    const config = globalConfig();
+    config["stateMachines"].medium.stations.deploy = {};
+    assert.match(problems(await load({ global: config }))[0]?.message ?? "", /stations section/);
+  });
+
+  test("a station naming a runner the runners section lacks is refused", async () => {
+    const config = globalConfig();
+    config["stations"].refactor.runner = "gemini";
+    const found = await load({ global: config, installed: { claude: true, codex: true, gemini: true } });
+    assert.deepEqual(kinds(found), ["unknown-runner"]);
+  });
+
+  test("a station naming a validator neither its machine nor the repo config defines is refused", async () => {
+    const config = globalConfig();
+    config["stations"].refactor.validators = ["lint"];
+    assert.deepEqual(kinds(await load({ global: config })), ["unknown-validator"]);
+  });
+
+  test("a station naming a validator only the repo config defines loads", async () => {
+    const config = globalConfig();
+    config["stations"].refactor.validators = ["lint"];
+    const result = await load({ global: config, repo: { validators: { lint: { command: "npm run lint" } } } });
+    assert.deepEqual(loaded(result).machine.stations["refactor"]?.validators, ["lint"]);
+  });
+
+  test("a refused validator points at the station's validator entry", async () => {
+    const config = globalConfig();
+    config["stations"].refactor.validators = ["tests", "lint"];
+    assert.deepEqual(pointers(await load({ global: config })), ["/stations/refactor/validators/1"]);
+  });
+
+  test("a validator another machine defines does not count for this machine", async () => {
+    const config = globalConfig();
+    config["stateMachines"].review.validators = { lint: { command: "npm run lint" } };
+    config["stations"].refactor.validators = ["lint"];
+    assert.deepEqual(kinds(await load({ global: config })), ["unknown-validator"]);
+  });
+
+  test("a station of another machine naming an unknown validator does not stop this machine", async () => {
+    const config = globalConfig();
+    config["stations"].review.validators = ["lint"];
+    assert.ok((await load({ global: config })).ok);
+  });
+
+  test("every broken name in the machine is listed", async () => {
+    const config = globalConfig();
+    config["stateMachines"].medium.stations.refactor = { next: { pass: "deploy" } };
+    config["stations"].refactor.validators = ["lint"];
+    assert.deepEqual(kinds(await load({ global: config })).sort(), ["unknown-station", "unknown-validator"]);
+  });
+});
+
+describe("a runner that is not installed", () => {
+  test("a station on a runner that reports itself not installed is refused", async () => {
+    const result = await load({ installed: { claude: false, codex: true } });
+    assert.deepEqual(kinds(result), ["runner-not-installed"]);
+  });
+
+  test("a station on a runner the runner table lacks is refused as not installed", async () => {
+    const result = await load({ installed: { codex: true } });
+    assert.deepEqual(kinds(result), ["runner-not-installed"]);
+  });
+
+  test("a station whose rerun runner is not installed is refused", async () => {
+    const config = globalConfig();
+    config["stations"].implement.rerunRunner = "codex";
+    const result = await load({ global: config, installed: { claude: true, codex: false } });
+    assert.deepEqual(kinds(result), ["runner-not-installed"]);
+  });
+
+  test("a runner only another machine uses need not be installed", async () => {
+    const result = await load({ installed: { claude: true, codex: false } });
+    assert.ok(result.ok);
+  });
+
+  test("a station whose runner throws during its installed check is refused as not installed", async () => {
+    const host = new FakeHost();
+    host.files.set(DEFAULT_PATH, JSON.stringify(globalConfig()));
+    const runners: RunnerTable = {
+      claude: (): Runner => ({
+        async run(): Promise<StationReport> {
+          throw new Error("no run");
+        },
+        async resume(): Promise<StationReport> {
+          throw new Error("no resume");
+        },
+        async installed(): Promise<boolean> {
+          throw new Error("spawn failed");
+        },
+      }),
+    };
+    const result = await loadConfig({ machine: "medium", repoRoot: REPO, host, runners });
+    const found = problems(result);
+    assert.deepEqual(found.map((p) => p.kind), ["runner-not-installed"]);
+    assert.match(found[0]?.message ?? "", /spawn failed/);
+  });
+});

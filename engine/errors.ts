@@ -1,3 +1,13 @@
+/**
+ * Read the message out of whatever a `catch` caught, for putting it into text for the user.
+ *
+ * @param error The caught value, which may not be an `Error`.
+ * @returns The error's message, or the value as text.
+ */
+export function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 /** A station names a runner the runner table has no entry for. */
 export class UnknownRunnerError extends Error {
   /** The runner name the table lacks. */
@@ -87,6 +97,23 @@ export class MissingInputError extends Error {
   constructor(input: string) {
     super(`The run needs a value for the required input "${input}"`);
     this.name = "MissingInputError";
+    this.input = input;
+  }
+}
+
+/** A run was started with a value for an input its machine does not declare (ADR-0012). */
+export class UnknownInputError extends Error {
+  /** The input the machine does not declare. */
+  readonly input: string;
+
+  /**
+   * Build the error for an undeclared input.
+   *
+   * @param input The input the machine does not declare.
+   */
+  constructor(input: string) {
+    super(`The state machine declares no input named "${input}"`);
+    this.name = "UnknownInputError";
     this.input = input;
   }
 }

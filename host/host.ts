@@ -1,5 +1,22 @@
 import type { RunSnapshot } from "../engine/snapshot.ts";
 
+/** A file the host was asked to read does not exist. */
+export class MissingFileError extends Error {
+  /** The path no file exists at. */
+  readonly path: string;
+
+  /**
+   * Build the error for a missing file.
+   *
+   * @param path The path no file exists at.
+   */
+  constructor(path: string) {
+    super(`No file at "${path}"`);
+    this.name = "MissingFileError";
+    this.path = path;
+  }
+}
+
 /** A process the host started for a runner, with its output as it arrives. */
 export interface HostProcess {
   /** The process's stdout and stderr, one line per item, in the order written. */
@@ -52,6 +69,32 @@ export interface Host {
    * @returns Resolves once the update is shown. A rejection does not stop the run.
    */
   sendProgress(snapshot: RunSnapshot): Promise<void>;
+
+  /**
+   * Read a text file, such as the global config or the repo config. The engine
+   * reads files only through this (ADR-0006).
+   *
+   * @param path The file's absolute path.
+   * @returns The file's text.
+   * @throws {MissingFileError} No file exists at the path.
+   */
+  readTextFile(path: string): Promise<string>;
+
+  /**
+   * Read one environment variable of the process the host runs in, such as
+   * `HARNESS_CONFIG`. The engine reads the environment only through this (ADR-0006).
+   *
+   * @param name The variable's name.
+   * @returns The variable's value, or `undefined` when it is not set.
+   */
+  environmentVariable(name: string): Promise<string | undefined>;
+
+  /**
+   * Find the user's home folder, which holds the default global config path (ADR-0014).
+   *
+   * @returns The home folder's absolute path, such as `/Users/max`.
+   */
+  homeFolder(): Promise<string>;
 
   /**
    * Start a process, for a runner to run its CLI in.
