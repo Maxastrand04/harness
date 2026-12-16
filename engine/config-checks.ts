@@ -130,6 +130,9 @@ const validator: Check = (value, at) => {
   return wrong(at, 'must be an object with either a "command" or "ci": true');
 };
 
+const validatorFailAction: Check = (value, at) =>
+  value === "fail" || value === "halt" || value === "yolo" ? [] : wrong(at, 'must be "fail", "halt" or "yolo"');
+
 const runner = object({
   props: { allow: names, deny: names, extraFolders: names, budget: positiveNumber },
   extra: false,
@@ -145,6 +148,7 @@ const station = object({
     rerunModel: nonEmptyText,
     allow: names,
     validators: names,
+    onValidatorFail: validatorFailAction,
   },
   extra: false,
 });
@@ -177,6 +181,8 @@ export const checkGlobal: Check = object({
     stations: object({ extra: station }),
     stateMachines: object({ extra: stateMachine }),
     keybindings: object({ extra: anyText }),
+    stationRules: names,
+    onValidatorFail: validatorFailAction,
     hosts: object({ extra: anything }),
   },
   extra: false,

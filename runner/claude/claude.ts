@@ -5,7 +5,7 @@ import { REPORT_SCHEMA } from "../runner.ts";
 import type { DeniedCall, Runner, RunnerFactory, StationReport, StationRequest } from "../runner.ts";
 import { answerIn, finished, modelRejected, printedBy, readSession, refusedCalls } from "./output.ts";
 import type { SessionOutput } from "./output.ts";
-import { BASE_PERMISSIONS, covered, homePath, parseRule } from "./permissions.ts";
+import { BASE_PERMISSIONS, commandsIn, covered, homePath, parseRule } from "./permissions.ts";
 import type { Folders, Permissions } from "./permissions.ts";
 
 const COMMAND = "claude";
@@ -99,7 +99,9 @@ async function runSession(
   request: StationRequest,
   resumed: string | undefined,
 ): Promise<StationReport> {
-  const permissions = permissionsFor(settings, request.allow);
+  // Claude checks each part of a joined command on its own, so each part gets a rule.
+  const commandRules = request.commands.flatMap(commandsIn).map((part) => `Bash(${part})`);
+  const permissions = permissionsFor(settings, [...request.allow, ...commandRules]);
   const home = await host.homeFolder();
   const args = argumentsFor(settings, permissions, home, request, resumed);
   const output = await readSession(host.startProcess(COMMAND, args));

@@ -1,5 +1,5 @@
-import type { Host } from "../host/host.ts";
-import type { StateMachine } from "./machine.ts";
+import type { Host, HostProcess } from "../host/host.ts";
+import type { StateMachine, ValidatorDefinition } from "./machine.ts";
 
 /** How long the CI validator waits for a commit's first check to appear, in milliseconds. */
 export const CHECKS_APPEAR_LIMIT = 60_000;
@@ -48,6 +48,30 @@ export interface RunValidatorsOptions {
   readonly host: Host;
 }
 
+/** How long the CI validator waits between two looks at the checks, in milliseconds. */
+const CHECKS_POLL_INTERVAL = 10_000;
+
+/** One validator a station is judged by, under the name the station gives it. */
+export interface NamedValidator {
+  readonly name: string;
+  readonly definition: ValidatorDefinition;
+}
+
+/** The validators that judge a station, in order. None for a station set to `yolo` (ADR-0005). */
+export function validatorsOf(machine: StateMachine, station: string): NamedValidator[] {
+  const definition = machine.stations[station];
+  if (definition === undefined || definition.onValidatorFail === "yolo") return [];
+  return (definition.validators ?? []).flatMap((name) => {
+    const found = machine.validators[name];
+    return found === undefined ? [] : [{ name, definition: found }];
+  });
+}
+
+/** The command that reads the failed log of one GitHub run. */
+export function logCommand(runId: string): string {
+  return `gh run view ${runId} --log-failed`;
+}
+
 /**
  * Judge a station that reported pass by running every validator it names, in
  * order. Call it before following the station's pass transition. Runs the
@@ -57,5 +81,106 @@ export interface RunValidatorsOptions {
  * @returns Every validator that failed, in the order they ran. Empty when the station's pass stands.
  */
 export async function runValidators(options: RunValidatorsOptions): Promise<readonly ValidatorFailure[]> {
-  throw new Error("not implemented");
+  const { machine, station, branch, host } = options;
+  const validators = validatorsOf(machine, station);
+  if (validators.length === 0) return [];
+  const commit = await host.headCommit(branch);
+  const failures: ValidatorFailure[] = [];
+  for (const { name, definition } of validators) {
+    if ("command" in definition) {
+      const { command } = definition;
+      const { exitCode } = await finish(host.startProcess("sh", ["-c", command]));
+      if (exitCode !== 0) failures.push({ kind: "command", validator: name, command, exitCode, commit });
+    } else {
+      const verdict = await judgeChecks(host, branch, commit);
+      if (verdict !== undefined) failures.push({ kind: "ci", validator: name, commit, ...verdict });
+    }
+  }
+  return failures;
+}
+
+/** Read a process to its end. */
+async function finish(process: HostProcess): Promise<{ readonly text: string; readonly exitCode: number }> {
+  const lines: string[] = [];
+  for await (const line of process.output) lines.push(line);
+  return { text: lines.join("\n"), exitCode: await process.exited };
+}
+
+interface Check {
+  readonly name: string;
+  readonly state: "pass" | "fail" | "pending";
+  /** The GitHub Actions run the check belongs to. A check from another service has none. */
+  readonly runId: string | undefined;
+}
+
+/** One entry of `statusCheckRollup`, either a check run or a status another service set. */
+interface RollupEntry {
+  readonly name?: string;
+  readonly context?: string;
+  readonly status?: string;
+  readonly conclusion?: string;
+  readonly state?: string;
+  readonly detailsUrl?: string;
+  readonly targetUrl?: string;
+}
+
+function checkFrom(entry: RollupEntry): Check {
+  const name = entry.name ?? entry.context ?? "unnamed check";
+  const runId = /\/actions\/runs\/(\d+)/.exec(entry.detailsUrl ?? entry.targetUrl ?? "")?.[1];
+  if (entry.status !== undefined && entry.status !== "COMPLETED") return { name, state: "pending", runId };
+  const result = entry.status === undefined ? entry.state : entry.conclusion;
+  if (result === "PENDING" || result === "EXPECTED") return { name, state: "pending", runId };
+  const passed = result === "SUCCESS" || result === "SKIPPED" || result === "NEUTRAL";
+  return { name, state: passed ? "pass" : "fail", runId };
+}
+
+/** The PR's checks on this commit, or why there are none to read yet. */
+async function readChecks(host: Host, branch: string, commit: string): Promise<readonly Check[] | string> {
+  const process = host.startProcess("gh", ["pr", "view", branch, "--json", "headRefOid,statusCheckRollup"]);
+  const { text, exitCode } = await finish(process);
+  if (exitCode !== 0) return `gh found no PR for branch "${branch}", or could not read it (exit code ${exitCode})`;
+  // The output holds stderr too, so take only the JSON object in it.
+  const pr = JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1)) as {
+    readonly headRefOid: string;
+    readonly statusCheckRollup: readonly RollupEntry[] | null;
+  };
+  if (pr.headRefOid !== commit) {
+    return `The PR's head is ${pr.headRefOid}, not ${commit}, so there are no checks for it. Is the commit pushed?`;
+  }
+  const checks = (pr.statusCheckRollup ?? []).map(checkFrom);
+  return checks.length > 0 ? checks : "There are no CI checks on the head commit";
+}
+
+/** Wait for the commit's checks to appear and finish. `undefined` means they all passed. */
+async function judgeChecks(
+  host: Host,
+  branch: string,
+  commit: string,
+): Promise<{ readonly runIds: readonly string[]; readonly reason: string } | undefined> {
+  let appearing = 0;
+  let finishing = 0;
+  for (;;) {
+    const checks = await readChecks(host, branch, commit);
+    if (typeof checks === "string") {
+      if (appearing >= CHECKS_APPEAR_LIMIT) return { runIds: [], reason: checks };
+      appearing += CHECKS_POLL_INTERVAL;
+    } else {
+      const running = checks.filter((check) => check.state === "pending");
+      if (running.length === 0 || finishing >= CHECKS_FINISH_LIMIT) return verdictOn(checks);
+      finishing += CHECKS_POLL_INTERVAL;
+    }
+    await host.wait(CHECKS_POLL_INTERVAL);
+  }
+}
+
+function verdictOn(checks: readonly Check[]): { readonly runIds: readonly string[]; readonly reason: string } | undefined {
+  const named = (state: Check["state"]): string => checks.filter((check) => check.state === state).map((check) => check.name).join(", ");
+  const reasons: string[] = [];
+  if (named("fail") !== "") reasons.push(`Failed checks: ${named("fail")}`);
+  if (named("pending") !== "") {
+    reasons.push(`Checks still running after ${CHECKS_FINISH_LIMIT / 60_000} minutes: ${named("pending")}`);
+  }
+  if (reasons.length === 0) return undefined;
+  const runIds = checks.flatMap((check) => (check.state === "fail" && check.runId !== undefined ? [check.runId] : []));
+  return { runIds: [...new Set(runIds)], reason: reasons.join(". ") };
 }

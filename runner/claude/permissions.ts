@@ -174,7 +174,7 @@ function matches(rule: string, tool: string, target: string | undefined, folders
 }
 
 /** Split a shell command where a second command starts, taking quoted and escaped text as it is. */
-function commandsIn(command: string): string[] {
+export function commandsIn(command: string): string[] {
   const parts: string[] = [];
   let part = "";
   let quote = "";
