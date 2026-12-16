@@ -507,6 +507,80 @@ describe("the denied calls of a report", () => {
     const path = `${PROJECT}-old/a.ts`;
     assert.deepEqual(await denied(refused(["Write", { file_path: path, content: "" }])), [{ tool: "Write", target: path }]);
   });
+
+  test("name the path of a notebook call", async () => {
+    /** A notebook tool names its file in a key of its own. */
+    const call = { notebook_path: "/etc/a.ipynb" };
+    assert.deepEqual(await denied(refused(["NotebookEdit", call])), [{ tool: "NotebookEdit", target: "/etc/a.ipynb" }]);
+  });
+
+  test("name the folder of a search call", async () => {
+    /** A search tool names where it looked as a path. */
+    const call = { pattern: "root", path: "/etc" };
+    assert.deepEqual(await denied(refused(["Grep", call])), [{ tool: "Grep", target: "/etc" }]);
+  });
+
+  test("list a shell call that names no command under a rule with a pattern", async () => {
+    /** A narrowed rule cannot cover a call with nothing to match. */
+    assert.deepEqual(await denied(refused(["Bash", {}])), [{ tool: "Bash", target: undefined }]);
+  });
+
+  test("leave out a file named relative to the project", async () => {
+    /** A relative path is read from the folder the session worked in. */
+    assert.deepEqual(await denied(refused(["Read", { file_path: "src/a.ts" }])), []);
+  });
+
+  test("list a path that leaves the project through a parent folder", async () => {
+    /** A path cannot pass for one inside a folder it leaves. */
+    const path = `${PROJECT}/../other/a.ts`;
+    assert.deepEqual(await denied(refused(["Read", { file_path: path }])), [{ tool: "Read", target: path }]);
+  });
+
+  test("list a file deeper than a single star reaches", async () => {
+    /** One star in a path rule stays within one folder. */
+    const script = refused(["Write", { file_path: "/srv/a/b.ts" }]);
+    assert.equal((await denied(script, { allow: ["Write(//srv/*)"] })).length, 1);
+  });
+
+  test("leave out a page on a domain a rule names", async () => {
+    /** A domain rule covers every page of that host. */
+    const script = refused(["WebFetch", { url: "https://example.com/docs" }]);
+    assert.deepEqual(await denied(script, { allow: ["WebFetch(domain:example.com)"] }), []);
+  });
+
+  test("list a page on another domain than a rule names", async () => {
+    /** A domain rule covers no other host. */
+    const script = refused(["WebFetch", { url: "https://other.example/example.com" }]);
+    assert.equal((await denied(script, { allow: ["WebFetch(domain:example.com)"] })).length, 1);
+  });
+
+  test("leave out a page a wildcard rule matches", async () => {
+    /** A star in the rule of any other tool stands for any text. */
+    const script = refused(["WebFetch", { url: "https://example.com/a/b" }]);
+    assert.deepEqual(await denied(script, { allow: ["WebFetch(https://example.com/*)"] }), []);
+  });
+
+  test("leave out a command that redirects its errors", async () => {
+    /** The `&` of a redirection does not start a second command. */
+    assert.deepEqual(await denied(refused(["Bash", { command: "git status 2>&1" }])), []);
+  });
+
+  test("take an escaped separator as text", async () => {
+    /** An escaped character does not start a second command. */
+    assert.deepEqual(await denied(refused(["Bash", { command: "git log --grep=a\\;b" }])), []);
+  });
+
+  test("list a pipe into a command no rule covers", async () => {
+    /** A pipe starts a second command. */
+    const command = "git status | curl example.com";
+    assert.deepEqual(await denied(refused(["Bash", { command }])), [{ tool: "Bash", target: command }]);
+  });
+
+  test("list a command run beside a background one when no rule covers it", async () => {
+    /** A single `&` starts a second command. */
+    const command = "git status & curl example.com";
+    assert.deepEqual(await denied(refused(["Bash", { command }])), [{ tool: "Bash", target: command }]);
+  });
 });
 
 describe("resuming a Claude session", () => {
@@ -598,6 +672,17 @@ describe("a session that crashes", () => {
     /** A station cannot start without Claude Code. */
     await failure(report(commandMissing()));
   });
+
+  test("says the claude command is missing", async () => {
+    /** The user learns what to install, even with nothing printed. */
+    assert.equal((await failure(report(commandMissing()))).message, "The claude command is missing");
+  });
+
+  test("halts on a nonzero exit even with a valid report", async () => {
+    /** A session that crashed does not pass. */
+    const { lines } = session();
+    assert.equal((await report({ lines, exit: 1 })).result, "halt");
+  });
 });
 
 describe("a session that reaches its budget", () => {
@@ -644,12 +729,40 @@ describe("a final message that does not match the report schema", () => {
     /** The user can answer and have the session report again. */
     assert.equal((await report(session({ ...PASS, result: "done" }))).sessionId, SESSION);
   });
+
+  test("ends as a halt when it has an extra field", async () => {
+    /** The schema allows no other field. */
+    assert.equal((await report(session({ ...PASS, note: "extra" }))).result, "halt");
+  });
+
+  test("ends as a halt when its reason is not text", async () => {
+    /** The reason has to be a string. */
+    assert.equal((await report(session({ ...PASS, reason: 3 }))).result, "halt");
+  });
+
+  test("ends as a halt when its question is neither text nor null", async () => {
+    /** The question has to be a string or null. */
+    assert.equal((await report(session({ ...PASS, question: 3 }))).result, "halt");
+  });
+
+  test("shows the last line printed when Claude named no error", async () => {
+    /** The user still sees what the session said last. */
+    const last = closing({ result: "I am done." });
+    const { question } = await report({ lines: [opening(), last], exit: 0 });
+    assert.ok(question?.includes(last));
+  });
 });
 
 describe("checking whether Claude is installed", () => {
   test("says no when the claude command is missing", async () => {
     /** The config loader can refuse the station before a run starts (ADR-0016). */
     assert.equal(await runnerOn(new FakeHost(commandMissing())).installed(), false);
+  });
+
+  test("says no when the claude command fails", async () => {
+    /** A command that cannot report its version cannot start a station. */
+    const host = new FakeHost({ lines: ["broken install"], exit: 1 });
+    assert.equal(await runnerOn(host).installed(), false);
   });
 
   test("says yes when the claude command answers", async () => {
