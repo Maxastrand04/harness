@@ -21,7 +21,7 @@ export class MissingFileError extends Error {
 export interface HostProcess {
   /** The process's stdout and stderr, one line per item, in the order written. */
   readonly output: AsyncIterable<string>;
-  /** Resolves to the exit code once the process has exited. */
+  /** Resolves to the exit code once the process has exited, or to 127 when the command does not exist. */
   readonly exited: Promise<number>;
   /**
    * Stop the process. Call it when the run is cancelled or the host unloads.

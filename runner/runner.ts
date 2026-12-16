@@ -11,7 +11,41 @@ export interface StationReport {
   readonly question: string | undefined;
   /** The runner session the station ran in, for resuming it later. */
   readonly sessionId: string;
+  /** Each distinct call the session was refused that no allow or deny rule covers, in the order first asked. */
+  readonly denied: readonly DeniedCall[];
 }
+
+/** A tool call a session asked for and was refused, for the user to allow or deny by rule. */
+export interface DeniedCall {
+  /** The tool's name, in the runner's own spelling, such as `Bash`. */
+  readonly tool: string;
+  /** What the call was pointed at, such as a command, path or URL. `undefined` when the call names none. */
+  readonly target: string | undefined;
+}
+
+/**
+ * The JSON Schema of the final message a session's model writes, for a runner
+ * whose CLI enforces one. It is the part of `StationReport` only the model
+ * knows. The runner fills in `sessionId` and `denied` from what its CLI
+ * recorded, never from what the model says.
+ */
+export const REPORT_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["result", "reason", "question"],
+  properties: {
+    result: {
+      type: "string",
+      enum: ["pass", "fail", "halt"],
+      description: "pass when the work is done, fail when it did not succeed, halt when the user has to answer something first.",
+    },
+    reason: { type: "string", description: "Why the station ended this way." },
+    question: {
+      type: ["string", "null"],
+      description: "What the user has to answer when result is halt, otherwise null.",
+    },
+  },
+} as const;
 
 /** What a runner needs to start a station in a new session. */
 export interface StationRequest {
@@ -45,6 +79,7 @@ export interface Runner {
    *
    * @param request The prompt, model and allow-list additions.
    * @returns The station's report.
+   * @throws {SessionFailedError} The session failed and no answer can resume it, such as a rejected model.
    */
   run(request: StationRequest): Promise<StationReport>;
 
@@ -53,7 +88,7 @@ export interface Runner {
    *
    * @param request The session id, the new message, the model and allow-list additions.
    * @returns The station's report, whose `sessionId` is the one requested.
-   * @throws {Error} The session cannot be continued, such as an unknown or pruned id.
+   * @throws {SessionFailedError} The session cannot be continued, such as an unknown or pruned id.
    */
   resume(request: ResumeRequest): Promise<StationReport>;
 

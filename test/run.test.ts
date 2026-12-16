@@ -80,7 +80,7 @@ interface Call {
   readonly sessionId: string | undefined;
 }
 
-type Reply = Omit<StationReport, "sessionId"> & { readonly sessionId?: string };
+type Reply = Omit<StationReport, "sessionId" | "denied"> & { readonly sessionId?: string };
 type Step = Reply | Error | ((request: StationRequest | ResumeRequest) => Reply | Promise<Reply>);
 
 const pass = (): Reply => ({ result: "pass", reason: "done", question: undefined });
@@ -109,12 +109,12 @@ function fakeRunners(script: Record<string, Step[]>): { runners: RunnerTable; ca
         calls.push({ runner: name, kind: "run", ...request, sessionId: undefined });
         const reply = await next(request);
         sessions += 1;
-        return { ...reply, sessionId: reply.sessionId ?? `${name}-${sessions}` };
+        return { ...reply, denied: [], sessionId: reply.sessionId ?? `${name}-${sessions}` };
       },
       async resume(request) {
         calls.push({ runner: name, kind: "resume", ...request });
         const reply = await next(request);
-        return { ...reply, sessionId: reply.sessionId ?? request.sessionId };
+        return { ...reply, denied: [], sessionId: reply.sessionId ?? request.sessionId };
       },
       async installed() {
         return true;
