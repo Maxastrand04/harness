@@ -69,7 +69,7 @@ function fakeRunners(installed: Record<string, boolean>): { runners: RunnerTable
     runners[name] = (): Runner => ({
       async run(request): Promise<StationReport> {
         models.push(request.model);
-        return { result: "pass", reason: "done", question: undefined, sessionId: `${name}-1` };
+        return { result: "pass", reason: "done", question: undefined, sessionId: `${name}-1`, denied: [] };
       },
       async resume(): Promise<StationReport> {
         throw new Error("no resume in these tests");
