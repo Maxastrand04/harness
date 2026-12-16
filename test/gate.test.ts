@@ -1,7 +1,7 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 
-import { gate } from "../engine/gate.ts";
+import { gate } from "../host/gate.ts";
 import { FakeGitHub, REPO_URL } from "./fake-github.ts";
 
 const BRANCH = "9-gate-port";

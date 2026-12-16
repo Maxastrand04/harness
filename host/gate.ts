@@ -1,4 +1,4 @@
-import type { Host } from "../host/host.ts";
+import type { Host } from "./host.ts";
 import { CommandFailedError } from "./errors/command-failed.ts";
 import { commitSubjects, ghJson, output, remoteBranchExists, startSubject } from "./github.ts";
 

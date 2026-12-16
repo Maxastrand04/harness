@@ -1,4 +1,4 @@
-import type { Host } from "../host/host.ts";
+import type { Host } from "./host.ts";
 import { CommandFailedError } from "./errors/command-failed.ts";
 
 /** Marks a commit subject apart from any warning printed beside it. */
@@ -21,7 +21,7 @@ interface Finished {
  */
 export async function output(host: Host, command: "git" | "gh", args: readonly string[]): Promise<readonly string[]> {
   const finished = await run(host, command, args);
-  if (finished.exitCode !== 0) throw failed(command, args, finished);
+  if (finished.exitCode !== 0) throw failed(command, args, finished.lines);
   return finished.lines;
 }
 
@@ -36,7 +36,7 @@ export async function output(host: Host, command: "git" | "gh", args: readonly s
 export async function ghJson<Shape>(host: Host, args: readonly string[]): Promise<Shape> {
   const lines = await output(host, "gh", args);
   const json = lines.find((line) => line.startsWith("{") || line.startsWith("["));
-  if (json === undefined) throw failed("gh", args, { lines, exitCode: 0 });
+  if (json === undefined) throw failed("gh", args, lines);
   return JSON.parse(json) as Shape;
 }
 
@@ -53,7 +53,7 @@ export async function remoteBranchExists(host: Host, branch: string): Promise<bo
   const finished = await run(host, "git", args);
   if (finished.exitCode === 0) return true;
   if (finished.exitCode === 1 && finished.lines.length === 0) return false;
-  throw failed("git", args, finished);
+  throw failed("git", args, finished.lines);
 }
 
 /**
@@ -88,7 +88,7 @@ async function run(host: Host, command: string, args: readonly string[]): Promis
 }
 
 /** `gh` is named with its subcommand's two words, `git` with one. */
-function failed(command: "git" | "gh", args: readonly string[], finished: Finished): CommandFailedError {
+function failed(command: "git" | "gh", args: readonly string[], lines: readonly string[]): CommandFailedError {
   const name = [command, ...args.slice(0, command === "gh" ? 2 : 1)].join(" ");
-  return new CommandFailedError(name, finished.lines.find((line) => line.trim() !== "") ?? "");
+  return new CommandFailedError(name, lines.find((line) => line.trim() !== "") ?? "");
 }

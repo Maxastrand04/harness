@@ -1,4 +1,4 @@
-import type { Host } from "../host/host.ts";
+import type { Host } from "./host.ts";
 import { CommandFailedError } from "./errors/command-failed.ts";
 import { commitSubjects, ghJson, output, remoteBranchExists, startSubject } from "./github.ts";
 
@@ -12,9 +12,8 @@ const DECISIONS_HEADING = "## Decisions";
 
 /**
  * Put a ticket's remote branch, start commit, draft ticket PR, issue link and
- * decisions comment in place on GitHub before any station runs. It reuses what
- * already exists, so a retry after a failure creates nothing twice. The local
- * checkout stays as it is.
+ * decisions comment in place on GitHub before any station runs. Call it once the
+ * gate passes, and again to retry after a failure.
  *
  * @param host The host that runs `gh` and `git` in the project root.
  * @param issue The ticket's issue number, from the gate.

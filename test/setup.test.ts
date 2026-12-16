@@ -1,7 +1,7 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 
-import { setUpTicket } from "../engine/setup.ts";
+import { setUpTicket } from "../host/setup.ts";
 import { FakeGitHub } from "./fake-github.ts";
 
 const BRANCH = "9-gate-port";
