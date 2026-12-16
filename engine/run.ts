@@ -261,9 +261,10 @@ function commandsFor(run: RunSnapshot): string[] {
   const own = validatorsOf(run.machine, run.current).flatMap(({ definition }) =>
     "command" in definition ? [definition.command] : [],
   );
-  const carried = (run.carried?.validators ?? []).flatMap((failure) =>
-    failure.kind === "command" ? [failure.command] : failure.runIds.map(logCommand),
-  );
+  const carried = (run.carried?.validators ?? []).flatMap((failure) => {
+    if (failure.kind === "command") return [failure.command];
+    return failure.kind === "ci" ? failure.runIds.map(logCommand) : [];
+  });
   return [...new Set([...own, ...carried])];
 }
 

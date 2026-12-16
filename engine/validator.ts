@@ -24,6 +24,15 @@ export interface CommandFailure {
   readonly commit: string;
 }
 
+/** Work the station left uncommitted, so its command validators did not judge the head commit alone. */
+export interface UncommittedFailure {
+  readonly kind: "uncommitted";
+  /** What to call the failure beside the validators' own names. */
+  readonly validator: string;
+  /** The branch's head commit, which lacks the changes. */
+  readonly commit: string;
+}
+
 /** CI checks that failed, or that gave no verdict. */
 export interface CiFailure {
   readonly kind: "ci";
@@ -38,7 +47,7 @@ export interface CiFailure {
 }
 
 /** One validator that did not pass, holding what is needed to look into it but never its output (ADR-0009). */
-export type ValidatorFailure = CommandFailure | CiFailure;
+export type ValidatorFailure = CommandFailure | UncommittedFailure | CiFailure;
 
 /** What `runValidators` needs to judge a station. */
 export interface RunValidatorsOptions {
@@ -95,9 +104,10 @@ export function logCommand(runId: string): string {
  * Judge a station that reported pass by running every validator it names, in
  * order. Call it before following the station's pass transition. Runs the
  * validators' commands in the project root, and waits for the PR's CI checks.
+ * Uncommitted changes fail a station that has command validators.
  *
  * @param options The machine, the station, the branch and the host.
- * @returns Every validator that failed, in the order they ran. Empty when the station's pass stands.
+ * @returns Every failure, uncommitted changes first and then the validators in the order they ran. Empty when the station's pass stands.
  */
 export async function runValidators(options: RunValidatorsOptions): Promise<readonly ValidatorFailure[]> {
   const { machine, station, branch, host } = options;
@@ -105,6 +115,9 @@ export async function runValidators(options: RunValidatorsOptions): Promise<read
   if (validators.length === 0) return [];
   const commit = await host.headCommit(branch);
   const failures: ValidatorFailure[] = [];
+  if (validators.some(({ definition }) => "command" in definition) && (await hasUncommittedChanges(host))) {
+    failures.push({ kind: "uncommitted", validator: "uncommitted changes", commit });
+  }
   for (const { name, definition } of validators) {
     if ("command" in definition) {
       const { command } = definition;
@@ -116,6 +129,13 @@ export async function runValidators(options: RunValidatorsOptions): Promise<read
     }
   }
   return failures;
+}
+
+/** Whether the project has changed or untracked files that are not ignored. */
+async function hasUncommittedChanges(host: Host): Promise<boolean> {
+  const { text, exitCode } = await finish(host.startProcess("git", ["status", "--porcelain"]));
+  if (exitCode !== 0) throw new Error(`git status exited ${exitCode}: ${text}`);
+  return text !== "";
 }
 
 /** Read a process to its end. */
