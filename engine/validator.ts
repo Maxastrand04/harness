@@ -1,11 +1,14 @@
 import type { Host, HostProcess } from "../host/host.ts";
 import type { StateMachine, ValidatorDefinition } from "./machine.ts";
 
+/** One minute, in milliseconds. */
+const MINUTE = 60_000;
+
 /** How long the CI validator waits for a commit's first check to appear, in milliseconds. */
-export const CHECKS_APPEAR_LIMIT = 60_000;
+export const CHECKS_APPEAR_LIMIT = MINUTE;
 
 /** How long the CI validator waits for a commit's checks to finish once they have appeared, in milliseconds. */
-export const CHECKS_FINISH_LIMIT = 30 * 60_000;
+export const CHECKS_FINISH_LIMIT = 30 * MINUTE;
 
 /** A shell command that did not exit 0. */
 export interface CommandFailure {
@@ -44,7 +47,7 @@ export interface RunValidatorsOptions {
   readonly station: string;
   /** The branch whose head commit is judged. */
   readonly branch: string;
-  /** The host the commands run and the wait for CI goes through. */
+  /** The host that runs the commands and waits for CI. */
   readonly host: Host;
 }
 
@@ -52,12 +55,19 @@ export interface RunValidatorsOptions {
 const CHECKS_POLL_INTERVAL = 10_000;
 
 /** One validator a station is judged by, under the name the station gives it. */
-export interface NamedValidator {
+interface NamedValidator {
   readonly name: string;
   readonly definition: ValidatorDefinition;
 }
 
-/** The validators that judge a station, in order. None for a station set to `yolo` (ADR-0005). */
+/**
+ * List the validators that judge a station, to run them or to tell its session
+ * about them. A station set to `yolo` has none (ADR-0005).
+ *
+ * @param machine The machine that defines the station and its validators.
+ * @param station The station's name, a key in the machine's `stations`.
+ * @returns Each validator's name and definition, in the order they run.
+ */
 export function validatorsOf(machine: StateMachine, station: string): NamedValidator[] {
   const definition = machine.stations[station];
   if (definition === undefined || definition.onValidatorFail === "yolo") return [];
@@ -67,7 +77,13 @@ export function validatorsOf(machine: StateMachine, station: string): NamedValid
   });
 }
 
-/** The command that reads the failed log of one GitHub run. */
+/**
+ * Write the command that reads a failed GitHub run's log, for a session to run
+ * in place of being sent the log (ADR-0009).
+ *
+ * @param runId The GitHub Actions run's id.
+ * @returns The shell command.
+ */
 export function logCommand(runId: string): string {
   return `gh run view ${runId} --log-failed`;
 }
@@ -124,14 +140,33 @@ interface RollupEntry {
   readonly targetUrl?: string;
 }
 
+/** What `gh pr view` prints for the fields `readChecks` asks for. */
+interface PullRequest {
+  readonly headRefOid: string;
+  readonly statusCheckRollup: readonly RollupEntry[] | null;
+}
+
+/** Why the CI validator failed. */
+type CiVerdict = Pick<CiFailure, "runIds" | "reason">;
+
 function checkFrom(entry: RollupEntry): Check {
-  const name = entry.name ?? entry.context ?? "unnamed check";
-  const runId = /\/actions\/runs\/(\d+)/.exec(entry.detailsUrl ?? entry.targetUrl ?? "")?.[1];
-  if (entry.status !== undefined && entry.status !== "COMPLETED") return { name, state: "pending", runId };
+  return {
+    name: entry.name ?? entry.context ?? "unnamed check",
+    state: stateOf(entry),
+    runId: /\/actions\/runs\/(\d+)/.exec(entry.detailsUrl ?? entry.targetUrl ?? "")?.[1],
+  };
+}
+
+function stateOf(entry: RollupEntry): Check["state"] {
+  if (entry.status !== undefined && entry.status !== "COMPLETED") return "pending";
   const result = entry.status === undefined ? entry.state : entry.conclusion;
-  if (result === "PENDING" || result === "EXPECTED") return { name, state: "pending", runId };
-  const passed = result === "SUCCESS" || result === "SKIPPED" || result === "NEUTRAL";
-  return { name, state: passed ? "pass" : "fail", runId };
+  if (result === "PENDING" || result === "EXPECTED") return "pending";
+  return result === "SUCCESS" || result === "SKIPPED" || result === "NEUTRAL" ? "pass" : "fail";
+}
+
+/** Read the one JSON object in what `gh` printed, which can have stderr lines around it. */
+function pullRequestIn(text: string): PullRequest {
+  return JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1)) as PullRequest;
 }
 
 /** The PR's checks on this commit, or why there are none to read yet. */
@@ -139,11 +174,7 @@ async function readChecks(host: Host, branch: string, commit: string): Promise<r
   const process = host.startProcess("gh", ["pr", "view", branch, "--json", "headRefOid,statusCheckRollup"]);
   const { text, exitCode } = await finish(process);
   if (exitCode !== 0) return `gh found no PR for branch "${branch}", or could not read it (exit code ${exitCode})`;
-  // The output holds stderr too, so take only the JSON object in it.
-  const pr = JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1)) as {
-    readonly headRefOid: string;
-    readonly statusCheckRollup: readonly RollupEntry[] | null;
-  };
+  const pr = pullRequestIn(text);
   if (pr.headRefOid !== commit) {
     return `The PR's head is ${pr.headRefOid}, not ${commit}, so there are no checks for it. Is the commit pushed?`;
   }
@@ -152,11 +183,7 @@ async function readChecks(host: Host, branch: string, commit: string): Promise<r
 }
 
 /** Wait for the commit's checks to appear and finish. `undefined` means they all passed. */
-async function judgeChecks(
-  host: Host,
-  branch: string,
-  commit: string,
-): Promise<{ readonly runIds: readonly string[]; readonly reason: string } | undefined> {
+async function judgeChecks(host: Host, branch: string, commit: string): Promise<CiVerdict | undefined> {
   let appearing = 0;
   let finishing = 0;
   for (;;) {
@@ -173,13 +200,14 @@ async function judgeChecks(
   }
 }
 
-function verdictOn(checks: readonly Check[]): { readonly runIds: readonly string[]; readonly reason: string } | undefined {
-  const named = (state: Check["state"]): string => checks.filter((check) => check.state === state).map((check) => check.name).join(", ");
+function verdictOn(checks: readonly Check[]): CiVerdict | undefined {
+  const named = (state: Check["state"]): string =>
+    checks.filter((check) => check.state === state).map((check) => check.name).join(", ");
+  const failed = named("fail");
+  const running = named("pending");
   const reasons: string[] = [];
-  if (named("fail") !== "") reasons.push(`Failed checks: ${named("fail")}`);
-  if (named("pending") !== "") {
-    reasons.push(`Checks still running after ${CHECKS_FINISH_LIMIT / 60_000} minutes: ${named("pending")}`);
-  }
+  if (failed !== "") reasons.push(`Failed checks: ${failed}`);
+  if (running !== "") reasons.push(`Checks still running after ${CHECKS_FINISH_LIMIT / MINUTE} minutes: ${running}`);
   if (reasons.length === 0) return undefined;
   const runIds = checks.flatMap((check) => (check.state === "fail" && check.runId !== undefined ? [check.runId] : []));
   return { runIds: [...new Set(runIds)], reason: reasons.join(". ") };

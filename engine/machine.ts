@@ -73,3 +73,17 @@ export interface StateMachine {
    */
   readonly validators: Readonly<Record<string, ValidatorDefinition>>;
 }
+
+/**
+ * Look up a station a machine is known to define, such as a run's current one.
+ *
+ * @param machine The machine that defines the station.
+ * @param name The station's name, a key in the machine's `stations`.
+ * @returns The station's definition.
+ * @throws {Error} The machine defines no station with this name.
+ */
+export function stationNamed(machine: StateMachine, name: string): StationDefinition {
+  const station = machine.stations[name];
+  if (station === undefined) throw new Error(`State machine "${machine.name}" has no station "${name}"`);
+  return station;
+}

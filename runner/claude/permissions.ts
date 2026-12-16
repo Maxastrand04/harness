@@ -173,7 +173,13 @@ function matches(rule: string, tool: string, target: string | undefined, folders
   return new RegExp(`^${wildcardSource(pattern)}$`, "s").test(target);
 }
 
-/** Split a shell command where a second command starts, taking quoted and escaped text as it is. */
+/**
+ * Split a joined shell command into the commands Claude checks one by one. Call
+ * it to write or match a Bash rule for each.
+ *
+ * @param command The shell command, which may join several with `&&`, `|` or `;`.
+ * @returns Each single command, in order, with quoted and escaped text as it was.
+ */
 export function commandsIn(command: string): string[] {
   const parts: string[] = [];
   let part = "";

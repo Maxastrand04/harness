@@ -1,3 +1,4 @@
+import { stationNamed } from "./machine.ts";
 import type { CarriedFailure, RunSnapshot } from "./snapshot.ts";
 import { logCommand, validatorsOf } from "./validator.ts";
 import type { ValidatorFailure } from "./validator.ts";
@@ -22,9 +23,7 @@ export const HARNESS_RULES: readonly string[] = [
  * @returns The prompt to start the session with.
  */
 export function stationPrompt(run: RunSnapshot): string {
-  const station = run.machine.stations[run.current];
-  if (station === undefined) throw new Error(`State machine "${run.machine.name}" has no station "${run.current}"`);
-  const parts = [`Run the ${station.skill} skill.`];
+  const parts = [`Run the ${stationNamed(run.machine, run.current).skill} skill.`];
   const inputs = Object.entries(run.inputs).map(([key, value]) => `- ${key}: ${value}`);
   if (inputs.length > 0) parts.push(["Inputs:", ...inputs].join("\n"));
   const rules = [...HARNESS_RULES, ...(run.machine.stationRules ?? [])];

@@ -106,8 +106,7 @@ export interface Host {
   startProcess(command: string, args: readonly string[]): HostProcess;
 
   /**
-   * Let time pass, such as between two looks at the PR's CI checks. The engine
-   * waits only through this (ADR-0006).
+   * Let time pass, such as between two looks at the PR's CI checks (ADR-0006).
    *
    * @param milliseconds How long to wait.
    * @returns Resolves once that time has passed.

@@ -42,6 +42,11 @@ function permissionsFor(settings: RunnerSettings, station: readonly string[]): P
   };
 }
 
+/** An allow rule for each part of each command, since Claude checks the parts of a joined command one by one. */
+function rulesFor(commands: readonly string[]): string[] {
+  return commands.flatMap(commandsIn).map((part) => `Bash(${part})`);
+}
+
 function unique(items: readonly string[]): string[] {
   return [...new Set(items)];
 }
@@ -99,9 +104,7 @@ async function runSession(
   request: StationRequest,
   resumed: string | undefined,
 ): Promise<StationReport> {
-  // Claude checks each part of a joined command on its own, so each part gets a rule.
-  const commandRules = request.commands.flatMap(commandsIn).map((part) => `Bash(${part})`);
-  const permissions = permissionsFor(settings, [...request.allow, ...commandRules]);
+  const permissions = permissionsFor(settings, [...request.allow, ...rulesFor(request.commands)]);
   const home = await host.homeFolder();
   const args = argumentsFor(settings, permissions, home, request, resumed);
   const output = await readSession(host.startProcess(COMMAND, args));
