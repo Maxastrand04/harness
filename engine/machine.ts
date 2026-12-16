@@ -2,6 +2,15 @@
 export type Outcome = "pass" | "fail" | "halt";
 
 /**
+ * What a station does when its validators fail (ADR-0005): `fail` follows its
+ * fail transition, `halt` asks the user first, and `yolo` runs no validators.
+ */
+export type ValidatorFailAction = "fail" | "halt" | "yolo";
+
+/** The fail transition that continues the same session instead of naming a station (ADR-0020). */
+export const RESUME = "resume";
+
+/**
  * One station in a state machine: the skill it runs, the runner and model it
  * runs on, where each outcome goes next, and how often a run may enter it.
  */
@@ -20,9 +29,12 @@ export interface StationDefinition {
   readonly allow?: readonly string[];
   /** The validators that judge this station, in the order they run. Each is a key in the machine's `validators`. */
   readonly validators?: readonly string[];
+  /** What happens when a validator fails. Defaults to `fail`. */
+  readonly onValidatorFail?: ValidatorFailAction;
   /**
-   * The station each outcome moves to. An outcome with no entry ends the run
-   * with that outcome. A halt never moves: the run stops and waits for an answer.
+   * The station each outcome moves to. `fail` may be `RESUME`, which sends the
+   * failure into the same session, and so does a validator failure with no
+   * `fail` entry (ADR-0020). Any other outcome with no entry ends the run.
    */
   readonly next: { readonly pass?: string; readonly fail?: string };
   /** The most times one run may enter this station. Defaults to the machine's `defaultVisitLimit`. */
@@ -51,6 +63,8 @@ export interface StateMachine {
   readonly defaultVisitLimit: number;
   /** Every station, keyed by its name. */
   readonly stations: Readonly<Record<string, StationDefinition>>;
+  /** The user's own rules for every station, from the global config, in order (ADR-0021). Defaults to none. */
+  readonly stationRules?: readonly string[];
   /** Every input a run of this machine takes, keyed by its name (ADR-0012). */
   readonly inputs: Readonly<Record<string, InputDeclaration>>;
   /**
@@ -58,4 +72,18 @@ export interface StateMachine {
    * machine's own, with the repo config's winning on a name clash (ADR-0010).
    */
   readonly validators: Readonly<Record<string, ValidatorDefinition>>;
+}
+
+/**
+ * Look up a station a machine is known to define, such as a run's current one.
+ *
+ * @param machine The machine that defines the station.
+ * @param name The station's name, a key in the machine's `stations`.
+ * @returns The station's definition.
+ * @throws {Error} The machine defines no station with this name.
+ */
+export function stationNamed(machine: StateMachine, name: string): StationDefinition {
+  const station = machine.stations[name];
+  if (station === undefined) throw new Error(`State machine "${machine.name}" has no station "${name}"`);
+  return station;
 }

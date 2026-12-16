@@ -1,4 +1,5 @@
 import type { Outcome, StateMachine } from "./machine.ts";
+import type { ValidatorFailure } from "./validator.ts";
 
 /** How far one station got in this run. `pending` means not yet entered. */
 export type StationState = "pending" | "running" | Outcome;
@@ -8,6 +9,18 @@ export type StationState = "pending" | "running" | Outcome;
  * visit limit is `ended`, not `halted`, since no answer can continue it.
  */
 export type RunStatus = "running" | "halted" | "ended";
+
+/** Why the run came back, as the station that gets the failure is told it. */
+export interface CarriedFailure {
+  /** The station that failed. */
+  readonly station: string;
+  /** The station's own words, when it reported the fail itself. */
+  readonly reason: string | undefined;
+  /** Every validator that failed, in the order they ran. Empty when the station reported the fail itself. */
+  readonly validators: readonly ValidatorFailure[];
+  /** What the user answered, when the station asked first. */
+  readonly answer: string | undefined;
+}
 
 /**
  * Everything the engine needs to know where a run stands: a copy of the
@@ -29,8 +42,10 @@ export interface RunSnapshot {
   readonly stations: Readonly<Record<string, StationState>>;
   /** How many times the run has entered each station, keyed by station name. */
   readonly visits: Readonly<Record<string, number>>;
-  /** The reason a failed station carried to the current one, if any. */
-  readonly carried: string | undefined;
+  /** The failure that led to the current station, if one did. */
+  readonly carried: CarriedFailure | undefined;
+  /** The failed validators the user is being asked about. Empty when no validator halt is waiting. */
+  readonly haltedOn: readonly ValidatorFailure[];
   /** Every answer the user gave, keyed by the station that asked, oldest first. */
   readonly answers: Readonly<Record<string, readonly string[]>>;
   /** The question waiting for an answer, while `status` is `halted` or the run ended in a halt. */

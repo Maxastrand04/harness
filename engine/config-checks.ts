@@ -1,4 +1,4 @@
-import type { InputDeclaration, StationDefinition, ValidatorDefinition } from "./machine.ts";
+import type { InputDeclaration, StationDefinition, ValidatorDefinition, ValidatorFailAction } from "./machine.ts";
 
 /** One runner's entry in the global config, before its missing lists are filled in. */
 export interface RunnerSource {
@@ -29,6 +29,8 @@ export interface GlobalConfig {
   readonly stations: Readonly<Record<string, StationSource>>;
   readonly stateMachines: Readonly<Record<string, MachineSource>>;
   readonly keybindings?: Readonly<Record<string, string>>;
+  readonly onValidatorFail?: ValidatorFailAction;
+  readonly stationRules?: readonly string[];
   readonly hosts?: Readonly<Record<string, unknown>>;
 }
 
@@ -128,6 +130,9 @@ const validator: Check = (value, at) => {
   return wrong(at, 'must be an object with either a "command" or "ci": true');
 };
 
+const validatorFailAction: Check = (value, at) =>
+  value === "fail" || value === "halt" || value === "yolo" ? [] : wrong(at, 'must be "fail", "halt" or "yolo"');
+
 const runner = object({
   props: { allow: names, deny: names, extraFolders: names, budget: positiveNumber },
   extra: false,
@@ -143,6 +148,7 @@ const station = object({
     rerunModel: nonEmptyText,
     allow: names,
     validators: names,
+    onValidatorFail: validatorFailAction,
   },
   extra: false,
 });
@@ -175,6 +181,8 @@ export const checkGlobal: Check = object({
     stations: object({ extra: station }),
     stateMachines: object({ extra: stateMachine }),
     keybindings: object({ extra: anyText }),
+    stationRules: names,
+    onValidatorFail: validatorFailAction,
     hosts: object({ extra: anything }),
   },
   extra: false,

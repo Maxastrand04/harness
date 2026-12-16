@@ -11,7 +11,8 @@ import type {
   StationSource,
   TransitionsSource,
 } from "./config-checks.ts";
-import { messageOf } from "./errors.ts";
+import { messageOf } from "./message.ts";
+import { RESUME } from "./machine.ts";
 import type { StateMachine, StationDefinition, ValidatorDefinition } from "./machine.ts";
 
 /** One runner's settings from the global config's `runners` section (ADR-0002). */
@@ -48,7 +49,8 @@ export type ConfigProblemKind =
   | "unknown-station"
   | "unknown-runner"
   | "runner-not-installed"
-  | "unknown-validator";
+  | "unknown-validator"
+  | "reserved-station-name";
 
 /** One thing wrong with the config, and where it is. */
 export interface ConfigProblem {
@@ -118,7 +120,7 @@ export async function loadConfig(options: LoadConfigOptions): Promise<LoadResult
   return {
     ok: true,
     config: {
-      machine: buildMachine(machineName, machine, config.stations, validators),
+      machine: buildMachine(machineName, machine, config, validators),
       runners: Object.fromEntries(
         Object.entries(config.runners).map(([name, source]) => [name, runnerSettings(source)]),
       ),
@@ -204,6 +206,10 @@ async function nameProblems(lookup: NameLookup): Promise<NameProblem[]> {
   const askedRunners = new Set<string>();
   for (const [name, transitions] of Object.entries(machine.stations)) {
     const entryAt = `${machineAt}/stations/${escapePointer(name)}`;
+    if (name === RESUME) {
+      const message = `No station may be named "${RESUME}", since a fail transition uses it to continue the same session`;
+      problems.push({ kind: "reserved-station-name", pointer: entryAt, message });
+    }
     problems.push(...transitionProblems(transitions, machine, entryAt));
     const station = ownValue(config.stations, name);
     if (station === undefined) {
@@ -221,7 +227,8 @@ function transitionProblems(transitions: TransitionsSource, machine: MachineSour
   const problems: NameProblem[] = [];
   for (const outcome of ["pass", "fail"] as const) {
     const target = transitions.next?.[outcome];
-    if (target !== undefined && !Object.hasOwn(machine.stations, target)) {
+    const resumes = outcome === "fail" && target === RESUME;
+    if (target !== undefined && !resumes && !Object.hasOwn(machine.stations, target)) {
       problems.push(unknownStation(`${entryAt}/next/${outcome}`, target));
     }
   }
@@ -313,13 +320,15 @@ function ownValue<T>(record: Readonly<Record<string, T>>, key: string): T | unde
 function buildMachine(
   name: string,
   source: MachineSource,
-  stations: GlobalConfig["stations"],
+  { stations, onValidatorFail, stationRules }: GlobalConfig,
   validators: StateMachine["validators"],
 ): StateMachine {
   const built: Record<string, StationDefinition> = {};
   for (const [stationName, transitions] of Object.entries(source.stations)) {
     const station = ownValue(stations, stationName);
-    if (station !== undefined) built[stationName] = { ...station, next: {}, ...transitions };
+    if (station === undefined) continue;
+    const fallback = onValidatorFail === undefined ? {} : { onValidatorFail };
+    built[stationName] = { ...fallback, ...station, next: {}, ...transitions };
   }
   return {
     name,
@@ -328,6 +337,7 @@ function buildMachine(
     stations: built,
     inputs: { ...source.inputs },
     validators,
+    ...(stationRules === undefined ? {} : { stationRules }),
   };
 }
 

@@ -11,15 +11,16 @@ import type {
   StationRequest,
 } from "../runner/runner.ts";
 import { answerRun, startRun } from "../engine/run.ts";
-import {
-  HeadMovedError,
-  NoHaltedRunError,
-  MissingInputError,
-  RunInProgressError,
-  UnknownInputError,
-  UnknownRunnerError,
-  UnknownStationError,
-} from "../engine/errors.ts";
+import { RESUME } from "../engine/machine.ts";
+import { HARNESS_RULES } from "../engine/prompt.ts";
+import { UnknownValidatorError } from "../engine/errors/unknown-validator.ts";
+import { HeadMovedError } from "../engine/errors/head-moved.ts";
+import { MissingInputError } from "../engine/errors/missing-input.ts";
+import { NoHaltedRunError } from "../engine/errors/no-halted-run.ts";
+import { RunInProgressError } from "../engine/errors/run-in-progress.ts";
+import { UnknownInputError } from "../engine/errors/unknown-input.ts";
+import { UnknownRunnerError } from "../engine/errors/unknown-runner.ts";
+import { UnknownStationError } from "../engine/errors/unknown-station.ts";
 
 // ---------------------------------------------------------------------------
 // Fakes (PCR-0003). State lives in values each test builds, never at module
@@ -27,8 +28,29 @@ import {
 // ---------------------------------------------------------------------------
 
 const BRANCH = "feature";
+/** What every failing command prints, which no prompt may hold. */
+const PRINTED = "AssertionError: 41 is not 42";
+
+function ended(text: string, exit: number): HostProcess {
+  return {
+    output: (async function* () {
+      yield text;
+    })(),
+    exited: Promise.resolve(exit),
+    stop() {},
+  };
+}
 
 class FakeHost implements Host {
+  /** Every shell command run, in order. */
+  readonly commands: string[] = [];
+  /** What a command exits with, one per time it runs, the last one repeating. A command with no entry exits 0. */
+  readonly exits = new Map<string, number[]>();
+  /** What `git status --porcelain` prints each time it runs, the last one repeating. */
+  gitStatus: string[] = [""];
+  gitStatusExit = 0;
+  /** The `statusCheckRollup` of the branch's PR, whose head is the branch head. */
+  checks: readonly Record<string, string>[] = [];
   readonly snapshots = new Map<string, RunSnapshot>();
   readonly saves: RunSnapshot[] = [];
   readonly progress: RunSnapshot[] = [];
@@ -66,9 +88,23 @@ class FakeHost implements Host {
     return "/home/user";
   }
 
-  startProcess(): HostProcess {
-    throw new Error("the fake host starts no process");
+  startProcess(command: string, args: readonly string[]): HostProcess {
+    if (command === "gh") {
+      return ended(JSON.stringify({ headRefOid: this.heads.get(BRANCH) ?? "c0", statusCheckRollup: this.checks }), 0);
+    }
+    if (command === "git") {
+      const status = (this.gitStatus.length > 1 ? this.gitStatus.shift() : this.gitStatus[0]) ?? "";
+      return ended(status, this.gitStatusExit);
+    }
+    const script = args[1];
+    if (command !== "sh" || script === undefined) throw new Error(`the fake host cannot run "${command}"`);
+    this.commands.push(script);
+    const exits = this.exits.get(script) ?? [0];
+    const exit = (exits.length > 1 ? exits.shift() : exits[0]) ?? 0;
+    return ended(exit === 0 ? "" : PRINTED, exit);
   }
+
+  async wait(): Promise<void> {}
 }
 
 interface Call {
@@ -77,6 +113,7 @@ interface Call {
   readonly prompt: string;
   readonly model: string;
   readonly allow: readonly string[];
+  readonly commands: readonly string[];
   readonly sessionId: string | undefined;
 }
 
@@ -404,10 +441,17 @@ describe("answering a halt", () => {
 
   test("is refused while the run is still going", async () => {
     const host = new FakeHost();
+    let refusal: unknown;
     const { runners } = fakeRunners({
-      fake: [() => assert.rejects(answer("postgres", host, runners), NoHaltedRunError).then(pass)],
+      fake: [
+        async () => {
+          refusal = await answer("postgres", host, runners).catch((error: unknown) => error);
+          return pass();
+        },
+      ],
     });
     await start(machine({ plan: {} }), host, runners);
+    assert.ok(refusal instanceof NoHaltedRunError);
   });
 
   test("is refused when the branch has no run", async () => {
@@ -754,10 +798,23 @@ describe("starting a run is refused", () => {
 
   test("when the branch's run is still going", async () => {
     const host = new FakeHost();
+    let refusal: unknown;
     const { runners } = fakeRunners({
-      fake: [() => assert.rejects(start(machine({ plan: {} }), host, runners), RunInProgressError).then(pass)],
+      fake: [
+        async () => {
+          refusal = await start(machine({ plan: {} }), host, runners).catch((error: unknown) => error);
+          return pass();
+        },
+      ],
     });
     await start(machine({ plan: {} }), host, runners);
+    assert.ok(refusal instanceof RunInProgressError);
+  });
+
+  test("when a station names a validator the machine does not define", async () => {
+    const { runners } = fakeRunners({ fake: [pass()] });
+    const m = validated({ build: { validators: ["nope"] } });
+    await assert.rejects(start(m, new FakeHost(), runners), UnknownValidatorError);
   });
 });
 
@@ -810,5 +867,407 @@ describe("a progress update that fails to send", () => {
     const { runners } = fakeRunners({ fake: [pass(), pass()] });
     const end = await start(machine({ plan: { next: { pass: "build" } }, build: {} }), host, runners);
     assert.deepEqual([end.outcome, end.station], ["pass", "build"]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Validators (ADR-0009, ADR-0020)
+// ---------------------------------------------------------------------------
+
+/** A machine with two command validators and a CI validator for its stations to name. */
+function validated(stations: Record<string, StationSpec>): StateMachine {
+  const validators = { "unit-checks": { command: "npm test" }, style: { command: "npm run lint" }, pipeline: { ci: true as const } };
+  return { ...machine(stations), validators };
+}
+
+/** `build`, judged by `npm test`, then `review`, with `fix` as the fixer. */
+function withFixer(build: StationSpec = {}): StateMachine {
+  return validated({
+    build: { validators: ["unit-checks"], next: { pass: "review", fail: "fix" }, ...build },
+    review: {},
+    fix: {},
+  });
+}
+
+/** A host on which `npm test` exits 17 every time. */
+function hostWithRedTests(): FakeHost {
+  const host = new FakeHost();
+  host.heads.set(BRANCH, "abc123");
+  host.exits.set("npm test", [17]);
+  return host;
+}
+
+/** A host on which `npm test` exits 17 once, then 0. */
+function hostWithOneRedRun(): FakeHost {
+  const host = new FakeHost();
+  host.exits.set("npm test", [17, 0]);
+  return host;
+}
+
+/** A host whose PR has one failed check, from run 111. */
+function hostWithRedCi(): FakeHost {
+  const host = new FakeHost();
+  const detailsUrl = "https://github.com/owner/repo/actions/runs/111/job/9111";
+  host.checks = [{ name: "test", status: "COMPLETED", conclusion: "FAILURE", detailsUrl }];
+  return host;
+}
+
+/** Run `withFixer` with red tests and give back the prompt `fix` got. */
+async function fixerPrompt(): Promise<string> {
+  const { runners, calls } = fakeRunners({ fake: [pass(), pass()] });
+  await start(withFixer(), hostWithRedTests(), runners);
+  return calls[1]?.prompt ?? "";
+}
+
+/** Halt a machine on red tests, answer, and give back every call the runner got. */
+async function answeredValidatorHalt(next: StationDefinition["next"]): Promise<Call[]> {
+  const host = hostWithOneRedRun();
+  const { runners, calls } = fakeRunners({ fake: [pass(), pass(), pass()] });
+  await start(withFixer({ onValidatorFail: "halt", next }), host, runners);
+  await answer("the date test is wrong", host, runners);
+  return calls;
+}
+
+/** Run `withFixer` halting on red tests, and give back where the run stopped. */
+function haltedOnRedTests(host: FakeHost = hostWithRedTests()) {
+  const { runners } = fakeRunners({ fake: [pass(), pass()] });
+  return start(withFixer({ onValidatorFail: "halt" }), host, runners);
+}
+
+describe("a station that reports pass", () => {
+  test("has its validators' commands run in the order it names them", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [pass()] });
+    await start(validated({ build: { validators: ["style", "unit-checks"] } }), host, runners);
+    assert.deepEqual(host.commands, ["npm run lint", "npm test"]);
+  });
+
+  test("moves on along its pass transition when every validator passes", async () => {
+    const host = new FakeHost();
+    const { runners, calls } = fakeRunners({ fake: [pass(), pass()] });
+    await start(withFixer(), host, runners);
+    assert.deepEqual([host.commands, calls[1]?.prompt.includes("review-skill")], [["npm test"], true]);
+  });
+
+  test("has its later validators run even when an earlier one fails", async () => {
+    const host = hostWithRedTests();
+    const { runners } = fakeRunners({ fake: [pass(), pass()] });
+    await start(withFixer({ validators: ["unit-checks", "style"] }), host, runners);
+    assert.deepEqual(host.commands, ["npm test", "npm run lint"]);
+  });
+
+  test("with onValidatorFail set to yolo moves on with no validator run", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [pass(), pass()] });
+    const m = validated({
+      build: { validators: ["unit-checks"], onValidatorFail: "yolo", next: { pass: "review" } },
+      review: { validators: ["style"] },
+    });
+    await start(m, host, runners);
+    assert.deepEqual(host.commands, ["npm run lint"]);
+  });
+
+  test("ends the run as a halt when its validators cannot run", async () => {
+    const host = new FakeHost();
+    host.startProcess = () => {
+      throw new Error("no shell");
+    };
+    const { runners } = fakeRunners({ fake: [pass()] });
+    const end = await start(validated({ build: { validators: ["unit-checks"] } }), host, runners);
+    assert.deepEqual([end.outcome, end.question?.includes("no shell")], ["halt", true]);
+  });
+});
+
+describe("a station that leaves uncommitted work", () => {
+  const build = { validators: ["unit-checks"], next: { fail: RESUME, pass: "review" } } as const;
+
+  test("fails even when its validators pass, and moves on once the work is committed", async () => {
+    const host = new FakeHost();
+    host.gitStatus = [" M src/a.ts", ""];
+    const { runners, calls } = fakeRunners({ fake: [pass(), pass(), pass()] });
+    const end = await start(validated({ build, review: {} }), host, runners);
+    assert.deepEqual(calls.map((call) => call.kind), ["run", "resume", "run"]);
+    assert.match(calls[1]?.prompt ?? "", /uncommitted changes.*commit c0.*git status --short/);
+    assert.equal(end.outcome, "pass");
+  });
+
+  test("still has its validators run, so every failure is known", async () => {
+    const host = new FakeHost();
+    host.gitStatus = ["?? src/new.ts", ""];
+    const { runners } = fakeRunners({ fake: [pass(), pass(), pass()] });
+    await start(validated({ build, review: {} }), host, runners);
+    assert.deepEqual(host.commands, ["npm test", "npm test"]);
+  });
+
+  test("is not failed for it when no command validator judges the station", async () => {
+    const host = new FakeHost();
+    host.gitStatus = [" M src/a.ts"];
+    const { runners } = fakeRunners({ fake: [pass()] });
+    assert.equal((await start(validated({ build: {} }), host, runners)).outcome, "pass");
+  });
+
+  test("ends the run as a halt when git status fails", async () => {
+    const host = new FakeHost();
+    host.gitStatusExit = 128;
+    const { runners } = fakeRunners({ fake: [pass()] });
+    const end = await start(validated({ build: { validators: ["unit-checks"] } }), host, runners);
+    assert.deepEqual([end.outcome, end.question?.includes("git status exited 128")], ["halt", true]);
+  });
+});
+
+describe("a station that does not report pass", () => {
+  test("has no validator run when it reports fail", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [fail("stuck"), pass()] });
+    const m = validated({
+      build: { validators: ["unit-checks"], next: { fail: "fix" } },
+      fix: { validators: ["style"] },
+    });
+    await start(m, host, runners);
+    assert.deepEqual(host.commands, ["npm run lint"]);
+  });
+
+  test("has no validator run when it reports halt, only once it passes", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [halt("which db?"), pass()] });
+    await start(validated({ build: { validators: ["unit-checks"] } }), host, runners);
+    const beforeAnswer = [...host.commands];
+    await answer("Postgres", host, runners);
+    assert.deepEqual([beforeAnswer, host.commands], [[], ["npm test"]]);
+  });
+});
+
+describe("a validator failure with a fixer", () => {
+  test("starts the fixer in a new session", async () => {
+    const { runners, calls } = fakeRunners({ fake: [pass(), pass()] });
+    await start(withFixer(), hostWithRedTests(), runners);
+    assert.deepEqual([calls[1]?.kind, calls[1]?.prompt.includes("fix-skill")], ["run", true]);
+  });
+
+  test("tells the fixer the validator's name", async () => {
+    assert.match(await fixerPrompt(), /unit-checks/);
+  });
+
+  test("tells the fixer the command to rerun", async () => {
+    assert.match(await fixerPrompt(), /npm test/);
+  });
+
+  test("tells the fixer the exit code", async () => {
+    assert.match(await fixerPrompt(), /\b17\b/);
+  });
+
+  test("tells the fixer the commit", async () => {
+    assert.match(await fixerPrompt(), /abc123/);
+  });
+
+  test("tells the fixer about every validator that failed", async () => {
+    const host = hostWithRedTests();
+    host.exits.set("npm run lint", [2]);
+    const { runners, calls } = fakeRunners({ fake: [pass(), pass()] });
+    await start(withFixer({ validators: ["unit-checks", "style"] }), host, runners);
+    assert.match(calls[1]?.prompt ?? "", /npm test[^]*npm run lint/);
+  });
+
+  test("never copies what the validator printed into the prompt", async () => {
+    const prompt = await fixerPrompt();
+    assert.deepEqual([prompt.includes("npm test"), prompt.includes(PRINTED)], [true, false]);
+  });
+
+  test("lets the fixer rerun the failed command", async () => {
+    const { runners, calls } = fakeRunners({ fake: [pass(), pass()] });
+    await start(withFixer(), hostWithRedTests(), runners);
+    assert.deepEqual(calls[1]?.commands, ["npm test"]);
+  });
+
+  test("marks the station as failed in the snapshot", async () => {
+    const host = hostWithRedTests();
+    const { runners } = fakeRunners({ fake: [pass(), pass()] });
+    await start(withFixer(), host, runners);
+    assert.equal((await stored(host)).stations["build"], "fail");
+  });
+
+  test("puts the station on its rerun model when the run comes back to it", async () => {
+    const { runners, calls } = fakeRunners({ fake: [pass(), pass(), pass()] });
+    const m = validated({
+      build: { validators: ["unit-checks"], rerunModel: "big", next: { fail: "fix" } },
+      fix: { next: { pass: "build" } },
+    });
+    await start(m, hostWithOneRedRun(), runners);
+    assert.deepEqual(calls.map((c) => c.model), ["m1", "m1", "big"]);
+  });
+});
+
+describe("a fail transition set to resume", () => {
+  const resuming = () => validated({ build: { validators: ["unit-checks"], next: { fail: RESUME } } });
+
+  test("continues the same session after a validator failure", async () => {
+    const { runners, calls } = fakeRunners({ fake: [pass(), pass()] });
+    await start(resuming(), hostWithOneRedRun(), runners);
+    assert.deepEqual([calls[1]?.kind, calls[1]?.sessionId], ["resume", "fake-1"]);
+  });
+
+  test("sends the failures into the session", async () => {
+    const { runners, calls } = fakeRunners({ fake: [pass(), pass()] });
+    await start(resuming(), hostWithOneRedRun(), runners);
+    assert.match(calls[1]?.prompt ?? "", /npm test/);
+  });
+
+  test("follows the pass transition once the validators pass", async () => {
+    const { runners, calls } = fakeRunners({ fake: [pass(), pass(), pass()] });
+    await start(withFixer({ next: { pass: "review", fail: RESUME } }), hostWithOneRedRun(), runners);
+    assert.match(calls[2]?.prompt ?? "", /review-skill/);
+  });
+
+  test("counts each resume as a visit, so the visit limit ends the run", async () => {
+    const { runners, calls } = fakeRunners({ fake: [pass(), pass(), pass()] });
+    const m = validated({ build: { validators: ["unit-checks"], next: { fail: RESUME }, visitLimit: 2 } });
+    const end = await start(m, hostWithRedTests(), runners);
+    assert.deepEqual([end.outcome, calls.length], ["halt", 2]);
+  });
+
+  test("continues the same session when the station itself reports fail", async () => {
+    const { runners, calls } = fakeRunners({ fake: [fail("half done"), pass()] });
+    await start(machine({ build: { next: { fail: RESUME } } }), new FakeHost(), runners);
+    assert.deepEqual([calls[1]?.kind, calls[1]?.sessionId], ["resume", "fake-1"]);
+  });
+});
+
+describe("a validator failure with no fail transition", () => {
+  test("a validator failure with no fail transition continues the same session", async () => {
+    const { runners, calls } = fakeRunners({ fake: [pass(), pass()] });
+    await start(validated({ build: { validators: ["unit-checks"] } }), hostWithOneRedRun(), runners);
+    assert.deepEqual([calls[1]?.kind, calls[1]?.sessionId], ["resume", "fake-1"]);
+  });
+});
+
+describe("a validator failure with onValidatorFail set to halt", () => {
+  test("stops the run in that station as a halt", async () => {
+    const end = await haltedOnRedTests();
+    assert.deepEqual([end.outcome, end.station], ["halt", "build"]);
+  });
+
+  test("names the failed validator in the question", async () => {
+    assert.match((await haltedOnRedTests()).question ?? "", /unit-checks/);
+  });
+
+  test("leaves the run waiting for an answer", async () => {
+    const host = hostWithRedTests();
+    await haltedOnRedTests(host);
+    assert.equal((await stored(host)).status, "halted");
+  });
+
+  test("saves the failure it asks about in the snapshot", async () => {
+    const host = hostWithRedTests();
+    await haltedOnRedTests(host);
+    assert.deepEqual((await stored(host)).haltedOn, [
+      { kind: "command", validator: "unit-checks", command: "npm test", exitCode: 17, commit: "abc123" },
+    ]);
+  });
+});
+
+describe("answering a validator halt", () => {
+  test("starts the fixer the fail transition names", async () => {
+    const calls = await answeredValidatorHalt({ pass: "review", fail: "fix" });
+    assert.deepEqual([calls[1]?.kind, calls[1]?.prompt.includes("fix-skill")], ["run", true]);
+  });
+
+  test("gives the fixer the answer", async () => {
+    const calls = await answeredValidatorHalt({ pass: "review", fail: "fix" });
+    assert.match(calls[1]?.prompt ?? "", /the date test is wrong/);
+  });
+
+  test("gives the fixer the failure", async () => {
+    const calls = await answeredValidatorHalt({ pass: "review", fail: "fix" });
+    assert.match(calls[1]?.prompt ?? "", /npm test/);
+  });
+
+  test("continues the same session when the fail transition is resume", async () => {
+    const calls = await answeredValidatorHalt({ pass: "review", fail: RESUME });
+    assert.deepEqual([calls[1]?.kind, calls[1]?.sessionId], ["resume", "fake-1"]);
+  });
+
+  test("gives a resumed session the answer and the failure", async () => {
+    const calls = await answeredValidatorHalt({ pass: "review", fail: RESUME });
+    const message = calls[1]?.prompt ?? "";
+    assert.deepEqual([message.includes("the date test is wrong"), message.includes("npm test")], [true, true]);
+  });
+
+  test("continues the same session when there is no fail transition", async () => {
+    const calls = await answeredValidatorHalt({ pass: "review" });
+    assert.deepEqual([calls[1]?.kind, calls[1]?.sessionId], ["resume", "fake-1"]);
+  });
+
+  test("a station's own question is answered in its own session, even after a validator halt and with a fixer", async () => {
+    const host = hostWithRedTests();
+    const { runners, calls } = fakeRunners({ fake: [pass(), halt("which db?"), pass()] });
+    const m = validated({
+      build: { validators: ["unit-checks"], onValidatorFail: "halt", next: { fail: "fix" } },
+      fix: { onValidatorFail: "halt", next: { fail: "build" } },
+    });
+    await start(m, host, runners);
+    await answer("fix the date", host, runners);
+    await answer("Postgres", host, runners);
+    assert.deepEqual([calls[2]?.kind, calls[2]?.sessionId, calls[2]?.prompt], ["resume", "fake-2", "Postgres"]);
+  });
+});
+
+describe("a CI failure", () => {
+  const withCi = (): StateMachine => withFixer({ validators: ["pipeline"] });
+
+  test("tells the fixer the command that reads the failed run's log", async () => {
+    const { runners, calls } = fakeRunners({ fake: [pass(), pass()] });
+    await start(withCi(), hostWithRedCi(), runners);
+    assert.match(calls[1]?.prompt ?? "", /gh run view 111 --log-failed/);
+  });
+
+  test("lets the fixer run the command that reads the failed run's log", async () => {
+    const { runners, calls } = fakeRunners({ fake: [pass(), pass()] });
+    await start(withCi(), hostWithRedCi(), runners);
+    assert.deepEqual(calls[1]?.commands, ["gh run view 111 --log-failed"]);
+  });
+
+  test("with no checks fails the station, never passes it", async () => {
+    const { runners, calls } = fakeRunners({ fake: [pass(), pass()] });
+    await start(withCi(), new FakeHost(), runners);
+    assert.match(calls[1]?.prompt ?? "", /fix-skill/);
+  });
+});
+
+describe("the rules and validators in a station's prompt", () => {
+  test("holds every one of the harness's rules", async () => {
+    const { runners, calls } = fakeRunners({ fake: [pass()] });
+    await start(machine({ build: {} }), new FakeHost(), runners);
+    assert.deepEqual(HARNESS_RULES.filter((rule) => !calls[0]?.prompt.includes(rule)), []);
+  });
+
+  test("holds the user's own rules in order, after the harness's", async () => {
+    const { runners, calls } = fakeRunners({ fake: [pass()] });
+    const m = { ...machine({ build: {} }), stationRules: ["Never amend an ADR.", "Write in British English."] };
+    await start(m, new FakeHost(), runners);
+    const prompt = calls[0]?.prompt ?? "";
+    const found = [HARNESS_RULES.at(-1) ?? "", "Never amend an ADR.", "Write in British English."].map((rule) => prompt.indexOf(rule));
+    assert.ok(!found.includes(-1) && found.every((at, n) => n === 0 || at > (found[n - 1] ?? 0)), `found at ${found}`);
+  });
+
+  test("lists the commands of the station's own validators", async () => {
+    const { runners, calls } = fakeRunners({ fake: [pass()] });
+    await start(validated({ build: { validators: ["unit-checks"] } }), new FakeHost(), runners);
+    assert.match(calls[0]?.prompt ?? "", /npm test/);
+  });
+});
+
+describe("the commands a session may run", () => {
+  test("include the station's own validator commands in a new session", async () => {
+    const { runners, calls } = fakeRunners({ fake: [pass()] });
+    await start(validated({ build: { validators: ["unit-checks", "style"] } }), new FakeHost(), runners);
+    assert.deepEqual(calls[0]?.commands, ["npm test", "npm run lint"]);
+  });
+
+  test("include the station's own validator commands in a resumed session", async () => {
+    const host = new FakeHost();
+    const { runners, calls } = fakeRunners({ fake: [halt("which db?"), pass()] });
+    await start(validated({ build: { validators: ["unit-checks"] } }), host, runners);
+    await answer("Postgres", host, runners);
+    assert.deepEqual(calls[1]?.commands, ["npm test"]);
   });
 });

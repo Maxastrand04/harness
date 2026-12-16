@@ -5,7 +5,7 @@ import { REPORT_SCHEMA } from "../runner.ts";
 import type { DeniedCall, Runner, RunnerFactory, StationReport, StationRequest } from "../runner.ts";
 import { answerIn, finished, modelRejected, printedBy, readSession, refusedCalls } from "./output.ts";
 import type { SessionOutput } from "./output.ts";
-import { BASE_PERMISSIONS, covered, homePath, parseRule } from "./permissions.ts";
+import { BASE_PERMISSIONS, commandsIn, covered, homePath, parseRule } from "./permissions.ts";
 import type { Folders, Permissions } from "./permissions.ts";
 
 const COMMAND = "claude";
@@ -40,6 +40,11 @@ function permissionsFor(settings: RunnerSettings, station: readonly string[]): P
     deny: unique([...kept, ...settings.deny]),
     extraFolders: unique([...BASE_PERMISSIONS.extraFolders, ...settings.extraFolders]),
   };
+}
+
+/** An allow rule for each part of each command, since Claude checks the parts of a joined command one by one. */
+function rulesFor(commands: readonly string[]): string[] {
+  return commands.flatMap(commandsIn).map((part) => `Bash(${part})`);
 }
 
 function unique(items: readonly string[]): string[] {
@@ -99,7 +104,7 @@ async function runSession(
   request: StationRequest,
   resumed: string | undefined,
 ): Promise<StationReport> {
-  const permissions = permissionsFor(settings, request.allow);
+  const permissions = permissionsFor(settings, [...request.allow, ...rulesFor(request.commands)]);
   const home = await host.homeFolder();
   const args = argumentsFor(settings, permissions, home, request, resumed);
   const output = await readSession(host.startProcess(COMMAND, args));

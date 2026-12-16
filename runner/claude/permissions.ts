@@ -173,8 +173,14 @@ function matches(rule: string, tool: string, target: string | undefined, folders
   return new RegExp(`^${wildcardSource(pattern)}$`, "s").test(target);
 }
 
-/** Split a shell command where a second command starts, taking quoted and escaped text as it is. */
-function commandsIn(command: string): string[] {
+/**
+ * Split a joined shell command into the commands Claude checks one by one. Call
+ * it to write or match a Bash rule for each.
+ *
+ * @param command The shell command, which may join several with `&&`, `|` or `;`.
+ * @returns Each single command, in order, with quoted and escaped text as it was.
+ */
+export function commandsIn(command: string): string[] {
   const parts: string[] = [];
   let part = "";
   let quote = "";
@@ -200,9 +206,10 @@ function commandsIn(command: string): string[] {
   return parts.map((found) => found.trim()).filter((found) => found !== "");
 }
 
-/** Whether the `&` at this position belongs to a redirection, such as `2>&1`. */
+/** Whether the `&` at this position belongs to a redirection, such as `2>&1` or `0<&3`. */
 function redirects(command: string, at: number): boolean {
-  return command.charAt(at - 1) === ">" || command.charAt(at + 1) === ">";
+  const before = command.charAt(at - 1);
+  return before === ">" || before === "<" || command.charAt(at + 1) === ">";
 }
 
 function literal(text: string): string {

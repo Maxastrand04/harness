@@ -4,6 +4,6 @@
 
 **Reason:** Two alternatives lost. Declaring an error beside the code that throws it hides it in a file about something else. One `errors.ts` per top-level folder grows with every new error, and one file per class keeps each small and findable by name.
 
-**Consequence:** Code that catches an error imports it from the owning folder's `errors/`. Two places predate this record and do not comply: `engine/errors.ts`, which holds all the engine's errors in one file, and `MissingFileError` in `host/host.ts`. They MUST be moved in a ticket of their own, never as a side change in another ticket's PR. A new error never joins them where they are.
+**Consequence:** Code that catches an error imports it from the owning folder's `errors/`. One place predates this record and does not comply: `MissingFileError` in `host/host.ts`. It MUST be moved in a ticket of its own, never as a side change in another ticket's PR. A new error never joins it where it is.
 
 **Date:** 2026-12-16

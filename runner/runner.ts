@@ -59,6 +59,8 @@ export interface StationRequest {
   readonly model: string;
   /** Allow-list entries to add to the runner's own list for this session (ADR-0002). */
   readonly allow: readonly string[];
+  /** Shell commands the session must be able to run. The runner turns them into its own rules (ADR-0009). */
+  readonly commands: readonly string[];
 }
 
 /** What a runner needs to continue a station's earlier session with a new message. */
@@ -71,6 +73,8 @@ export interface ResumeRequest {
   readonly model: string;
   /** Allow-list entries to add to the runner's own list for this session. */
   readonly allow: readonly string[];
+  /** Shell commands the session must be able to run. The runner turns them into its own rules (ADR-0009). */
+  readonly commands: readonly string[];
 }
 
 /**

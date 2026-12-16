@@ -1,17 +1,20 @@
 import type { Host } from "../host/host.ts";
 import type { Runner, RunnerTable, StationReport } from "../runner/runner.ts";
-import {
-  HeadMovedError,
-  MissingInputError,
-  NoHaltedRunError,
-  RunInProgressError,
-  UnknownInputError,
-  UnknownRunnerError,
-  UnknownStationError,
-  messageOf,
-} from "./errors.ts";
-import type { Outcome, StateMachine, StationDefinition } from "./machine.ts";
-import type { RunSnapshot, SessionRef } from "./snapshot.ts";
+import { HeadMovedError } from "./errors/head-moved.ts";
+import { MissingInputError } from "./errors/missing-input.ts";
+import { NoHaltedRunError } from "./errors/no-halted-run.ts";
+import { RunInProgressError } from "./errors/run-in-progress.ts";
+import { UnknownInputError } from "./errors/unknown-input.ts";
+import { UnknownRunnerError } from "./errors/unknown-runner.ts";
+import { UnknownStationError } from "./errors/unknown-station.ts";
+import { UnknownValidatorError } from "./errors/unknown-validator.ts";
+import { messageOf } from "./message.ts";
+import { RESUME, stationNamed } from "./machine.ts";
+import type { Outcome, StateMachine } from "./machine.ts";
+import { failureBlock, stationPrompt } from "./prompt.ts";
+import type { CarriedFailure, RunSnapshot, SessionRef } from "./snapshot.ts";
+import { logCommand, runValidators, validatorsOf } from "./validator.ts";
+import type { ValidatorFailure } from "./validator.ts";
 
 /** Where a run stopped moving, as `startRun` and `answerRun` report it. */
 export interface RunEnd {
@@ -55,6 +58,9 @@ interface Wiring {
   readonly runners: RunnerTable;
 }
 
+/** What went wrong in the current station, before it is carried on under the station's name. */
+type StationFailure = Omit<CarriedFailure, "station">;
+
 /**
  * Start a run of a state machine on a branch, and drive it station by station
  * until it ends or halts. Saves a snapshot and sends a progress update at
@@ -67,11 +73,13 @@ interface Wiring {
  * @throws {MissingInputError} A required input the machine declares has no value.
  * @throws {UnknownInputError} An input has a value but the machine does not declare it.
  * @throws {UnknownStationError} The machine's `start` or a station's `next` names a station it does not define.
+ * @throws {UnknownValidatorError} A station names a validator the machine does not define.
  */
 export async function startRun(options: StartRunOptions): Promise<RunEnd> {
   const { machine, branch, inputs, host, runners } = options;
   requireRunners(machine, runners);
   requireStations(machine);
+  requireValidators(machine);
   requireInputs(machine, inputs);
   const earlier = await host.loadSnapshot(branch);
   if (earlier !== undefined && earlier.status !== "ended") throw new RunInProgressError(branch);
@@ -85,6 +93,7 @@ export async function startRun(options: StartRunOptions): Promise<RunEnd> {
     stations: Object.fromEntries(Object.keys(machine.stations).map((name) => [name, "pending"])),
     visits: {},
     carried: undefined,
+    haltedOn: [],
     answers: {},
     question: undefined,
     outcome: undefined,
@@ -95,9 +104,10 @@ export async function startRun(options: StartRunOptions): Promise<RunEnd> {
 }
 
 /**
- * Give a halted run the user's answer, resume the halted station's runner
- * session with it (ADR-0013), and drive the run on until it ends or halts
- * again. Saves a snapshot and sends a progress update at every transition.
+ * Give a halted run the user's answer and drive it on until it ends or halts
+ * again. A station's own question resumes its session (ADR-0013), and a
+ * validator halt follows its fail transition (ADR-0020). Saves a snapshot and
+ * sends a progress update at every transition.
  *
  * @param options The branch, the answer, the host and runner table.
  * @returns Where the run stopped, and the question if it halted.
@@ -112,7 +122,10 @@ export async function answerRun(options: AnswerRunOptions): Promise<RunEnd> {
   const head = await host.headCommit(branch);
   if (head !== run.head) throw new HeadMovedError(branch, run.head, head);
   requireRunners(run.machine, runners);
-  return resumeStation(withAnswer(run, answer), run.session, answer, { host, runners });
+  const answered = withAnswer(run, answer);
+  if (run.haltedOn.length === 0) return resumeStation(answered, run.session, answer, { host, runners });
+  const failure: StationFailure = { reason: undefined, validators: run.haltedOn, answer };
+  return sendBack({ ...answered, haltedOn: [] }, failure, run.session, { host, runners });
 }
 
 /** The halted snapshot with the answer stored under the station that asked, and its question cleared. */
@@ -125,8 +138,8 @@ function withAnswer(run: RunSnapshot, answer: string): RunSnapshot {
   };
 }
 
-/** Re-enter the current station in its halted runner session with the answer, and drive the run on from there. */
-async function resumeStation(run: RunSnapshot, session: SessionRef, answer: string, wiring: Wiring): Promise<RunEnd> {
+/** Re-enter the current station in its runner session with a message, and drive the run on from there. */
+async function resumeStation(run: RunSnapshot, session: SessionRef, message: string, wiring: Wiring): Promise<RunEnd> {
   const name = run.current;
   if (atVisitLimit(run, name)) return endAtVisitLimit(run, name, wiring.host);
 
@@ -136,9 +149,10 @@ async function resumeStation(run: RunSnapshot, session: SessionRef, answer: stri
   try {
     report = await runnerNamed(session.runner, wiring).resume({
       sessionId: session.id,
-      prompt: answer,
+      prompt: message,
       model: session.model,
       allow: stationNamed(resumed.machine, name).allow ?? [],
+      commands: commandsFor(resumed),
     });
   } catch (error) {
     const question = `Station "${name}" could not resume session "${session.id}": ${messageOf(error)}`;
@@ -165,9 +179,10 @@ async function runStation(run: RunSnapshot, name: string, wiring: Wiring): Promi
   let report: StationReport;
   try {
     report = await runnerNamed(runner, wiring).run({
-      prompt: promptFor(station, entered),
+      prompt: stationPrompt(entered),
       model,
       allow: station.allow ?? [],
+      commands: commandsFor(entered),
     });
   } catch (error) {
     const question = `Station "${name}" could not start on runner "${runner}": ${messageOf(error)}`;
@@ -178,23 +193,79 @@ async function runStation(run: RunSnapshot, name: string, wiring: Wiring): Promi
 
 /** Take the current station's report to the next station, a halt, or the end of the run. */
 async function follow(run: RunSnapshot, report: StationReport, session: SessionRef, wiring: Wiring): Promise<RunEnd> {
-  const { host } = wiring;
   const reported: RunSnapshot = {
     ...run,
     session,
-    head: await host.headCommit(run.branch),
+    head: await wiring.host.headCommit(run.branch),
     stations: { ...run.stations, [run.current]: report.result },
   };
-  if (report.result === "halt") {
-    const question = report.question ?? report.reason;
-    await record({ ...reported, status: "halted", question }, host);
-    return { outcome: "halt", station: run.current, question };
+  if (report.result === "halt") return halt(reported, report.question ?? report.reason, wiring.host);
+  if (report.result === "fail") {
+    return sendBack(reported, { reason: report.reason, validators: [], answer: undefined }, session, wiring);
   }
+  return validate(reported, session, wiring);
+}
 
-  const next = stationNamed(run.machine, run.current).next[report.result];
-  if (next === undefined) return end(reported, report.result, undefined, host);
-  const carried = report.result === "fail" ? report.reason : undefined;
-  return runStation({ ...reported, carried }, next, wiring);
+/** Judge the current station's pass, and take the run where its validators send it. */
+async function validate(run: RunSnapshot, session: SessionRef, wiring: Wiring): Promise<RunEnd> {
+  const { host } = wiring;
+  let failures: readonly ValidatorFailure[];
+  try {
+    failures = await runValidators({ machine: run.machine, station: run.current, branch: run.branch, host });
+  } catch (error) {
+    const question = `Station "${run.current}" passed, but its validators could not run: ${messageOf(error)}`;
+    return end(run, "halt", question, host);
+  }
+  const station = stationNamed(run.machine, run.current);
+  if (failures.length === 0) {
+    const next = station.next.pass;
+    if (next === undefined) return end(run, "pass", undefined, host);
+    return runStation({ ...run, carried: undefined }, next, wiring);
+  }
+  if (station.onValidatorFail === "halt") {
+    const stations = { ...run.stations, [run.current]: "halt" as const };
+    return halt({ ...run, stations, haltedOn: failures }, validatorQuestion(run.current, failures), host);
+  }
+  return sendBack(run, { reason: undefined, validators: failures, answer: undefined }, session, wiring);
+}
+
+/** Stop in the current station until the user answers. */
+async function halt(run: RunSnapshot, question: string, host: Host): Promise<RunEnd> {
+  await record({ ...run, status: "halted", question }, host);
+  return { outcome: "halt", station: run.current, question };
+}
+
+/**
+ * Follow the current station's fail transition with what failed (ADR-0020).
+ * Failed validators with no transition go back into the same session. A station
+ * that reported fail itself with no transition ends the run.
+ */
+function sendBack(run: RunSnapshot, failure: StationFailure, session: SessionRef, wiring: Wiring): Promise<RunEnd> {
+  const carried: CarriedFailure = { station: run.current, ...failure };
+  const failed: RunSnapshot = { ...run, carried, stations: { ...run.stations, [run.current]: "fail" } };
+  const next = stationNamed(run.machine, run.current).next.fail;
+  if (next === RESUME || (next === undefined && carried.validators.length > 0)) {
+    return resumeStation(failed, session, failureBlock(carried), wiring);
+  }
+  if (next === undefined) return end(failed, "fail", undefined, wiring.host);
+  return runStation(failed, next, wiring);
+}
+
+function validatorQuestion(station: string, failures: readonly ValidatorFailure[]): string {
+  const failed = failures.map((failure) => failure.validator).join(", ");
+  return `Station "${station}" passed, but these validators failed: ${failed}. How should this be fixed?`;
+}
+
+/** The shell commands the current station's session must be able to run (ADR-0009). */
+function commandsFor(run: RunSnapshot): string[] {
+  const own = validatorsOf(run.machine, run.current).flatMap(({ definition }) =>
+    "command" in definition ? [definition.command] : [],
+  );
+  const carried = (run.carried?.validators ?? []).flatMap((failure) => {
+    if (failure.kind === "command") return [failure.command];
+    return failure.kind === "ci" ? failure.runIds.map(logCommand) : [];
+  });
+  return [...new Set([...own, ...carried])];
 }
 
 /** The snapshot with a station current, running and counted as one more visit. */
@@ -241,20 +312,6 @@ async function record(run: RunSnapshot, host: Host): Promise<void> {
   } catch {}
 }
 
-function promptFor(station: StationDefinition, run: RunSnapshot): string {
-  const parts = [`Run the ${station.skill} skill.`];
-  const inputs = Object.entries(run.inputs).map(([key, value]) => `- ${key}: ${value}`);
-  if (inputs.length > 0) parts.push(["Inputs:", ...inputs].join("\n"));
-  if (run.carried !== undefined) parts.push(`The previous station failed:\n${run.carried}`);
-  return parts.join("\n\n");
-}
-
-function stationNamed(machine: StateMachine, name: string): StationDefinition {
-  const station = machine.stations[name];
-  if (station === undefined) throw new Error(`State machine "${machine.name}" has no station "${name}"`);
-  return station;
-}
-
 function runnerNamed(name: string, wiring: Wiring): Runner {
   const factory = wiring.runners[name];
   if (factory === undefined) throw new UnknownRunnerError(name);
@@ -272,10 +329,19 @@ function requireRunners(machine: StateMachine, runners: RunnerTable): void {
 function requireStations(machine: StateMachine): void {
   const named = [machine.start];
   for (const station of Object.values(machine.stations)) {
-    named.push(...[station.next.pass, station.next.fail].filter((name) => name !== undefined));
+    const fail = station.next.fail === RESUME ? undefined : station.next.fail;
+    named.push(...[station.next.pass, fail].filter((name) => name !== undefined));
   }
   for (const name of named) {
     if (!Object.hasOwn(machine.stations, name)) throw new UnknownStationError(name);
+  }
+}
+
+function requireValidators(machine: StateMachine): void {
+  for (const station of Object.values(machine.stations)) {
+    for (const name of station.validators ?? []) {
+      if (!Object.hasOwn(machine.validators, name)) throw new UnknownValidatorError(name);
+    }
   }
 }
 

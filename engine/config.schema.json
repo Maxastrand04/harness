@@ -28,6 +28,14 @@
       "type": "object",
       "additionalProperties": { "type": "string" }
     },
+    "stationRules": {
+      "$ref": "#/$defs/names",
+      "description": "Your own rules, one sentence each, added to every station's prompt after the harness's rules (ADR-0021). None when missing."
+    },
+    "onValidatorFail": {
+      "$ref": "#/$defs/validatorFailAction",
+      "description": "What every station that sets none does when a validator fails. Defaults to `fail`."
+    },
     "hosts": {
       "description": "Each host's own settings, keyed by the host's name, read by that host and never by the engine.",
       "type": "object"
@@ -59,7 +67,11 @@
         "rerunRunner": { "type": "string", "minLength": 1, "description": "The runner after a fail. Defaults to `runner`." },
         "rerunModel": { "type": "string", "minLength": 1, "description": "The model after a fail. Defaults to `model`." },
         "allow": { "$ref": "#/$defs/names", "description": "Allow-list entries added to the runner's own list (ADR-0002)." },
-        "validators": { "$ref": "#/$defs/names", "description": "Validator names, run in this order after the station passes." }
+        "validators": { "$ref": "#/$defs/names", "description": "Validator names, run in this order after the station passes." },
+        "onValidatorFail": {
+          "$ref": "#/$defs/validatorFailAction",
+          "description": "What this station does when a validator fails. Defaults to the top-level `onValidatorFail`."
+        }
       }
     },
     "stateMachine": {
@@ -97,7 +109,7 @@
       "additionalProperties": false,
       "properties": {
         "next": {
-          "description": "The station each outcome moves to. An outcome with no entry ends the run.",
+          "description": "The station each outcome moves to. `fail` may be `resume`, which continues the same session, as a failed validator does when there is no `fail` (ADR-0020). No station may be named `resume`.",
           "type": "object",
           "additionalProperties": false,
           "properties": {
@@ -107,6 +119,10 @@
         },
         "visitLimit": { "type": "integer", "minimum": 1, "description": "The most times one run may enter this station." }
       }
+    },
+    "validatorFailAction": {
+      "description": "`fail` follows the fail transition, `halt` asks the user first, and `yolo` skips validation, so nothing checks the station's work.",
+      "enum": ["fail", "halt", "yolo"]
     },
     "validator": {
       "description": "A shell command that passes on exit 0, or the PR's CI checks.",
