@@ -28,6 +28,9 @@ interface PullRequest {
   readonly state: "OPEN" | "MERGED" | "CLOSED";
 }
 
+/** What a label starts with when it names a ticket's level. */
+const EFFORT_PREFIX = "effort:";
+
 /** Each leg word a ticket branch's commit can end in, to how the gate names it. */
 const LEG_NAMES: ReadonlyMap<string, string> = new Map([
   ["architect red", "red, by `architect-ticket`"],
@@ -67,9 +70,12 @@ export async function gate(host: Host, ticket: string, branch?: string): Promise
   }
 }
 
+/** Run the gate's checks in order, the ones that need only the issue first. */
 async function check(host: Host, issue: number, named: string | undefined): Promise<GateResult> {
   const found = await ghJson<Issue>(host, ["issue", "view", String(issue), "--json", "number,title,body,labels"]);
-  const efforts = found.labels.flatMap(({ name }) => (name.startsWith("effort:") ? [name.slice("effort:".length)] : []));
+  const efforts = found.labels.flatMap(({ name }) =>
+    name.startsWith(EFFORT_PREFIX) ? [name.slice(EFFORT_PREFIX.length)] : [],
+  );
   if (efforts.includes("trivial")) {
     return { stop: "This ticket is labelled trivial because no test covers it. Run a supervised session instead." };
   }

@@ -42,6 +42,7 @@ export async function setUpTicket(host: Host, issue: number, branch: string): Pr
   }
 }
 
+/** A comment on an issue or PR, as `gh` prints it. */
 interface Comment {
   readonly body: string;
 }
@@ -78,12 +79,14 @@ async function openTicketPr(host: Host, issue: number, branch: string, base: str
   return url;
 }
 
+/** Comment the ticket PR's URL on the issue, unless a comment already does. */
 async function linkTicketPr(host: Host, issue: number, comments: readonly Comment[], url: string): Promise<void> {
   const link = `Ticket PR: ${url}`;
   if (comments.some(({ body }) => body.trim() === link)) return;
   await output(host, "gh", ["issue", "comment", String(issue), "--body", link]);
 }
 
+/** Add the empty decisions comment to the ticket PR, unless it has one. */
 async function addDecisionsComment(host: Host, url: string): Promise<void> {
   const { comments } = await ghJson<{ readonly comments: readonly Comment[] }>(host, [
     "pr", "view", url, "--json", "comments",

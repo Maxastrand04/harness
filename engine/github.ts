@@ -79,6 +79,7 @@ export function startSubject(issue: number): string {
   return `chore: #${issue} start`;
 }
 
+/** Run a command to its end, whatever it exits with. */
 async function run(host: Host, command: string, args: readonly string[]): Promise<Finished> {
   const process = host.startProcess(command, args);
   const lines: string[] = [];
