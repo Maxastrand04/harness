@@ -12,7 +12,7 @@ import { MissingFileError } from "../host/host.ts";
 import type { Host, HostProcess } from "../host/host.ts";
 import type { RunnerTable, StationReport } from "../runner/runner.ts";
 import { NoBranchError } from "../vc/errors/no-branch.ts";
-import { CHECKS_APPEAR_LIMIT, CHECKS_FINISH_LIMIT, githubVersionControl } from "../vc/github/github.ts";
+import { CHECKS_APPEAR_LIMIT, githubVersionControl } from "../vc/github/github.ts";
 import type { CiRejection, CiVerdict, VersionControlTable } from "../vc/vc.ts";
 
 // ---------------------------------------------------------------------------
@@ -690,15 +690,14 @@ describe("the GitHub module", () => {
     /** The wait for a first check is the same minute as before the move. */
     const host = hostWithChecks();
     await judge(host);
-    assert.ok(host.elapsed >= CHECKS_APPEAR_LIMIT && host.elapsed <= 2 * CHECKS_APPEAR_LIMIT, `waited ${host.elapsed} ms`);
+    assert.ok(host.elapsed >= 60_000 && host.elapsed <= 2 * 60_000, `waited ${host.elapsed} ms`);
   });
 
   test("gives running checks the whole finish limit and little more", async () => {
     /** The wait for running checks is the same half hour as before the move. */
     const host = hostWithChecks(PENDING);
     await judge(host);
-    const most = CHECKS_FINISH_LIMIT + 2 * CHECKS_APPEAR_LIMIT;
-    assert.ok(host.elapsed >= CHECKS_FINISH_LIMIT && host.elapsed <= most, `waited ${host.elapsed} ms`);
+    assert.ok(host.elapsed >= 30 * 60_000 && host.elapsed <= 32 * 60_000, `waited ${host.elapsed} ms`);
   });
 
   test("reads the checks past a warning with braces", async () => {
