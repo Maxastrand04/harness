@@ -21,6 +21,9 @@ import { RunInProgressError } from "../engine/errors/run-in-progress.ts";
 import { UnknownInputError } from "../engine/errors/unknown-input.ts";
 import { UnknownRunnerError } from "../engine/errors/unknown-runner.ts";
 import { UnknownStationError } from "../engine/errors/unknown-station.ts";
+import { UnknownVersionControlError } from "../engine/errors/unknown-version-control.ts";
+import { NoBranchError } from "../vc/errors/no-branch.ts";
+import type { CiRejection, CiVerdict, VersionControlTable } from "../vc/vc.ts";
 
 // ---------------------------------------------------------------------------
 // Fakes (PCR-0003). State lives in values each test builds, never at module
@@ -49,8 +52,6 @@ class FakeHost implements Host {
   /** What `git status --porcelain` prints each time it runs, the last one repeating. */
   gitStatus: string[] = [""];
   gitStatusExit = 0;
-  /** The `statusCheckRollup` of the branch's PR, whose head is the branch head. */
-  checks: readonly Record<string, string>[] = [];
   readonly snapshots = new Map<string, RunSnapshot>();
   readonly saves: RunSnapshot[] = [];
   readonly progress: RunSnapshot[] = [];
@@ -89,9 +90,6 @@ class FakeHost implements Host {
   }
 
   startProcess(command: string, args: readonly string[]): HostProcess {
-    if (command === "gh") {
-      return ended(JSON.stringify({ headRefOid: this.heads.get(BRANCH) ?? "c0", statusCheckRollup: this.checks }), 0);
-    }
     if (command === "git") {
       const status = (this.gitStatus.length > 1 ? this.gitStatus.shift() : this.gitStatus[0]) ?? "";
       return ended(status, this.gitStatusExit);
@@ -177,12 +175,30 @@ function machine(
   return { name: "test-machine", start: names[0] ?? "", defaultVisitLimit, stations: full, inputs, validators: {} };
 }
 
-function start(m: StateMachine, host: FakeHost, runners: RunnerTable, inputs: Record<string, string> = {}) {
-  return startRun({ machine: m, branch: BRANCH, inputs, host, runners });
+/** A table whose one version control module, `hub`, gives this verdict or fails with this error. */
+function hub(verdict: CiVerdict | Error = { passed: true }): VersionControlTable {
+  return {
+    hub: () => ({
+      async judgeChecks() {
+        if (verdict instanceof Error) throw verdict;
+        return verdict;
+      },
+    }),
+  };
 }
 
-function answer(text: string, host: FakeHost, runners: RunnerTable) {
-  return answerRun({ branch: BRANCH, answer: text, host, runners });
+function start(
+  m: StateMachine,
+  host: FakeHost,
+  runners: RunnerTable,
+  inputs: Record<string, string> = {},
+  versionControls: VersionControlTable = hub(),
+) {
+  return startRun({ machine: m, branch: BRANCH, inputs, host, runners, versionControls });
+}
+
+function answer(text: string, host: FakeHost, runners: RunnerTable, versionControls: VersionControlTable = hub()) {
+  return answerRun({ branch: BRANCH, answer: text, host, runners, versionControls });
 }
 
 async function stored(host: FakeHost): Promise<RunSnapshot> {
@@ -876,7 +892,7 @@ describe("a progress update that fails to send", () => {
 
 /** A machine with two command validators and a CI validator for its stations to name. */
 function validated(stations: Record<string, StationSpec>): StateMachine {
-  const validators = { "unit-checks": { command: "npm test" }, style: { command: "npm run lint" }, pipeline: { ci: true as const } };
+  const validators = { "unit-checks": { command: "npm test" }, style: { command: "npm run lint" }, pipeline: { ci: "hub" } };
   return { ...machine(stations), validators };
 }
 
@@ -901,14 +917,6 @@ function hostWithRedTests(): FakeHost {
 function hostWithOneRedRun(): FakeHost {
   const host = new FakeHost();
   host.exits.set("npm test", [17, 0]);
-  return host;
-}
-
-/** A host whose PR has one failed check, from run 111. */
-function hostWithRedCi(): FakeHost {
-  const host = new FakeHost();
-  const detailsUrl = "https://github.com/owner/repo/actions/runs/111/job/9111";
-  host.checks = [{ name: "test", status: "COMPLETED", conclusion: "FAILURE", detailsUrl }];
   return host;
 }
 
@@ -985,10 +993,16 @@ describe("a station that leaves uncommitted work", () => {
     const host = new FakeHost();
     host.gitStatus = [" M src/a.ts", ""];
     const { runners, calls } = fakeRunners({ fake: [pass(), pass(), pass()] });
-    const end = await start(validated({ build, review: {} }), host, runners);
+    await start(validated({ build, review: {} }), host, runners);
     assert.deepEqual(calls.map((call) => call.kind), ["run", "resume", "run"]);
+  });
+
+  test("tells its session which commit lacks the work and how to see it", async () => {
+    const host = new FakeHost();
+    host.gitStatus = [" M src/a.ts", ""];
+    const { runners, calls } = fakeRunners({ fake: [pass(), pass(), pass()] });
+    await start(validated({ build, review: {} }), host, runners);
     assert.match(calls[1]?.prompt ?? "", /uncommitted changes.*commit c0.*git status --short/);
-    assert.equal(end.outcome, "pass");
   });
 
   test("still has its validators run, so every failure is known", async () => {
@@ -1211,25 +1225,80 @@ describe("answering a validator halt", () => {
   });
 });
 
-describe("a CI failure", () => {
-  const withCi = (): StateMachine => withFixer({ validators: ["pipeline"] });
+describe("a CI validator", () => {
+  const judged = { validators: ["pipeline"] } as const;
 
-  test("tells the fixer the command that reads the failed run's log", async () => {
-    const { runners, calls } = fakeRunners({ fake: [pass(), pass()] });
-    await start(withCi(), hostWithRedCi(), runners);
-    assert.match(calls[1]?.prompt ?? "", /gh run view 111 --log-failed/);
+  test("lets a station's pass stand when the module passes the checks", async () => {
+    const { runners } = fakeRunners({ fake: [pass()] });
+    const end = await start(validated({ build: judged }), new FakeHost(), runners, {}, hub({ passed: true }));
+    assert.equal(end.outcome, "pass");
   });
 
-  test("lets the fixer run the command that reads the failed run's log", async () => {
+  test("judges only the stations that name a CI validator", async () => {
+    const { runners } = fakeRunners({ fake: [pass(), pass()] });
+    const m = validated({ draft: { next: { pass: "build" } }, build: judged });
+    const end = await start(m, new FakeHost(), runners, {}, hub(new NoBranchError("made-up cause")));
+    assert.deepEqual([end.outcome, end.station, end.question?.includes("made-up cause")], ["halt", "build", true]);
+  });
+
+  test("stops for the user when there is no branch, whatever the fail transition", async () => {
     const { runners, calls } = fakeRunners({ fake: [pass(), pass()] });
-    await start(withCi(), hostWithRedCi(), runners);
-    assert.deepEqual(calls[1]?.commands, ["gh run view 111 --log-failed"]);
+    const m = withFixer({ ...judged, onValidatorFail: "fail" });
+    const end = await start(m, new FakeHost(), runners, {}, hub(new NoBranchError("made-up cause")));
+    assert.deepEqual([end.outcome, calls.length, end.question?.includes("made-up cause")], ["halt", 1, true]);
+  });
+
+  test("starts no run when a validator names a module the table lacks", async () => {
+    const { runners } = fakeRunners({ fake: [pass()] });
+    await assert.rejects(start(validated({ build: judged }), new FakeHost(), runners, {}, {}), UnknownVersionControlError);
+  });
+
+  test("continues no halted run when the table has lost its module", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [halt("which db?"), pass()] });
+    await start(validated({ build: judged }), host, runners);
+    await assert.rejects(answer("postgres", host, runners, {}), UnknownVersionControlError);
+  });
+});
+
+describe("a CI failure", () => {
+  const REJECTED: CiRejection = {
+    passed: false,
+    reason: "Failed checks: integration-suite",
+    logCommands: ["hub logs 41", "hub logs 42"],
+  };
+
+  /** Fail `build` on this CI verdict, and give back the call that got the failure. */
+  async function callAfter(verdict: CiRejection, next: StationDefinition["next"]): Promise<Call | undefined> {
+    const { runners, calls } = fakeRunners({ fake: [pass(), halt("which db?")] });
+    await start(withFixer({ validators: ["pipeline"], next }), new FakeHost(), runners, {}, hub(verdict));
+    return calls[1];
+  }
+
+  test("carries the reason to the station the fail transition names", async () => {
+    const call = await callAfter(REJECTED, { fail: "fix" });
+    assert.ok(call?.prompt.includes(REJECTED.reason));
+  });
+
+  test("carries every log command to the station the fail transition names", async () => {
+    const call = await callAfter(REJECTED, { fail: "fix" });
+    assert.deepEqual(REJECTED.logCommands.filter((command) => !call?.prompt.includes(`\`${command}\``)), []);
+  });
+
+  test("lets the next station's session run the log commands", async () => {
+    const call = await callAfter(REJECTED, { fail: "fix" });
+    assert.deepEqual(call?.commands, REJECTED.logCommands);
+  });
+
+  test("lets a resumed session run the log commands", async () => {
+    const call = await callAfter(REJECTED, {});
+    assert.deepEqual([call?.kind, call?.commands], ["resume", REJECTED.logCommands]);
   });
 
   test("with no checks fails the station, never passes it", async () => {
-    const { runners, calls } = fakeRunners({ fake: [pass(), pass()] });
-    await start(withCi(), new FakeHost(), runners);
-    assert.match(calls[1]?.prompt ?? "", /fix-skill/);
+    const noChecks: CiRejection = { passed: false, reason: "There are no CI checks", logCommands: [] };
+    const call = await callAfter(noChecks, { pass: "review", fail: "fix" });
+    assert.match(call?.prompt ?? "", /fix-skill/);
   });
 });
 

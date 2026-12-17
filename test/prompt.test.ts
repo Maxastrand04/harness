@@ -13,7 +13,7 @@ function machine(stations: Record<string, Partial<StationDefinition>>): StateMac
     start: names[0] ?? "",
     defaultVisitLimit: 5,
     inputs: {},
-    validators: { "unit-checks": { command: "npm test" }, style: { command: "npm run lint" }, pipeline: { ci: true } },
+    validators: { "unit-checks": { command: "npm test" }, style: { command: "npm run lint" }, pipeline: { ci: "hub" } },
     stations: Object.fromEntries(
       names.map((name) => [name, { skill: `${name}-skill`, runner: "fake", model: "m1", next: {}, ...stations[name] }]),
     ),
@@ -48,7 +48,7 @@ function reported(changes: Partial<CarriedFailure> = {}): CarriedFailure {
 
 /** The block for a CI validator that gave no verdict. */
 function noVerdict(): string {
-  const failure = { kind: "ci", validator: "pipeline", commit: "abc123", runIds: [], reason: "checks never ended" } as const;
+  const failure = { kind: "ci", validator: "pipeline", reason: "checks never ended", logCommands: [] } as const;
   return failureBlock({ station: "build", reason: undefined, validators: [failure], answer: undefined });
 }
 
@@ -87,7 +87,7 @@ describe("the failure block", () => {
     assert.match(noVerdict(), /checks never ended/);
   });
 
-  test("names no log command when CI gave no run id", () => {
-    assert.doesNotMatch(noVerdict(), /gh run view|failed logs/);
+  test("names no log command when CI gave none", () => {
+    assert.doesNotMatch(noVerdict(), /failed logs/);
   });
 });
