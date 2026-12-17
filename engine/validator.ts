@@ -1,8 +1,12 @@
-import type { Host, HostProcess } from "../host/host.ts";
+import type { Host } from "../host/host.ts";
+import { finish } from "../host/process.ts";
+import type { VersionControlFactory, VersionControlTable } from "../vc/vc.ts";
 import { UnknownValidatorError } from "./errors/unknown-validator.ts";
 import { UnknownVersionControlError } from "./errors/unknown-version-control.ts";
 import type { StateMachine, ValidatorDefinition } from "./machine.ts";
-import type { VersionControlFactory, VersionControlTable } from "../vc/vc.ts";
+
+/** Stands in for the head commit at a station with no command validators, since only their failures name one. */
+const NO_COMMIT = "";
 
 /** A shell command that did not exit 0. */
 export interface CommandFailure {
@@ -109,9 +113,8 @@ export function versionControlNamed(name: string, versionControls: VersionContro
 export async function runValidators(options: RunValidatorsOptions): Promise<readonly ValidatorFailure[]> {
   const { machine, station, branch, host, versionControls } = options;
   const validators = validatorsOf(machine, station);
-  // Only command failures name a commit, so a station with CI alone asks the host for none.
   const hasCommands = validators.some(({ definition }) => "command" in definition);
-  const commit = hasCommands ? await host.headCommit(branch) : "";
+  const commit = hasCommands ? await host.headCommit(branch) : NO_COMMIT;
   const failures: ValidatorFailure[] = [];
   if (hasCommands && (await hasUncommittedChanges(host))) {
     failures.push({ kind: "uncommitted", validator: "uncommitted changes", commit });
@@ -137,11 +140,4 @@ async function hasUncommittedChanges(host: Host): Promise<boolean> {
   const { text, exitCode } = await finish(host.startProcess("git", ["status", "--porcelain"]));
   if (exitCode !== 0) throw new Error(`git status exited ${exitCode}: ${text}`);
   return text !== "";
-}
-
-/** Read a process to its end. */
-async function finish(process: HostProcess): Promise<{ readonly text: string; readonly exitCode: number }> {
-  const lines: string[] = [];
-  for await (const line of process.output) lines.push(line);
-  return { text: lines.join("\n"), exitCode: await process.exited };
 }

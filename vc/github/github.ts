@@ -1,4 +1,5 @@
-import type { Host, HostProcess } from "../../host/host.ts";
+import type { Host } from "../../host/host.ts";
+import { finish } from "../../host/process.ts";
 import { NoBranchError } from "../errors/no-branch.ts";
 import type { CiVerdict, VersionControl } from "../vc.ts";
 
@@ -17,7 +18,7 @@ const CHECKS_POLL_INTERVAL = 10_000;
 /**
  * Make the module that judges GitHub's checks on the current branch's pull
  * request. Put it in the version control table under the name CI validators
- * give it. Its module runs `git` and `gh` in the project root.
+ * give it. The module runs `git` and `gh` in the project root.
  *
  * @param host The host that runs the commands and lets time pass.
  * @returns The GitHub module.
@@ -35,19 +36,16 @@ export function githubVersionControl(host: Host): VersionControl {
 /** Ask git one thing about the current branch. Any failure means there is no branch to judge. */
 async function gitAnswer(host: Host, args: readonly string[]): Promise<string> {
   const { text, exitCode } = await finish(host.startProcess("git", args));
-  // git's warnings share the output with its answer.
-  const answer = text.split("\n").findLast((line) => line !== "" && !line.startsWith("warning:"));
+  const answer = answerIn(text);
   if (exitCode !== 0 || answer === undefined) {
     throw new NoBranchError(`git ${args.join(" ")} exited ${exitCode}: ${text}`);
   }
   return answer;
 }
 
-/** Read a process to its end. */
-async function finish(process: HostProcess): Promise<{ readonly text: string; readonly exitCode: number }> {
-  const lines: string[] = [];
-  for await (const line of process.output) lines.push(line);
-  return { text: lines.join("\n"), exitCode: await process.exited };
+/** The one line git answered with, which can have warnings around it. */
+function answerIn(text: string): string | undefined {
+  return text.split("\n").findLast((line) => line !== "" && !line.startsWith("warning:"));
 }
 
 interface Check {

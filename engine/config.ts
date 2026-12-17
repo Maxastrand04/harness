@@ -12,10 +12,10 @@ import type {
   StationSource,
   TransitionsSource,
 } from "./config-checks.ts";
+import { UnknownVersionControlError } from "./errors/unknown-version-control.ts";
 import { messageOf } from "./message.ts";
 import { RESUME } from "./machine.ts";
 import type { StateMachine, StationDefinition, ValidatorDefinition } from "./machine.ts";
-import { versionControlNamed } from "./validator.ts";
 
 /** One runner's settings from the global config's `runners` section (ADR-0002). */
 export interface RunnerSettings {
@@ -202,14 +202,10 @@ function versionControlProblems(
   versionControls: VersionControlTable,
 ): ConfigProblem[] {
   return Object.entries(validators ?? {}).flatMap(([name, definition]): ConfigProblem[] => {
-    if (!("ci" in definition)) return [];
-    try {
-      versionControlNamed(definition.ci, versionControls);
-      return [];
-    } catch (error) {
-      const pointer = `${at}/${escapePointer(name)}/ci`;
-      return [{ kind: "unknown-version-control", file, pointer, message: messageOf(error) }];
-    }
+    if (!("ci" in definition) || ownValue(versionControls, definition.ci) !== undefined) return [];
+    const pointer = `${at}/${escapePointer(name)}/ci`;
+    const { message } = new UnknownVersionControlError(definition.ci, Object.keys(versionControls));
+    return [{ kind: "unknown-version-control", file, pointer, message }];
   });
 }
 

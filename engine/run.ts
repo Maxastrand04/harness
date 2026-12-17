@@ -219,10 +219,9 @@ async function follow(run: RunSnapshot, report: StationReport, session: SessionR
 
 /** Judge the current station's pass, and take the run where its validators send it. */
 async function validate(run: RunSnapshot, session: SessionRef, wiring: Wiring): Promise<RunEnd> {
-  const { host } = wiring;
+  const { host, versionControls } = wiring;
   let failures: readonly ValidatorFailure[];
   try {
-    const { versionControls } = wiring;
     failures = await runValidators({ machine: run.machine, station: run.current, branch: run.branch, host, versionControls });
   } catch (error) {
     const question = `Station "${run.current}" passed, but its validators could not run: ${messageOf(error)}`;
