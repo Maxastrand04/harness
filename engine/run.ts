@@ -35,7 +35,7 @@ export interface StartRunOptions {
   readonly branch: string;
   /** Named values put into every station's prompt, such as the ticket number. */
   readonly inputs: Readonly<Record<string, string>>;
-  /** The host the run saves, reads git and reports progress through. */
+  /** The host the run saves, reads the head commit and reports progress through. */
   readonly host: Host;
   /** Every runner a station may name. */
   readonly runners: RunnerTable;
@@ -222,7 +222,7 @@ async function validate(run: RunSnapshot, session: SessionRef, wiring: Wiring): 
   const { host, versionControls } = wiring;
   let failures: readonly ValidatorFailure[];
   try {
-    failures = await runValidators({ machine: run.machine, station: run.current, branch: run.branch, host, versionControls });
+    failures = await runValidators({ machine: run.machine, station: run.current, host, versionControls });
   } catch (error) {
     const question = `Station "${run.current}" passed, but its validators could not run: ${messageOf(error)}`;
     return end(run, "halt", question, host);
@@ -272,10 +272,9 @@ function commandsFor(run: RunSnapshot): string[] {
   const own = validatorsOf(run.machine, run.current).flatMap(({ definition }) =>
     "command" in definition ? [definition.command] : [],
   );
-  const carried = (run.carried?.validators ?? []).flatMap((failure) => {
-    if (failure.kind === "command") return [failure.command];
-    return failure.kind === "ci" ? failure.logCommands : [];
-  });
+  const carried = (run.carried?.validators ?? []).flatMap((failure) =>
+    failure.kind === "command" ? [failure.command] : failure.logCommands,
+  );
   return [...new Set([...own, ...carried])];
 }
 

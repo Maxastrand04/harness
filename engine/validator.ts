@@ -5,9 +5,6 @@ import { UnknownValidatorError } from "./errors/unknown-validator.ts";
 import { UnknownVersionControlError } from "./errors/unknown-version-control.ts";
 import type { StateMachine, ValidatorDefinition } from "./machine.ts";
 
-/** Stands in for the head commit at a station with no command validators, since only their failures name one. */
-const NO_COMMIT = "";
-
 /** A shell command that did not exit 0. */
 export interface CommandFailure {
   readonly kind: "command";
@@ -17,17 +14,6 @@ export interface CommandFailure {
   readonly command: string;
   /** What the command exited with. */
   readonly exitCode: number;
-  /** The branch's head commit when it ran. */
-  readonly commit: string;
-}
-
-/** Work the station left uncommitted, so its command validators did not judge the head commit alone. */
-export interface UncommittedFailure {
-  readonly kind: "uncommitted";
-  /** What to call the failure beside the validators' own names. */
-  readonly validator: string;
-  /** The branch's head commit, which lacks the changes. */
-  readonly commit: string;
 }
 
 /** CI checks that failed, or that gave no verdict. */
@@ -42,7 +28,7 @@ export interface CiFailure {
 }
 
 /** One validator that did not pass, holding what is needed to look into it but never its output (ADR-0009). */
-export type ValidatorFailure = CommandFailure | UncommittedFailure | CiFailure;
+export type ValidatorFailure = CommandFailure | CiFailure;
 
 /** What `runValidators` needs to judge a station. */
 export interface RunValidatorsOptions {
@@ -50,8 +36,6 @@ export interface RunValidatorsOptions {
   readonly machine: StateMachine;
   /** The station that reported pass, a key in the machine's `stations`. */
   readonly station: string;
-  /** The branch whose head commit is judged. */
-  readonly branch: string;
   /** The host that runs the commands, and that each version control module is built on. */
   readonly host: Host;
   /** Every version control module a CI validator may name. */
@@ -101,29 +85,22 @@ export function versionControlNamed(name: string, versionControls: VersionContro
  * Judge a station that reported pass by running every validator it names, in
  * order. Call it before following the station's pass transition. Runs the
  * validators' commands in the project root, and has each CI validator's version
- * control module judge the checks. Uncommitted changes fail a station that has
- * command validators.
+ * control module judge the checks.
  *
- * @param options The machine, the station, the branch, the host and the version control table.
- * @returns Every failure, uncommitted changes first and then the validators in the order they ran. Empty when the station's pass stands.
+ * @param options The machine, the station, the host and the version control table.
+ * @returns Every failure, in the order the validators ran. Empty when the station's pass stands.
  * @throws {UnknownValidatorError} The station names a validator the machine does not define.
  * @throws {UnknownVersionControlError} A CI validator of the station names a module the table lacks.
  * @throws {NoBranchError} The project folder has no current branch whose checks can be judged.
  */
 export async function runValidators(options: RunValidatorsOptions): Promise<readonly ValidatorFailure[]> {
-  const { machine, station, branch, host, versionControls } = options;
-  const validators = validatorsOf(machine, station);
-  const hasCommands = validators.some(({ definition }) => "command" in definition);
-  const commit = hasCommands ? await host.headCommit(branch) : NO_COMMIT;
+  const { machine, station, host, versionControls } = options;
   const failures: ValidatorFailure[] = [];
-  if (hasCommands && (await hasUncommittedChanges(host))) {
-    failures.push({ kind: "uncommitted", validator: "uncommitted changes", commit });
-  }
-  for (const { name, definition } of validators) {
+  for (const { name, definition } of validatorsOf(machine, station)) {
     if ("command" in definition) {
       const { command } = definition;
       const { exitCode } = await finish(host.startProcess("sh", ["-c", command]));
-      if (exitCode !== 0) failures.push({ kind: "command", validator: name, command, exitCode, commit });
+      if (exitCode !== 0) failures.push({ kind: "command", validator: name, command, exitCode });
     } else {
       const verdict = await versionControlNamed(definition.ci, versionControls)(host).judgeChecks();
       if (!verdict.passed) {
@@ -133,11 +110,4 @@ export async function runValidators(options: RunValidatorsOptions): Promise<read
     }
   }
   return failures;
-}
-
-/** Whether the project has changed or untracked files that are not ignored. */
-async function hasUncommittedChanges(host: Host): Promise<boolean> {
-  const { text, exitCode } = await finish(host.startProcess("git", ["status", "--porcelain"]));
-  if (exitCode !== 0) throw new Error(`git status exited ${exitCode}: ${text}`);
-  return text !== "";
 }

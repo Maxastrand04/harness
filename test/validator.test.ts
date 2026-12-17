@@ -79,7 +79,7 @@ function judge(
     validators,
     stations: { build: { skill: "build-skill", runner: "fake", model: "m1", next: {}, validators: [validator] } },
   };
-  return runValidators({ machine, station: "build", branch: "feature", host: new FakeHost(), versionControls });
+  return runValidators({ machine, station: "build", host: new FakeHost(), versionControls });
 }
 
 /** Judge a station whose only validator, `pipeline`, names the version control module `hub`. */

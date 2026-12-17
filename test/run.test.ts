@@ -49,9 +49,6 @@ class FakeHost implements Host {
   readonly commands: string[] = [];
   /** What a command exits with, one per time it runs, the last one repeating. A command with no entry exits 0. */
   readonly exits = new Map<string, number[]>();
-  /** What `git status --porcelain` prints each time it runs, the last one repeating. */
-  gitStatus: string[] = [""];
-  gitStatusExit = 0;
   readonly snapshots = new Map<string, RunSnapshot>();
   readonly saves: RunSnapshot[] = [];
   readonly progress: RunSnapshot[] = [];
@@ -90,10 +87,6 @@ class FakeHost implements Host {
   }
 
   startProcess(command: string, args: readonly string[]): HostProcess {
-    if (command === "git") {
-      const status = (this.gitStatus.length > 1 ? this.gitStatus.shift() : this.gitStatus[0]) ?? "";
-      return ended(status, this.gitStatusExit);
-    }
     const script = args[1];
     if (command !== "sh" || script === undefined) throw new Error(`the fake host cannot run "${command}"`);
     this.commands.push(script);
@@ -908,7 +901,6 @@ function withFixer(build: StationSpec = {}): StateMachine {
 /** A host on which `npm test` exits 17 every time. */
 function hostWithRedTests(): FakeHost {
   const host = new FakeHost();
-  host.heads.set(BRANCH, "abc123");
   host.exits.set("npm test", [17]);
   return host;
 }
@@ -975,6 +967,18 @@ describe("a station that reports pass", () => {
     assert.deepEqual(host.commands, ["npm run lint"]);
   });
 
+  test("passes its command validators in a folder where no git process can start", async () => {
+    const host = new FakeHost();
+    const startProcess = host.startProcess.bind(host);
+    host.startProcess = (command, args) => {
+      if (command === "git") throw new Error("git cannot start");
+      return startProcess(command, args);
+    };
+    const { runners } = fakeRunners({ fake: [pass()] });
+    const end = await start(validated({ build: { validators: ["unit-checks", "style"] } }), host, runners);
+    assert.deepEqual([end.outcome, host.commands], ["pass", ["npm test", "npm run lint"]]);
+  });
+
   test("ends the run as a halt when its validators cannot run", async () => {
     const host = new FakeHost();
     host.startProcess = () => {
@@ -983,49 +987,6 @@ describe("a station that reports pass", () => {
     const { runners } = fakeRunners({ fake: [pass()] });
     const end = await start(validated({ build: { validators: ["unit-checks"] } }), host, runners);
     assert.deepEqual([end.outcome, end.question?.includes("no shell")], ["halt", true]);
-  });
-});
-
-describe("a station that leaves uncommitted work", () => {
-  const build = { validators: ["unit-checks"], next: { fail: RESUME, pass: "review" } } as const;
-
-  test("fails even when its validators pass, and moves on once the work is committed", async () => {
-    const host = new FakeHost();
-    host.gitStatus = [" M src/a.ts", ""];
-    const { runners, calls } = fakeRunners({ fake: [pass(), pass(), pass()] });
-    await start(validated({ build, review: {} }), host, runners);
-    assert.deepEqual(calls.map((call) => call.kind), ["run", "resume", "run"]);
-  });
-
-  test("tells its session which commit lacks the work and how to see it", async () => {
-    const host = new FakeHost();
-    host.gitStatus = [" M src/a.ts", ""];
-    const { runners, calls } = fakeRunners({ fake: [pass(), pass(), pass()] });
-    await start(validated({ build, review: {} }), host, runners);
-    assert.match(calls[1]?.prompt ?? "", /uncommitted changes.*commit c0.*git status --short/);
-  });
-
-  test("still has its validators run, so every failure is known", async () => {
-    const host = new FakeHost();
-    host.gitStatus = ["?? src/new.ts", ""];
-    const { runners } = fakeRunners({ fake: [pass(), pass(), pass()] });
-    await start(validated({ build, review: {} }), host, runners);
-    assert.deepEqual(host.commands, ["npm test", "npm test"]);
-  });
-
-  test("is not failed for it when no command validator judges the station", async () => {
-    const host = new FakeHost();
-    host.gitStatus = [" M src/a.ts"];
-    const { runners } = fakeRunners({ fake: [pass()] });
-    assert.equal((await start(validated({ build: {} }), host, runners)).outcome, "pass");
-  });
-
-  test("ends the run as a halt when git status fails", async () => {
-    const host = new FakeHost();
-    host.gitStatusExit = 128;
-    const { runners } = fakeRunners({ fake: [pass()] });
-    const end = await start(validated({ build: { validators: ["unit-checks"] } }), host, runners);
-    assert.deepEqual([end.outcome, end.question?.includes("git status exited 128")], ["halt", true]);
   });
 });
 
@@ -1068,10 +1029,6 @@ describe("a validator failure with a fixer", () => {
 
   test("tells the fixer the exit code", async () => {
     assert.match(await fixerPrompt(), /\b17\b/);
-  });
-
-  test("tells the fixer the commit", async () => {
-    assert.match(await fixerPrompt(), /abc123/);
   });
 
   test("tells the fixer about every validator that failed", async () => {
@@ -1174,7 +1131,7 @@ describe("a validator failure with onValidatorFail set to halt", () => {
     const host = hostWithRedTests();
     await haltedOnRedTests(host);
     assert.deepEqual((await stored(host)).haltedOn, [
-      { kind: "command", validator: "unit-checks", command: "npm test", exitCode: 17, commit: "abc123" },
+      { kind: "command", validator: "unit-checks", command: "npm test", exitCode: 17 },
     ]);
   });
 });

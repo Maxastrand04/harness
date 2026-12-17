@@ -36,16 +36,12 @@ export function stationPrompt(run: RunSnapshot): string {
 
 /** The station's validators, or `undefined` when nothing will judge it. */
 function validationBlock(run: RunSnapshot): string | undefined {
-  const validators = validatorsOf(run.machine, run.current);
-  const lines = validators.map(({ name, definition }) =>
+  const lines = validatorsOf(run.machine, run.current).map(({ name, definition }) =>
     "command" in definition
       ? `- ${name}: the command \`${definition.command}\` must exit 0.`
       : `- ${name}: every CI check on your latest commit must pass, so push your commits.`,
   );
   if (lines.length === 0) return undefined;
-  if (validators.some(({ definition }) => "command" in definition)) {
-    lines.unshift("- Your work must be committed, with no changed or untracked files left.");
-  }
   return ["Validation:", "After you report pass, these checks are run on your work.", ...lines].join("\n");
 }
 
@@ -68,10 +64,7 @@ export function failureBlock(failure: CarriedFailure): string {
 
 function failureLine(failure: ValidatorFailure): string {
   if (failure.kind === "command") {
-    return `- ${failure.validator}: \`${failure.command}\` exited ${failure.exitCode} on commit ${failure.commit}. Rerun it to see why.`;
-  }
-  if (failure.kind === "uncommitted") {
-    return `- ${failure.validator}: files were changed or untracked on top of commit ${failure.commit}. See them with \`git status --short\` and commit the ones that belong to your work. If any are not yours, leave them alone and end with the result halt.`;
+    return `- ${failure.validator}: \`${failure.command}\` exited ${failure.exitCode}. Rerun it to see why.`;
   }
   const logs = failure.logCommands.map((command) => `\`${command}\``).join(", ");
   const read = logs === "" ? "" : ` Read the failed logs with ${logs}.`;
