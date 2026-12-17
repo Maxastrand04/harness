@@ -1,11 +1,11 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 
+import type { Rejection, Verdict } from "../engine/handler.ts";
 import type { RunSnapshot } from "../engine/snapshot.ts";
 import type { Host, HostProcess } from "../host/host.ts";
 import { NoBranchError } from "../vc/errors/no-branch.ts";
 import { CHECKS_APPEAR_LIMIT, githubVersionControl } from "../vc/github/github.ts";
-import type { CiRejection, CiVerdict } from "../vc/vc.ts";
 
 // ---------------------------------------------------------------------------
 // Fakes (PCR-0003). State lives in values each test builds, never at module
@@ -157,8 +157,8 @@ const GREEN: Check = { name: "test", state: "pass", runId: "111" };
 const RED: Check = { name: "test", state: "fail", runId: "111" };
 const PENDING: Check = { name: "slow-suite", state: "pending", runId: "111" };
 
-function judge(host: Host): Promise<CiVerdict> {
-  return githubVersionControl(host).judgeChecks();
+function judge(host: Host): Promise<Verdict> {
+  return githubVersionControl(host).judge();
 }
 
 /** Whether the checks passed. */
@@ -166,7 +166,7 @@ async function passes(host: Host): Promise<boolean> {
   return (await judge(host)).passed;
 }
 
-async function rejection(host: Host): Promise<CiRejection> {
+async function rejection(host: Host): Promise<Rejection> {
   const verdict = await judge(host);
   assert.ok(!verdict.passed, "expected the checks not to pass");
   return verdict;
@@ -177,6 +177,25 @@ function hostWithChecks(...checks: Check[]): FakeHost {
   host.github = () => ({ head: HEAD, checks });
   return host;
 }
+
+/** A host that starts no process, so a handler that does more than describe itself fails. */
+function hostThatRunsNothing(): FakeHost {
+  const host = new FakeHost();
+  host.startProcess = (command) => {
+    throw new Error(`nothing may run before the work is judged, not "${command}"`);
+  };
+  return host;
+}
+
+describe("what the GitHub module gives a session up front", () => {
+  test("says up front that commits must be pushed", () => {
+    assert.match(githubVersionControl(hostThatRunsNothing()).requirement, /\bCI\b.*\bpush\b/);
+  });
+
+  test("gives the session no command to run up front", () => {
+    assert.deepEqual(githubVersionControl(hostThatRunsNothing()).commands, []);
+  });
+});
 
 describe("the GitHub module's verdict", () => {
   test("passes when every check passed", async () => {
@@ -307,21 +326,21 @@ describe("the GitHub module's reason", () => {
 
 describe("the GitHub module's log commands", () => {
   test("returns the command that reads a failed check's log", async () => {
-    assert.deepEqual((await rejection(hostWithChecks(RED))).logCommands, ["gh run view 111 --log-failed"]);
+    assert.deepEqual((await rejection(hostWithChecks(RED))).commands, ["gh run view 111 --log-failed"]);
   });
 
   test("returns the command that reads a cancelled check's log", async () => {
     const host = hostWithChecks(GREEN, { name: "types", state: "cancel", runId: "222" });
-    assert.deepEqual((await rejection(host)).logCommands, ["gh run view 222 --log-failed"]);
+    assert.deepEqual((await rejection(host)).commands, ["gh run view 222 --log-failed"]);
   });
 
   test("returns a run's log command once when two of its checks failed", async () => {
     const host = hostWithChecks(RED, { name: "types", state: "fail", runId: "111" });
-    assert.deepEqual((await rejection(host)).logCommands, ["gh run view 111 --log-failed"]);
+    assert.deepEqual((await rejection(host)).commands, ["gh run view 111 --log-failed"]);
   });
 
   test("returns no log command for a failed check from another service", async () => {
-    assert.deepEqual((await rejection(hostWithChecks({ name: "preview-deploy", state: "fail" }))).logCommands, []);
+    assert.deepEqual((await rejection(hostWithChecks({ name: "preview-deploy", state: "fail" }))).commands, []);
   });
 
   test("waits for every check to finish, so it returns every failed log", async () => {
@@ -330,7 +349,7 @@ describe("the GitHub module's log commands", () => {
       head: HEAD,
       checks: [RED, { name: "types", state: elapsed < 5 * 60_000 ? "pending" : "fail", runId: "222" }],
     });
-    assert.deepEqual([...(await rejection(host)).logCommands].sort(), [
+    assert.deepEqual([...(await rejection(host)).commands].sort(), [
       "gh run view 111 --log-failed",
       "gh run view 222 --log-failed",
     ]);
@@ -338,15 +357,15 @@ describe("the GitHub module's log commands", () => {
 
   test("keeps a failed check's log command when another check never finishes", async () => {
     const host = hostWithChecks(RED, { name: "types", state: "pending", runId: "222" });
-    assert.deepEqual((await rejection(host)).logCommands, ["gh run view 111 --log-failed"]);
+    assert.deepEqual((await rejection(host)).commands, ["gh run view 111 --log-failed"]);
   });
 
   test("returns no log command when no check failed", async () => {
-    assert.deepEqual((await rejection(hostWithChecks(PENDING))).logCommands, []);
+    assert.deepEqual((await rejection(hostWithChecks(PENDING))).commands, []);
   });
 
   test("returns no log command when no check ever appears", async () => {
-    assert.deepEqual((await rejection(hostWithChecks())).logCommands, []);
+    assert.deepEqual((await rejection(hostWithChecks())).commands, []);
   });
 });
 

@@ -1,29 +1,39 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 
+import { commandHandler } from "../engine/command.ts";
 import { UnknownValidatorError } from "../engine/errors/unknown-validator.ts";
 import { UnknownVersionControlError } from "../engine/errors/unknown-version-control.ts";
-import type { StateMachine } from "../engine/machine.ts";
+import type { Rejection, Verdict } from "../engine/handler.ts";
+import type { StateMachine, StationDefinition } from "../engine/machine.ts";
 import type { RunSnapshot } from "../engine/snapshot.ts";
-import { runValidators } from "../engine/validator.ts";
-import type { ValidatorFailure } from "../engine/validator.ts";
+import { requireVersionControls, runValidators, validatorBriefs } from "../engine/validator.ts";
+import type { ValidatorFailure, ValidatorOptions } from "../engine/validator.ts";
 import type { Host, HostProcess } from "../host/host.ts";
 import { NoBranchError } from "../vc/errors/no-branch.ts";
-import type { CiRejection, CiVerdict, VersionControlFactory, VersionControlTable } from "../vc/vc.ts";
+import type { VersionControlFactory, VersionControlTable } from "../vc/vc.ts";
 
 // ---------------------------------------------------------------------------
 // Fakes (PCR-0003). State lives in values each test builds, never at module
 // top level (PCR-0002).
 // ---------------------------------------------------------------------------
 
-/** A host that starts no process, so engine code that reads CI itself fails. */
+/** A host that runs only the shell commands it is given exit codes for, so engine code that reads CI itself fails. */
 class FakeHost implements Host {
+  readonly exits: Readonly<Record<string, number>>;
+
+  constructor(exits: Readonly<Record<string, number>> = {}) {
+    this.exits = exits;
+  }
+
   async headCommit(): Promise<string> {
     return "abc123";
   }
 
   startProcess(command: string, args: readonly string[]): HostProcess {
-    throw new Error(`the fake host starts no process, not "${command} ${args.join(" ")}"`);
+    const exit = command === "sh" && args[0] === "-c" ? this.exits[args[1] ?? ""] : undefined;
+    if (exit === undefined) throw new Error(`the fake host cannot run "${command} ${args.join(" ")}"`);
+    return { output: (async function* () {})(), exited: Promise.resolve(exit), stop() {} };
   }
 
   async wait(): Promise<void> {}
@@ -49,21 +59,50 @@ class FakeHost implements Host {
   }
 }
 
+const HUB_REQUIREMENT = "Every hub pipeline must be green, so upload your work.";
+const REJECTED: Rejection = {
+  passed: false,
+  reason: "Failed checks: integration-suite",
+  commands: ["hub logs 41", "hub logs 42"],
+};
+
 /** A made-up version control module that gives this verdict, or fails with this error. */
-function moduleGiving(verdict: CiVerdict | Error): VersionControlFactory {
+function moduleGiving(verdict: Verdict | Error): VersionControlFactory {
   return () => ({
-    async judgeChecks(): Promise<CiVerdict> {
+    requirement: HUB_REQUIREMENT,
+    commands: ["hub status"],
+    async judge(): Promise<Verdict> {
       if (verdict instanceof Error) throw verdict;
       return verdict;
     },
   });
 }
 
-const REJECTED: CiRejection = {
-  passed: false,
-  reason: "Failed checks: integration-suite",
-  logCommands: ["hub logs 41", "hub logs 42"],
-};
+/** A machine of these stations, with two command validators and a CI validator for them to name. */
+function machine(stations: Record<string, Partial<StationDefinition>>): StateMachine {
+  const full = Object.entries(stations).map(([name, station]) => [
+    name,
+    { skill: `${name}-skill`, runner: "fake", model: "m1", next: {}, ...station },
+  ]);
+  return {
+    name: "test-machine",
+    start: "build",
+    defaultVisitLimit: 5,
+    inputs: {},
+    validators: { "unit-checks": { command: "npm test" }, style: { command: "npm run lint" }, pipeline: { ci: "hub" } },
+    stations: Object.fromEntries(full),
+  };
+}
+
+/** What finding `build`'s validators takes, on a host where `npm test` exits 17 and with a `hub` that rejects. */
+function options(build: Partial<StationDefinition>, others: Record<string, Partial<StationDefinition>> = {}): ValidatorOptions {
+  return {
+    machine: machine({ build, ...others }),
+    station: "build",
+    host: new FakeHost({ "npm test": 17 }),
+    versionControls: { hub: moduleGiving(REJECTED) },
+  };
+}
 
 /** Judge a station whose only validator is this one, in a machine that defines these. */
 function judge(
@@ -71,15 +110,8 @@ function judge(
   validators: StateMachine["validators"],
   versionControls: VersionControlTable,
 ): Promise<readonly ValidatorFailure[]> {
-  const machine: StateMachine = {
-    name: "test-machine",
-    start: "build",
-    defaultVisitLimit: 5,
-    inputs: {},
-    validators,
-    stations: { build: { skill: "build-skill", runner: "fake", model: "m1", next: {}, validators: [validator] } },
-  };
-  return runValidators({ machine, station: "build", host: new FakeHost(), versionControls });
+  const judged = { ...machine({ build: { validators: [validator] } }), validators };
+  return runValidators({ machine: judged, station: "build", host: new FakeHost(), versionControls });
 }
 
 /** Judge a station whose only validator, `pipeline`, names the version control module `hub`. */
@@ -91,12 +123,12 @@ describe("a CI validator", () => {
   test("asks the module the validator names", async () => {
     const forge = moduleGiving({ ...REJECTED, reason: "wrong module" });
     const failures = await judgeCi({ forge, hub: moduleGiving(REJECTED) });
-    assert.deepEqual(failures.map((failure) => failure.kind === "ci" && failure.reason), [REJECTED.reason]);
+    assert.deepEqual(failures.map((failure) => failure.reason), [REJECTED.reason]);
   });
 
-  test("returns the module's reason and log commands under the validator's name", async () => {
+  test("returns the module's reason and commands under the validator's name", async () => {
     assert.deepEqual(await judgeCi({ hub: moduleGiving(REJECTED) }), [
-      { kind: "ci", validator: "pipeline", reason: REJECTED.reason, logCommands: REJECTED.logCommands },
+      { validator: "pipeline", reason: REJECTED.reason, commands: REJECTED.commands },
     ]);
   });
 
@@ -116,5 +148,61 @@ describe("a CI validator", () => {
 describe("a validator the machine does not define", () => {
   test("throws UnknownValidatorError when a station names an undefined validator", async () => {
     await assert.rejects(judge("missing", {}, {}), UnknownValidatorError);
+  });
+});
+
+describe("running a station's validators", () => {
+  test("gives a command failure and a CI failure the same shape", async () => {
+    const failures = await runValidators(options({ validators: ["unit-checks", "pipeline"] }));
+    const shape = ["commands", "reason", "validator"];
+    assert.deepEqual(failures.map((failure) => Object.keys(failure).sort()), [shape, shape]);
+  });
+
+  test("returns both kinds of failure in the order the station names them", async () => {
+    const failures = await runValidators(options({ validators: ["pipeline", "unit-checks"] }));
+    assert.deepEqual(
+      failures.map(({ validator, commands }) => [validator, commands]),
+      [
+        ["pipeline", REJECTED.commands],
+        ["unit-checks", ["npm test"]],
+      ],
+    );
+  });
+});
+
+describe("describing a station's validators", () => {
+  test("gives each validator's name, requirement and commands in order", () => {
+    assert.deepEqual(validatorBriefs(options({ validators: ["pipeline", "unit-checks"] })), [
+      { validator: "pipeline", requirement: HUB_REQUIREMENT, commands: ["hub status"] },
+      {
+        validator: "unit-checks",
+        requirement: commandHandler("npm test", new FakeHost()).requirement,
+        commands: ["npm test"],
+      },
+    ]);
+  });
+
+  test("gives none of another station's validators", () => {
+    const briefs = validatorBriefs(options({ validators: ["unit-checks"] }, { review: { validators: ["style"] } }));
+    assert.deepEqual(briefs.map(({ validator }) => validator), ["unit-checks"]);
+  });
+
+  test("gives none for a station set to yolo", () => {
+    assert.deepEqual(validatorBriefs(options({ validators: ["unit-checks"], onValidatorFail: "yolo" })), []);
+  });
+
+  test("throws UnknownValidatorError for a validator the machine does not define", () => {
+    assert.throws(() => validatorBriefs(options({ validators: ["missing"] })), UnknownValidatorError);
+  });
+
+  test("throws UnknownVersionControlError for a module the table lacks", () => {
+    const lacking = { ...options({ validators: ["pipeline"] }), versionControls: {} };
+    assert.throws(() => validatorBriefs(lacking), UnknownVersionControlError);
+  });
+});
+
+describe("refusing unknown version control modules", () => {
+  test("refuses a machine even when no station names the CI validator", () => {
+    assert.throws(() => requireVersionControls(machine({ build: {} }), {}), UnknownVersionControlError);
   });
 });

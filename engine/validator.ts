@@ -1,91 +1,76 @@
 import type { Host } from "../host/host.ts";
-import { finish } from "../host/process.ts";
-import type { VersionControlFactory, VersionControlTable } from "../vc/vc.ts";
+import type { VersionControlTable } from "../vc/vc.ts";
+import { commandHandler } from "./command.ts";
 import { UnknownValidatorError } from "./errors/unknown-validator.ts";
 import { UnknownVersionControlError } from "./errors/unknown-version-control.ts";
+import type { ValidatorHandler } from "./handler.ts";
 import type { StateMachine, ValidatorDefinition } from "./machine.ts";
 
-/** A shell command that did not exit 0. */
-export interface CommandFailure {
-  readonly kind: "command";
-  /** The validator's name, a key in the machine's `validators`. */
-  readonly validator: string;
-  /** The exact command that ran. */
-  readonly command: string;
-  /** What the command exited with. */
-  readonly exitCode: number;
-}
-
-/** CI checks that failed, or that gave no verdict. */
-export interface CiFailure {
-  readonly kind: "ci";
-  /** The validator's name, a key in the machine's `validators`. */
-  readonly validator: string;
-  /** What went wrong, in the version control module's words. */
-  readonly reason: string;
-  /** The shell commands that read the failed logs, as the version control module gave them. Empty when there is no log to read. */
-  readonly logCommands: readonly string[];
-}
-
 /** One validator that did not pass, holding what is needed to look into it but never its output (ADR-0009). */
-export type ValidatorFailure = CommandFailure | CiFailure;
+export interface ValidatorFailure {
+  /** The validator's name, a key in the machine's `validators`. */
+  readonly validator: string;
+  /** What went wrong, in its handler's words. */
+  readonly reason: string;
+  /** The shell commands that help a session look into the failure. Empty when there is none. */
+  readonly commands: readonly string[];
+}
 
-/** What `runValidators` needs to judge a station. */
-export interface RunValidatorsOptions {
+/** What a station's session needs to know about one of its validators before it works. */
+export interface ValidatorBrief {
+  /** The validator's name, a key in the machine's `validators`. */
+  readonly validator: string;
+  /** What the work has to meet, as one full sentence in its handler's words. */
+  readonly requirement: string;
+  /** The shell commands the session may run before it is judged. Empty when there is none. */
+  readonly commands: readonly string[];
+}
+
+/** What it takes to find a station's validators and the handler of each. */
+export interface ValidatorOptions {
   /** The state machine that defines the station and its validators. */
   readonly machine: StateMachine;
-  /** The station that reported pass, a key in the machine's `stations`. */
+  /** The station the validators judge, a key in the machine's `stations`. */
   readonly station: string;
-  /** The host that runs the commands, and that each version control module is built on. */
+  /** The host every handler is built on. */
   readonly host: Host;
   /** Every version control module a CI validator may name. */
   readonly versionControls: VersionControlTable;
 }
 
-/** One validator a station is judged by, under the name the station gives it. */
-interface NamedValidator {
-  readonly name: string;
-  readonly definition: ValidatorDefinition;
+/**
+ * Refuse a machine with a CI validator no version control module can judge.
+ * Call it before a run starts or continues.
+ *
+ * @param machine The machine whose validators to check, whether or not a station names them.
+ * @param versionControls The modules the harness has.
+ * @returns Nothing.
+ * @throws {UnknownVersionControlError} A CI validator names a module the table lacks.
+ */
+export function requireVersionControls(machine: StateMachine, versionControls: VersionControlTable): void {
+  for (const definition of Object.values(machine.validators)) handlerFactory(definition, versionControls);
 }
 
 /**
- * List the validators that judge a station, to run them or to tell its session
- * about them. A station set to `yolo` has none (ADR-0005).
+ * Describe the validators that will judge a station, for its session's prompt
+ * and the commands it may run. Call it when a station is entered or resumed.
  *
- * @param machine The machine that defines the station and its validators.
- * @param station The station's name, a key in the machine's `stations`.
- * @returns Each validator's name and definition, in the order they run.
+ * @param options The machine, the station, the host and the version control table.
+ * @returns One brief per validator, in the order they run. Empty when nothing judges the station.
  * @throws {UnknownValidatorError} The station names a validator the machine does not define.
+ * @throws {UnknownVersionControlError} A CI validator of the station names a module the table lacks.
  */
-export function validatorsOf(machine: StateMachine, station: string): NamedValidator[] {
-  const definition = machine.stations[station];
-  if (definition === undefined || definition.onValidatorFail === "yolo") return [];
-  return (definition.validators ?? []).map((name) => {
-    const found = machine.validators[name];
-    if (found === undefined) throw new UnknownValidatorError(name);
-    return { name, definition: found };
+export function validatorBriefs(options: ValidatorOptions): readonly ValidatorBrief[] {
+  return handlersOf(options).map(({ validator, handler }) => {
+    const { requirement, commands } = handler;
+    return { validator, requirement, commands };
   });
 }
 
 /**
- * Find the version control module a CI validator names.
- *
- * @param name The name the validator gives in `ci`.
- * @param versionControls The modules the harness has.
- * @returns The module's factory.
- * @throws {UnknownVersionControlError} The table has no module of that name.
- */
-export function versionControlNamed(name: string, versionControls: VersionControlTable): VersionControlFactory {
-  const factory = Object.hasOwn(versionControls, name) ? versionControls[name] : undefined;
-  if (factory === undefined) throw new UnknownVersionControlError(name, Object.keys(versionControls));
-  return factory;
-}
-
-/**
  * Judge a station that reported pass by running every validator it names, in
- * order. Call it before following the station's pass transition. Runs the
- * validators' commands in the project root, and has each CI validator's version
- * control module judge the checks.
+ * order. Call it before following the station's pass transition. Can start
+ * processes in the project root and take many minutes.
  *
  * @param options The machine, the station, the host and the version control table.
  * @returns Every failure, in the order the validators ran. Empty when the station's pass stands.
@@ -93,21 +78,40 @@ export function versionControlNamed(name: string, versionControls: VersionContro
  * @throws {UnknownVersionControlError} A CI validator of the station names a module the table lacks.
  * @throws {NoBranchError} The project folder has no current branch whose checks can be judged.
  */
-export async function runValidators(options: RunValidatorsOptions): Promise<readonly ValidatorFailure[]> {
-  const { machine, station, host, versionControls } = options;
+export async function runValidators(options: ValidatorOptions): Promise<readonly ValidatorFailure[]> {
   const failures: ValidatorFailure[] = [];
-  for (const { name, definition } of validatorsOf(machine, station)) {
-    if ("command" in definition) {
-      const { command } = definition;
-      const { exitCode } = await finish(host.startProcess("sh", ["-c", command]));
-      if (exitCode !== 0) failures.push({ kind: "command", validator: name, command, exitCode });
-    } else {
-      const verdict = await versionControlNamed(definition.ci, versionControls)(host).judgeChecks();
-      if (!verdict.passed) {
-        const { reason, logCommands } = verdict;
-        failures.push({ kind: "ci", validator: name, reason, logCommands });
-      }
-    }
+  for (const { validator, handler } of handlersOf(options)) {
+    const verdict = await handler.judge();
+    if (!verdict.passed) failures.push({ validator, reason: verdict.reason, commands: verdict.commands });
   }
   return failures;
+}
+
+/** One validator a station is judged by, with the handler that runs it. */
+interface NamedHandler {
+  /** The validator's name, a key in the machine's `validators`. */
+  readonly validator: string;
+  readonly handler: ValidatorHandler;
+}
+
+/** The handler of each validator that judges a station, in order. A station set to `yolo` has none (ADR-0005). */
+function handlersOf({ machine, station, host, versionControls }: ValidatorOptions): NamedHandler[] {
+  const definition = machine.stations[station];
+  if (definition === undefined || definition.onValidatorFail === "yolo") return [];
+  return (definition.validators ?? []).map((validator) => {
+    const found = machine.validators[validator];
+    if (found === undefined) throw new UnknownValidatorError(validator);
+    return { validator, handler: handlerFactory(found, versionControls)(host) };
+  });
+}
+
+/** Pick what builds a validator's handler, the one place that tells a command from a CI check. */
+function handlerFactory(
+  definition: ValidatorDefinition,
+  versionControls: VersionControlTable,
+): (host: Host) => ValidatorHandler {
+  if ("command" in definition) return (host) => commandHandler(definition.command, host);
+  const factory = Object.hasOwn(versionControls, definition.ci) ? versionControls[definition.ci] : undefined;
+  if (factory === undefined) throw new UnknownVersionControlError(definition.ci, Object.keys(versionControls));
+  return factory;
 }

@@ -11,6 +11,7 @@ import type {
   StationRequest,
 } from "../runner/runner.ts";
 import { answerRun, startRun } from "../engine/run.ts";
+import type { Rejection, Verdict } from "../engine/handler.ts";
 import { RESUME } from "../engine/machine.ts";
 import { HARNESS_RULES } from "../engine/prompt.ts";
 import { UnknownValidatorError } from "../engine/errors/unknown-validator.ts";
@@ -23,7 +24,7 @@ import { UnknownRunnerError } from "../engine/errors/unknown-runner.ts";
 import { UnknownStationError } from "../engine/errors/unknown-station.ts";
 import { UnknownVersionControlError } from "../engine/errors/unknown-version-control.ts";
 import { NoBranchError } from "../vc/errors/no-branch.ts";
-import type { CiRejection, CiVerdict, VersionControlTable } from "../vc/vc.ts";
+import type { VersionControlTable } from "../vc/vc.ts";
 
 // ---------------------------------------------------------------------------
 // Fakes (PCR-0003). State lives in values each test builds, never at module
@@ -168,11 +169,15 @@ function machine(
   return { name: "test-machine", start: names[0] ?? "", defaultVisitLimit, stations: full, inputs, validators: {} };
 }
 
+const HUB_REQUIREMENT = "Every hub pipeline must be green, so upload your work.";
+
 /** A table whose one version control module, `hub`, gives this verdict or fails with this error. */
-function hub(verdict: CiVerdict | Error = { passed: true }): VersionControlTable {
+function hub(verdict: Verdict | Error = { passed: true }): VersionControlTable {
   return {
     hub: () => ({
-      async judgeChecks() {
+      requirement: HUB_REQUIREMENT,
+      commands: ["hub status"],
+      async judge() {
         if (verdict instanceof Error) throw verdict;
         return verdict;
       },
@@ -1023,14 +1028,6 @@ describe("a validator failure with a fixer", () => {
     assert.match(await fixerPrompt(), /unit-checks/);
   });
 
-  test("tells the fixer the command to rerun", async () => {
-    assert.match(await fixerPrompt(), /npm test/);
-  });
-
-  test("tells the fixer the exit code", async () => {
-    assert.match(await fixerPrompt(), /\b17\b/);
-  });
-
   test("tells the fixer about every validator that failed", async () => {
     const host = hostWithRedTests();
     host.exits.set("npm run lint", [2]);
@@ -1042,12 +1039,6 @@ describe("a validator failure with a fixer", () => {
   test("never copies what the validator printed into the prompt", async () => {
     const prompt = await fixerPrompt();
     assert.deepEqual([prompt.includes("npm test"), prompt.includes(PRINTED)], [true, false]);
-  });
-
-  test("lets the fixer rerun the failed command", async () => {
-    const { runners, calls } = fakeRunners({ fake: [pass(), pass()] });
-    await start(withFixer(), hostWithRedTests(), runners);
-    assert.deepEqual(calls[1]?.commands, ["npm test"]);
   });
 
   test("marks the station as failed in the snapshot", async () => {
@@ -1131,7 +1122,7 @@ describe("a validator failure with onValidatorFail set to halt", () => {
     const host = hostWithRedTests();
     await haltedOnRedTests(host);
     assert.deepEqual((await stored(host)).haltedOn, [
-      { kind: "command", validator: "unit-checks", command: "npm test", exitCode: 17 },
+      { validator: "unit-checks", reason: "The command `npm test` exited 17", commands: ["npm test"] },
     ]);
   });
 });
@@ -1218,48 +1209,82 @@ describe("a CI validator", () => {
   });
 });
 
-describe("a CI failure", () => {
-  const REJECTED: CiRejection = {
+describe("a run with a command validator and a CI validator", () => {
+  const both = { validators: ["unit-checks", "pipeline"] } as const;
+  const REJECTED: Rejection = {
     passed: false,
-    reason: "Failed checks: integration-suite",
-    logCommands: ["hub logs 41", "hub logs 42"],
+    reason: "Failed pipelines: integration-suite",
+    commands: ["hub logs 41", "hub logs 42"],
   };
 
-  /** Fail `build` on this CI verdict, and give back the call that got the failure. */
-  async function callAfter(verdict: CiRejection, next: StationDefinition["next"]): Promise<Call | undefined> {
+  /** Fail `build` on red tests and a red pipeline, and give back both sessions' calls. */
+  async function callsAfterFailure(next: StationDefinition["next"] = { fail: "fix" }): Promise<[Call, Call]> {
     const { runners, calls } = fakeRunners({ fake: [pass(), halt("which db?")] });
-    await start(withFixer({ validators: ["pipeline"], next }), new FakeHost(), runners, {}, hub(verdict));
-    return calls[1];
+    await start(withFixer({ ...both, next }), hostWithRedTests(), runners, {}, hub(REJECTED));
+    const [first, second] = calls;
+    assert.ok(first && second, "expected the failures to reach a second session");
+    return [first, second];
   }
 
-  test("carries the reason to the station the fail transition names", async () => {
-    const call = await callAfter(REJECTED, { fail: "fix" });
-    assert.ok(call?.prompt.includes(REJECTED.reason));
+  test("tells the first session about both before it works", async () => {
+    const [{ prompt }] = await callsAfterFailure();
+    assert.deepEqual([prompt.includes("npm test"), prompt.includes(HUB_REQUIREMENT)], [true, true]);
   });
 
-  test("carries every log command to the station the fail transition names", async () => {
-    const call = await callAfter(REJECTED, { fail: "fix" });
-    assert.deepEqual(REJECTED.logCommands.filter((command) => !call?.prompt.includes(`\`${command}\``)), []);
+  test("lets the first session run the up-front commands of both", async () => {
+    const [{ commands }] = await callsAfterFailure();
+    assert.deepEqual(commands, ["npm test", "hub status"]);
   });
 
-  test("lets the next station's session run the log commands", async () => {
-    const call = await callAfter(REJECTED, { fail: "fix" });
-    assert.deepEqual(call?.commands, REJECTED.logCommands);
+  test("tells the next session why each one failed", async () => {
+    const [, { prompt }] = await callsAfterFailure();
+    assert.deepEqual([/\b17\b/.test(prompt), prompt.includes(REJECTED.reason)], [true, true]);
   });
 
-  test("lets a resumed session run the log commands", async () => {
-    const call = await callAfter(REJECTED, {});
-    assert.deepEqual([call?.kind, call?.commands], ["resume", REJECTED.logCommands]);
+  test("tells the next session every command that looks into the failures", async () => {
+    const [, { prompt }] = await callsAfterFailure();
+    const missing = ["npm test", ...REJECTED.commands].filter((command) => !prompt.includes(`\`${command}\``));
+    assert.deepEqual(missing, []);
   });
 
-  test("with no checks fails the station, never passes it", async () => {
-    const noChecks: CiRejection = { passed: false, reason: "There are no CI checks", logCommands: [] };
-    const call = await callAfter(noChecks, { pass: "review", fail: "fix" });
-    assert.match(call?.prompt ?? "", /fix-skill/);
+  test("lets the next session run every command that looks into the failures", async () => {
+    const [, { commands }] = await callsAfterFailure();
+    assert.deepEqual(commands, ["npm test", ...REJECTED.commands]);
+  });
+
+  test("lets a session resumed after the failures run their commands and its own", async () => {
+    const [, { kind, commands }] = await callsAfterFailure({ fail: RESUME });
+    assert.deepEqual([kind, commands], ["resume", ["npm test", "hub status", ...REJECTED.commands]]);
+  });
+
+  test("lets a session resumed with the user's answer run the up-front commands of both", async () => {
+    const host = new FakeHost();
+    const { runners, calls } = fakeRunners({ fake: [halt("which db?"), pass()] });
+    await start(validated({ build: both }), host, runners);
+    await answer("postgres", host, runners);
+    assert.deepEqual(calls[1]?.commands, ["npm test", "hub status"]);
+  });
+
+  test("fails the station when the module finds no checks, never passes it", async () => {
+    const noChecks: Rejection = { passed: false, reason: "There are no CI checks", commands: [] };
+    const { runners, calls } = fakeRunners({ fake: [pass(), pass()] });
+    await start(withFixer({ validators: ["pipeline"] }), new FakeHost(), runners, {}, hub(noChecks));
+    assert.match(calls[1]?.prompt ?? "", /fix-skill/);
   });
 });
 
-describe("the rules and validators in a station's prompt", () => {
+describe("a made-up version control module under another name", () => {
+  test("judges a run through the same contract", async () => {
+    const { runners, calls } = fakeRunners({ fake: [pass(), pass()] });
+    const { hub: forge } = hub({ passed: false, reason: "The forge is cold", commands: [] });
+    const m = { ...withFixer({ validators: ["smelter"] }), validators: { smelter: { ci: "forge" } } };
+    assert.ok(forge);
+    await start(m, new FakeHost(), runners, {}, { ...hub(), forge });
+    assert.match(calls[1]?.prompt ?? "", /smelter.*The forge is cold/);
+  });
+});
+
+describe("the rules in a station's prompt", () => {
   test("holds every one of the harness's rules", async () => {
     const { runners, calls } = fakeRunners({ fake: [pass()] });
     await start(machine({ build: {} }), new FakeHost(), runners);
@@ -1274,12 +1299,6 @@ describe("the rules and validators in a station's prompt", () => {
     const found = [HARNESS_RULES.at(-1) ?? "", "Never amend an ADR.", "Write in British English."].map((rule) => prompt.indexOf(rule));
     assert.ok(!found.includes(-1) && found.every((at, n) => n === 0 || at > (found[n - 1] ?? 0)), `found at ${found}`);
   });
-
-  test("lists the commands of the station's own validators", async () => {
-    const { runners, calls } = fakeRunners({ fake: [pass()] });
-    await start(validated({ build: { validators: ["unit-checks"] } }), new FakeHost(), runners);
-    assert.match(calls[0]?.prompt ?? "", /npm test/);
-  });
 });
 
 describe("the commands a session may run", () => {
@@ -1287,13 +1306,5 @@ describe("the commands a session may run", () => {
     const { runners, calls } = fakeRunners({ fake: [pass()] });
     await start(validated({ build: { validators: ["unit-checks", "style"] } }), new FakeHost(), runners);
     assert.deepEqual(calls[0]?.commands, ["npm test", "npm run lint"]);
-  });
-
-  test("include the station's own validator commands in a resumed session", async () => {
-    const host = new FakeHost();
-    const { runners, calls } = fakeRunners({ fake: [halt("which db?"), pass()] });
-    await start(validated({ build: { validators: ["unit-checks"] } }), host, runners);
-    await answer("Postgres", host, runners);
-    assert.deepEqual(calls[1]?.commands, ["npm test"]);
   });
 });

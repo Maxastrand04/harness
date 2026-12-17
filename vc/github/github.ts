@@ -1,7 +1,8 @@
+import type { Rejection, ValidatorHandler, Verdict } from "../../engine/handler.ts";
 import type { Host } from "../../host/host.ts";
 import { finish } from "../../host/process.ts";
 import { NoBranchError } from "../errors/no-branch.ts";
-import type { CiVerdict, VersionControl } from "../vc.ts";
+import { ciHandler } from "../vc.ts";
 
 /** One minute, in milliseconds. */
 const MINUTE = 60_000;
@@ -21,16 +22,14 @@ const CHECKS_POLL_INTERVAL = 10_000;
  * give it. The module runs `git` and `gh` in the project root.
  *
  * @param host The host that runs the commands and lets time pass.
- * @returns The GitHub module.
+ * @returns The handler that judges the checks.
  */
-export function githubVersionControl(host: Host): VersionControl {
-  return {
-    async judgeChecks(): Promise<CiVerdict> {
-      const branch = await gitAnswer(host, ["symbolic-ref", "--short", "HEAD"]);
-      const commit = await gitAnswer(host, ["rev-parse", "HEAD"]);
-      return waitForVerdict(host, branch, commit);
-    },
-  };
+export function githubVersionControl(host: Host): ValidatorHandler {
+  return ciHandler(async () => {
+    const branch = await gitAnswer(host, ["symbolic-ref", "--short", "HEAD"]);
+    const commit = await gitAnswer(host, ["rev-parse", "HEAD"]);
+    return waitForVerdict(host, branch, commit);
+  });
 }
 
 /** Ask git one thing about the current branch. Any failure means there is no branch to judge. */
@@ -108,7 +107,7 @@ async function readChecks(host: Host, branch: string, commit: string): Promise<r
 }
 
 /** Wait for the commit's checks to appear and finish, then judge them. */
-async function waitForVerdict(host: Host, branch: string, commit: string): Promise<CiVerdict> {
+async function waitForVerdict(host: Host, branch: string, commit: string): Promise<Verdict> {
   let appearing = 0;
   let finishing = 0;
   for (;;) {
@@ -126,7 +125,7 @@ async function waitForVerdict(host: Host, branch: string, commit: string): Promi
   }
 }
 
-function verdictOn(commit: string, checks: readonly Check[]): CiVerdict {
+function verdictOn(commit: string, checks: readonly Check[]): Verdict {
   const named = (state: Check["state"]): string =>
     checks.filter((check) => check.state === state).map((check) => check.name).join(", ");
   const failed = named("fail");
@@ -141,6 +140,6 @@ function verdictOn(commit: string, checks: readonly Check[]): CiVerdict {
 }
 
 /** A verdict that the checks on this commit did not pass. */
-function rejection(commit: string, why: string, logCommands: readonly string[]): CiVerdict {
-  return { passed: false, reason: `On commit ${commit}: ${why}`, logCommands };
+function rejection(commit: string, why: string, commands: readonly string[]): Rejection {
+  return { passed: false, reason: `On commit ${commit}: ${why}`, commands };
 }

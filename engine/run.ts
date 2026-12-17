@@ -14,8 +14,8 @@ import { RESUME, stationNamed } from "./machine.ts";
 import type { Outcome, StateMachine } from "./machine.ts";
 import { failureBlock, stationPrompt } from "./prompt.ts";
 import type { CarriedFailure, RunSnapshot, SessionRef } from "./snapshot.ts";
-import { runValidators, validatorsOf, versionControlNamed } from "./validator.ts";
-import type { ValidatorFailure } from "./validator.ts";
+import { requireVersionControls, runValidators, validatorBriefs } from "./validator.ts";
+import type { ValidatorBrief, ValidatorFailure } from "./validator.ts";
 
 /** Where a run stopped moving, as `startRun` and `answerRun` report it. */
 export interface RunEnd {
@@ -163,7 +163,7 @@ async function resumeStation(run: RunSnapshot, session: SessionRef, message: str
       prompt: message,
       model: session.model,
       allow: stationNamed(resumed.machine, name).allow ?? [],
-      commands: commandsFor(resumed),
+      commands: commandsFor(resumed, briefsFor(resumed, wiring)),
     });
   } catch (error) {
     const question = `Station "${name}" could not resume session "${session.id}": ${messageOf(error)}`;
@@ -189,11 +189,12 @@ async function runStation(run: RunSnapshot, name: string, wiring: Wiring): Promi
   await record(entered, wiring.host);
   let report: StationReport;
   try {
+    const briefs = briefsFor(entered, wiring);
     report = await runnerNamed(runner, wiring).run({
-      prompt: stationPrompt(entered),
+      prompt: stationPrompt(entered, briefs),
       model,
       allow: station.allow ?? [],
-      commands: commandsFor(entered),
+      commands: commandsFor(entered, briefs),
     });
   } catch (error) {
     const question = `Station "${name}" could not start on runner "${runner}": ${messageOf(error)}`;
@@ -267,15 +268,15 @@ function validatorQuestion(station: string, failures: readonly ValidatorFailure[
   return `Station "${station}" passed, but these validators failed: ${failed}. How should this be fixed?`;
 }
 
+/** What judges the current station, as its session is told before it works. */
+function briefsFor(run: RunSnapshot, { host, versionControls }: Wiring): readonly ValidatorBrief[] {
+  return validatorBriefs({ machine: run.machine, station: run.current, host, versionControls });
+}
+
 /** The shell commands the current station's session must be able to run (ADR-0009). */
-function commandsFor(run: RunSnapshot): string[] {
-  const own = validatorsOf(run.machine, run.current).flatMap(({ definition }) =>
-    "command" in definition ? [definition.command] : [],
-  );
-  const carried = (run.carried?.validators ?? []).flatMap((failure) =>
-    failure.kind === "command" ? [failure.command] : failure.logCommands,
-  );
-  return [...new Set([...own, ...carried])];
+function commandsFor(run: RunSnapshot, briefs: readonly ValidatorBrief[]): string[] {
+  const carried = run.carried?.validators ?? [];
+  return [...new Set([...briefs, ...carried].flatMap(({ commands }) => commands))];
 }
 
 /** The snapshot with a station current, running and counted as one more visit. */
@@ -352,12 +353,6 @@ function requireValidators(machine: StateMachine): void {
     for (const name of station.validators ?? []) {
       if (!Object.hasOwn(machine.validators, name)) throw new UnknownValidatorError(name);
     }
-  }
-}
-
-function requireVersionControls(machine: StateMachine, versionControls: VersionControlTable): void {
-  for (const validator of Object.values(machine.validators)) {
-    if ("ci" in validator) versionControlNamed(validator.ci, versionControls);
   }
 }
 

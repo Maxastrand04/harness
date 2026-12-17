@@ -9,7 +9,7 @@ import { loadConfig } from "../engine/config.ts";
 import type { ConfigProblem, LoadResult, LoadedConfig } from "../engine/config.ts";
 import { startRun } from "../engine/run.ts";
 import { RESUME } from "../engine/machine.ts";
-import type { CiVerdict, VersionControlFactory, VersionControlTable } from "../vc/vc.ts";
+import type { VersionControlFactory, VersionControlTable } from "../vc/vc.ts";
 
 // ---------------------------------------------------------------------------
 // Fakes (PCR-0003). State lives in values each test builds, never at module
@@ -87,9 +87,9 @@ function fakeRunners(installed: Record<string, boolean>): { runners: RunnerTable
 }
 
 const passingModule: VersionControlFactory = () => ({
-  async judgeChecks(): Promise<CiVerdict> {
-    return { passed: true };
-  },
+  requirement: "Every check must pass.",
+  commands: [],
+  judge: async () => ({ passed: true }),
 });
 
 /** The version control modules the harness has in these tests. */
