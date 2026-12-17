@@ -1,6 +1,7 @@
 import type { Host, HostProcess } from "../host/host.ts";
 import { UnknownValidatorError } from "./errors/unknown-validator.ts";
 import type { StateMachine, ValidatorDefinition } from "./machine.ts";
+import type { VersionControlTable } from "../vc/vc.ts";
 
 /** One minute, in milliseconds. */
 const MINUTE = 60_000;
@@ -38,12 +39,10 @@ export interface CiFailure {
   readonly kind: "ci";
   /** The validator's name, a key in the machine's `validators`. */
   readonly validator: string;
-  /** The commit whose checks were read. */
-  readonly commit: string;
-  /** The GitHub run ids whose failed logs can be read, each once. Empty when CI gave no verdict. */
-  readonly runIds: readonly string[];
-  /** What went wrong in words, such as the failed checks' names or that the commit has no checks. */
+  /** What went wrong, in the version control module's words. */
   readonly reason: string;
+  /** The shell commands that read the failed logs, as the version control module gave them. Empty when there is no log to read. */
+  readonly logCommands: readonly string[];
 }
 
 /** One validator that did not pass, holding what is needed to look into it but never its output (ADR-0009). */
@@ -57,8 +56,10 @@ export interface RunValidatorsOptions {
   readonly station: string;
   /** The branch whose head commit is judged. */
   readonly branch: string;
-  /** The host that runs the commands and waits for CI. */
+  /** The host that runs the commands, and that each version control module is built on. */
   readonly host: Host;
+  /** Every version control module a CI validator may name. */
+  readonly versionControls: VersionControlTable;
 }
 
 /** How long the CI validator waits between two looks at the checks, in milliseconds. */
@@ -103,11 +104,15 @@ export function logCommand(runId: string): string {
 /**
  * Judge a station that reported pass by running every validator it names, in
  * order. Call it before following the station's pass transition. Runs the
- * validators' commands in the project root, and waits for the PR's CI checks.
- * Uncommitted changes fail a station that has command validators.
+ * validators' commands in the project root, and has each CI validator's version
+ * control module judge the checks. Uncommitted changes fail a station that has
+ * command validators.
  *
- * @param options The machine, the station, the branch and the host.
+ * @param options The machine, the station, the branch, the host and the version control table.
  * @returns Every failure, uncommitted changes first and then the validators in the order they ran. Empty when the station's pass stands.
+ * @throws {UnknownValidatorError} The station names a validator the machine does not define.
+ * @throws {UnknownVersionControlError} A CI validator of the station names a module the table lacks.
+ * @throws {NoBranchError} The project folder has no current branch whose checks can be judged.
  */
 export async function runValidators(options: RunValidatorsOptions): Promise<readonly ValidatorFailure[]> {
   const { machine, station, branch, host } = options;

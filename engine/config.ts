@@ -1,6 +1,7 @@
 import { MissingFileError } from "../host/host.ts";
 import type { Host } from "../host/host.ts";
 import type { RunnerTable } from "../runner/runner.ts";
+import type { VersionControlTable } from "../vc/vc.ts";
 import { checkGlobal, checkRepo, escapePointer } from "./config-checks.ts";
 import type {
   Check,
@@ -50,6 +51,7 @@ export type ConfigProblemKind =
   | "unknown-runner"
   | "runner-not-installed"
   | "unknown-validator"
+  | "unknown-version-control"
   | "reserved-station-name";
 
 /** One thing wrong with the config, and where it is. */
@@ -83,6 +85,8 @@ export interface LoadConfigOptions {
   readonly host: Host;
   /** Every runner a station may name. Each one the machine names is asked whether it is installed (ADR-0016). */
   readonly runners: RunnerTable;
+  /** Every version control module the harness has. Every CI validator in either file must name one, used or not. */
+  readonly versionControls: VersionControlTable;
 }
 
 /**
@@ -90,7 +94,7 @@ export interface LoadConfigOptions {
  * schema and each other, and build the requested state machine. Call it
  * before `startRun`, and start no run when it reports problems.
  *
- * @param options The machine's name, where to find both files, the host and the runner table.
+ * @param options The machine's name, where to find both files, the host, the runner table and the version control table.
  * @returns The machine and the host's sections, or every problem found in both files.
  */
 export async function loadConfig(options: LoadConfigOptions): Promise<LoadResult> {

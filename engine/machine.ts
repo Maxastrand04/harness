@@ -43,9 +43,10 @@ export interface StationDefinition {
 
 /**
  * A named check run after a station: a shell command that passes on exit 0,
- * or the PR's CI checks (ADR-0009).
+ * or the CI checks read by the version control module `ci` names, a key in the
+ * version control table (ADR-0009, ADR-0023).
  */
-export type ValidatorDefinition = { readonly command: string } | { readonly ci: true };
+export type ValidatorDefinition = { readonly command: string } | { readonly ci: string };
 
 /** One input a state machine declares (ADR-0012). */
 export interface InputDeclaration {

@@ -1,5 +1,6 @@
 import type { Host } from "../host/host.ts";
 import type { Runner, RunnerTable, StationReport } from "../runner/runner.ts";
+import type { VersionControlTable } from "../vc/vc.ts";
 import { HeadMovedError } from "./errors/head-moved.ts";
 import { MissingInputError } from "./errors/missing-input.ts";
 import { NoHaltedRunError } from "./errors/no-halted-run.ts";
@@ -38,6 +39,8 @@ export interface StartRunOptions {
   readonly host: Host;
   /** Every runner a station may name. */
   readonly runners: RunnerTable;
+  /** Every version control module a CI validator may name. */
+  readonly versionControls: VersionControlTable;
 }
 
 /** What `answerRun` needs to continue a halted run. */
@@ -50,6 +53,8 @@ export interface AnswerRunOptions {
   readonly host: Host;
   /** Every runner a station may name. */
   readonly runners: RunnerTable;
+  /** Every version control module a CI validator may name. */
+  readonly versionControls: VersionControlTable;
 }
 
 /** The host and runner table a run is driven through. */
@@ -66,7 +71,7 @@ type StationFailure = Omit<CarriedFailure, "station">;
  * until it ends or halts. Saves a snapshot and sends a progress update at
  * every transition.
  *
- * @param options The machine, branch, inputs, host and runner table.
+ * @param options The machine, branch, inputs, host, runner table and version control table.
  * @returns Where the run stopped, and the question if it halted.
  * @throws {UnknownRunnerError} A station's runner or rerun runner is not in the runner table.
  * @throws {RunInProgressError} The branch already has a run that has not ended.
@@ -74,6 +79,7 @@ type StationFailure = Omit<CarriedFailure, "station">;
  * @throws {UnknownInputError} An input has a value but the machine does not declare it.
  * @throws {UnknownStationError} The machine's `start` or a station's `next` names a station it does not define.
  * @throws {UnknownValidatorError} A station names a validator the machine does not define.
+ * @throws {UnknownVersionControlError} A CI validator of the machine names a module the version control table lacks.
  */
 export async function startRun(options: StartRunOptions): Promise<RunEnd> {
   const { machine, branch, inputs, host, runners } = options;
@@ -109,11 +115,12 @@ export async function startRun(options: StartRunOptions): Promise<RunEnd> {
  * validator halt follows its fail transition (ADR-0020). Saves a snapshot and
  * sends a progress update at every transition.
  *
- * @param options The branch, the answer, the host and runner table.
+ * @param options The branch, the answer, the host, runner table and version control table.
  * @returns Where the run stopped, and the question if it halted.
  * @throws {NoHaltedRunError} The branch has no run, or its run is not waiting for an answer.
  * @throws {HeadMovedError} The branch's head commit differs from the snapshot's.
  * @throws {UnknownRunnerError} A station's runner or rerun runner is not in the runner table.
+ * @throws {UnknownVersionControlError} A CI validator of the machine names a module the version control table lacks.
  */
 export async function answerRun(options: AnswerRunOptions): Promise<RunEnd> {
   const { branch, answer, host, runners } = options;
