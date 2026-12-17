@@ -15,6 +15,7 @@ import type {
 import { messageOf } from "./message.ts";
 import { RESUME } from "./machine.ts";
 import type { StateMachine, StationDefinition, ValidatorDefinition } from "./machine.ts";
+import { versionControlNamed } from "./validator.ts";
 
 /** One runner's settings from the global config's `runners` section (ADR-0002). */
 export interface RunnerSettings {
@@ -98,7 +99,7 @@ export interface LoadConfigOptions {
  * @returns The machine and the host's sections, or every problem found in both files.
  */
 export async function loadConfig(options: LoadConfigOptions): Promise<LoadResult> {
-  const { machine: machineName, repoRoot, host, runners } = options;
+  const { machine: machineName, repoRoot, host, runners, versionControls } = options;
   const globalPath = await globalConfigPath(host);
   const repoPath = `${withoutTrailingSlash(repoRoot)}/.harness/config.json`;
 
@@ -114,12 +115,21 @@ export async function loadConfig(options: LoadConfigOptions): Promise<LoadResult
 
   const config = globalFile.value as GlobalConfig;
   const repoConfig = (repoFile.value ?? {}) as RepoConfig;
+  const unknownModules = [
+    ...Object.entries(config.stateMachines).flatMap(([name, source]) =>
+      versionControlProblems(globalPath, `${machinePointer(name)}/validators`, source.validators, versionControls),
+    ),
+    ...versionControlProblems(repoPath, "/validators", repoConfig.validators, versionControls),
+  ];
   const machine = ownValue(config.stateMachines, machineName);
-  if (machine === undefined) return { ok: false, problems: [unknownMachine(globalPath, machineName)] };
+  if (machine === undefined) {
+    return { ok: false, problems: [unknownMachine(globalPath, machineName), ...unknownModules] };
+  }
 
   const validators = { ...machine.validators, ...repoConfig.validators };
   const broken = await nameProblems({ machineName, machine, config, validators, host, runners });
-  if (broken.length > 0) return { ok: false, problems: broken.map((problem) => ({ ...problem, file: globalPath })) };
+  const problems = [...broken.map((problem) => ({ ...problem, file: globalPath })), ...unknownModules];
+  if (problems.length > 0) return { ok: false, problems };
 
   return {
     ok: true,
@@ -182,6 +192,25 @@ function wholeFileProblem(kind: ConfigProblemKind, file: string, message: string
 function schemaProblems(file: string, value: unknown, check: Check): ConfigProblem[] {
   if (value === undefined) return [];
   return check(value, "").map((finding) => ({ kind: "schema", file, ...finding }));
+}
+
+/** Check that every CI validator in one `validators` section names a module the harness has. */
+function versionControlProblems(
+  file: string,
+  at: string,
+  validators: Readonly<Record<string, ValidatorDefinition>> | undefined,
+  versionControls: VersionControlTable,
+): ConfigProblem[] {
+  return Object.entries(validators ?? {}).flatMap(([name, definition]): ConfigProblem[] => {
+    if (!("ci" in definition)) return [];
+    try {
+      versionControlNamed(definition.ci, versionControls);
+      return [];
+    } catch (error) {
+      const pointer = `${at}/${escapePointer(name)}/ci`;
+      return [{ kind: "unknown-version-control", file, pointer, message: messageOf(error) }];
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------

@@ -14,7 +14,7 @@ import { RESUME, stationNamed } from "./machine.ts";
 import type { Outcome, StateMachine } from "./machine.ts";
 import { failureBlock, stationPrompt } from "./prompt.ts";
 import type { CarriedFailure, RunSnapshot, SessionRef } from "./snapshot.ts";
-import { logCommand, runValidators, validatorsOf } from "./validator.ts";
+import { runValidators, validatorsOf, versionControlNamed } from "./validator.ts";
 import type { ValidatorFailure } from "./validator.ts";
 
 /** Where a run stopped moving, as `startRun` and `answerRun` report it. */
@@ -57,10 +57,11 @@ export interface AnswerRunOptions {
   readonly versionControls: VersionControlTable;
 }
 
-/** The host and runner table a run is driven through. */
+/** The host, runner table and version control table a run is driven through. */
 interface Wiring {
   readonly host: Host;
   readonly runners: RunnerTable;
+  readonly versionControls: VersionControlTable;
 }
 
 /** What went wrong in the current station, before it is carried on under the station's name. */
@@ -82,10 +83,11 @@ type StationFailure = Omit<CarriedFailure, "station">;
  * @throws {UnknownVersionControlError} A CI validator of the machine names a module the version control table lacks.
  */
 export async function startRun(options: StartRunOptions): Promise<RunEnd> {
-  const { machine, branch, inputs, host, runners } = options;
+  const { machine, branch, inputs, host, runners, versionControls } = options;
   requireRunners(machine, runners);
   requireStations(machine);
   requireValidators(machine);
+  requireVersionControls(machine, versionControls);
   requireInputs(machine, inputs);
   const earlier = await host.loadSnapshot(branch);
   if (earlier !== undefined && earlier.status !== "ended") throw new RunInProgressError(branch);
@@ -106,7 +108,7 @@ export async function startRun(options: StartRunOptions): Promise<RunEnd> {
     head: await host.headCommit(branch),
     session: undefined,
   };
-  return runStation(run, machine.start, { host, runners });
+  return runStation(run, machine.start, { host, runners, versionControls });
 }
 
 /**
@@ -123,16 +125,18 @@ export async function startRun(options: StartRunOptions): Promise<RunEnd> {
  * @throws {UnknownVersionControlError} A CI validator of the machine names a module the version control table lacks.
  */
 export async function answerRun(options: AnswerRunOptions): Promise<RunEnd> {
-  const { branch, answer, host, runners } = options;
+  const { branch, answer, host, runners, versionControls } = options;
+  const wiring: Wiring = { host, runners, versionControls };
   const run = await host.loadSnapshot(branch);
   if (run?.status !== "halted" || run.session === undefined) throw new NoHaltedRunError(branch);
   const head = await host.headCommit(branch);
   if (head !== run.head) throw new HeadMovedError(branch, run.head, head);
   requireRunners(run.machine, runners);
+  requireVersionControls(run.machine, versionControls);
   const answered = withAnswer(run, answer);
-  if (run.haltedOn.length === 0) return resumeStation(answered, run.session, answer, { host, runners });
+  if (run.haltedOn.length === 0) return resumeStation(answered, run.session, answer, wiring);
   const failure: StationFailure = { reason: undefined, validators: run.haltedOn, answer };
-  return sendBack({ ...answered, haltedOn: [] }, failure, run.session, { host, runners });
+  return sendBack({ ...answered, haltedOn: [] }, failure, run.session, wiring);
 }
 
 /** The halted snapshot with the answer stored under the station that asked, and its question cleared. */
@@ -218,7 +222,8 @@ async function validate(run: RunSnapshot, session: SessionRef, wiring: Wiring): 
   const { host } = wiring;
   let failures: readonly ValidatorFailure[];
   try {
-    failures = await runValidators({ machine: run.machine, station: run.current, branch: run.branch, host });
+    const { versionControls } = wiring;
+    failures = await runValidators({ machine: run.machine, station: run.current, branch: run.branch, host, versionControls });
   } catch (error) {
     const question = `Station "${run.current}" passed, but its validators could not run: ${messageOf(error)}`;
     return end(run, "halt", question, host);
@@ -270,7 +275,7 @@ function commandsFor(run: RunSnapshot): string[] {
   );
   const carried = (run.carried?.validators ?? []).flatMap((failure) => {
     if (failure.kind === "command") return [failure.command];
-    return failure.kind === "ci" ? failure.runIds.map(logCommand) : [];
+    return failure.kind === "ci" ? failure.logCommands : [];
   });
   return [...new Set([...own, ...carried])];
 }
@@ -349,6 +354,12 @@ function requireValidators(machine: StateMachine): void {
     for (const name of station.validators ?? []) {
       if (!Object.hasOwn(machine.validators, name)) throw new UnknownValidatorError(name);
     }
+  }
+}
+
+function requireVersionControls(machine: StateMachine, versionControls: VersionControlTable): void {
+  for (const validator of Object.values(machine.validators)) {
+    if ("ci" in validator) versionControlNamed(validator.ci, versionControls);
   }
 }
 

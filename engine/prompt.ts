@@ -1,6 +1,6 @@
 import { stationNamed } from "./machine.ts";
 import type { CarriedFailure, RunSnapshot } from "./snapshot.ts";
-import { logCommand, validatorsOf } from "./validator.ts";
+import { validatorsOf } from "./validator.ts";
 import type { ValidatorFailure } from "./validator.ts";
 
 /**
@@ -40,7 +40,7 @@ function validationBlock(run: RunSnapshot): string | undefined {
   const lines = validators.map(({ name, definition }) =>
     "command" in definition
       ? `- ${name}: the command \`${definition.command}\` must exit 0.`
-      : `- ${name}: every CI check on the PR's head commit must pass, so push your commits.`,
+      : `- ${name}: every CI check on your latest commit must pass, so push your commits.`,
   );
   if (lines.length === 0) return undefined;
   if (validators.some(({ definition }) => "command" in definition)) {
@@ -73,7 +73,7 @@ function failureLine(failure: ValidatorFailure): string {
   if (failure.kind === "uncommitted") {
     return `- ${failure.validator}: files were changed or untracked on top of commit ${failure.commit}. See them with \`git status --short\` and commit the ones that belong to your work. If any are not yours, leave them alone and end with the result halt.`;
   }
-  const logs = failure.runIds.map((id) => `\`${logCommand(id)}\``).join(", ");
+  const logs = failure.logCommands.map((command) => `\`${command}\``).join(", ");
   const read = logs === "" ? "" : ` Read the failed logs with ${logs}.`;
-  return `- ${failure.validator}: CI on commit ${failure.commit}. ${failure.reason}.${read}`;
+  return `- ${failure.validator}: ${failure.reason}.${read}`;
 }
