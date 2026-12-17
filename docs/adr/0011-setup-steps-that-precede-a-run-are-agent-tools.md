@@ -8,4 +8,6 @@
 
 **Scope:** `host/`
 
-**Date:** 2026-12-13
+**Status:** retired
+
+**Date:** 2026-12-17
