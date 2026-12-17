@@ -1,9 +1,9 @@
-# ADR-0001: tdd-ticket's orchestrator and pane move into this repo
+# ADR-0001: This repo holds the only orchestrator and pane
 
-**Decision:** The orchestrator and ticket pane MUST live only in this repo, and Custom-skills MUST NOT keep an orchestrator or pane of its own once tdd-ticket's routes run from here.
+**Decision:** The orchestrator and its pane MUST live only in this repo, and Custom-skills MUST NOT keep an orchestrator or pane of its own once tdd-ticket runs on the harness.
 
-**Reason:** The alternative was starting clean beside the working `kanban/tdd-ticket/orchestrator.py` and `mods/ticket-pane/`. It lost because two orchestrators and two panes would need every fix made twice, and tdd-ticket's routes are the first real users of whatever generic shape this repo takes.
+**Reason:** The alternative was starting clean beside the working `kanban/tdd-ticket/orchestrator.py` and `mods/ticket-pane/`. It lost because two orchestrators and two panes would need every fix made twice.
 
-**Consequence:** Custom-skills keeps only the station skills, and tdd-ticket stops being self-contained under its ADR-0001. Its ADRs on the orchestrator and pane (0014 to 0031) have to be carried over, amended or retired here, not left to drift there.
+**Consequence:** Custom-skills keeps only skills. What tdd-ticket needs beyond the general orchestrator, such as its state machines, checks and setup scripts, lives in its user's own config, never here (ADR-0022). Custom-skills' ADRs on the orchestrator and pane (0014 to 0031) have to be retired once their code is gone. The Python orchestrator runs tdd-ticket until then.
 
-**Date:** 2026-12-11
+**Date:** 2026-12-17

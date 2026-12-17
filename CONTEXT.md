@@ -17,12 +17,16 @@ The program the engine runs inside, which gives it processes, storage and a plac
 _Avoid_: Front-end, client, pane (the pane is one part of a host)
 
 **Run**:
-One pass of a state machine on one branch, from its start station until it ends in done, stop or halt.
+One pass of a state machine in one project folder, from its start station until it ends.
 _Avoid_: Job, execution, session (a session belongs to a runner)
 
 **Validator**:
-A named check the orchestrator runs after a station, either the PR's CI checks or a shell command that passes on exit 0, defined by a state machine or by a repo's repo config.
+A named check the orchestrator runs after a station, either a shell command that passes on exit 0 or the CI checks a version control module reads, defined by a state machine or by a repo's repo config.
 _Avoid_: Gate, test step
+
+**Version control module**:
+The harness's code for one version control service, such as GitHub, which a CI validator names to have the checks on the current work read.
+_Avoid_: Provider, git integration
 
 **Input**:
 A named value a state machine declares and a run is started with, such as a ticket or an acceptance command, passed to every station's prompt.
@@ -70,6 +74,8 @@ _Avoid_: Retry count, max loops
 - A **Host** runs many **Runs** over its life; a **Run** belongs to one **Host** and one **State machine**
 - A **Run** starts one **Runner** session per **Station** visit, except a visit that answers a station's own question or follows `resume`, which continues the earlier session
 - A **Validator** is named in a station definition and defined by the **State machine** or by the **Repo config** of the repo the run is in; the **Repo config**'s wins on a name clash
+- A CI **Validator** names exactly one **Version control module**; a **Run** with no CI **Validator** uses none
+- A project folder has at most one **Run** that has not ended
 - A **State machine** declares zero or more **Inputs**; a **Run** gets a value for every required one and for none the **State machine** does not declare
 - A **Run** reads one **Global config** and the **Repo config** of the repo it runs in
 
