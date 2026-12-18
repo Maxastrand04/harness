@@ -45,15 +45,15 @@ class FakeHost implements Host {
   }
 
   async saveSnapshot(snapshot: RunSnapshot): Promise<void> {
-    this.snapshots.set(snapshot.branch, structuredClone(snapshot));
+    this.snapshots.set(snapshot.id, structuredClone(snapshot));
   }
 
-  async loadSnapshot(branch: string): Promise<RunSnapshot | undefined> {
-    return this.snapshots.get(branch);
+  async loadSnapshot(id: string): Promise<RunSnapshot | undefined> {
+    return this.snapshots.get(id);
   }
 
-  async headCommit(): Promise<string> {
-    return "c0";
+  async loadUnfinished(): Promise<RunSnapshot | undefined> {
+    return [...this.snapshots.values()].find(({ status }) => status !== "ended");
   }
 
   async sendProgress(): Promise<void> {}

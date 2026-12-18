@@ -40,8 +40,8 @@ class FakeHost implements Host {
     return undefined;
   }
 
-  async headCommit(): Promise<string> {
-    return "abc123";
+  async loadUnfinished(): Promise<RunSnapshot | undefined> {
+    return undefined;
   }
 
   async wait(): Promise<void> {}

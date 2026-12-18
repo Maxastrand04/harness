@@ -52,11 +52,6 @@ class FakeHost implements Host {
   printed: string | undefined;
   elapsed = 0;
 
-  /** The engine's own way to a commit. The module has to find it itself. */
-  async headCommit(): Promise<string> {
-    throw new Error("a version control module finds the commit itself");
-  }
-
   async wait(milliseconds: number): Promise<void> {
     this.elapsed += milliseconds;
     if (this.elapsed > GIVE_UP_AFTER) throw new Error("waited past every limit");
@@ -71,6 +66,10 @@ class FakeHost implements Host {
   async saveSnapshot(): Promise<void> {}
 
   async loadSnapshot(): Promise<RunSnapshot | undefined> {
+    return undefined;
+  }
+
+  async loadUnfinished(): Promise<RunSnapshot | undefined> {
     return undefined;
   }
 

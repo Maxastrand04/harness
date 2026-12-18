@@ -24,7 +24,7 @@ function machine(stations: Record<string, Partial<StationDefinition>>): StateMac
 /** The snapshot of a run that has just entered a station. */
 function entered(m: StateMachine, station: string, changes: Partial<RunSnapshot> = {}): RunSnapshot {
   return {
-    branch: "feature",
+    id: "run-1",
     machine: m,
     inputs: {},
     status: "running",
@@ -36,7 +36,6 @@ function entered(m: StateMachine, station: string, changes: Partial<RunSnapshot>
     answers: {},
     question: undefined,
     outcome: undefined,
-    head: "abc123",
     session: undefined,
     ...changes,
   };
