@@ -81,8 +81,6 @@ const visitLimit: Check = (value, at) =>
 
 const trueOrFalse: Check = (value, at) => (typeof value === "boolean" ? [] : wrong(at, "must be true or false"));
 
-const onlyTrue: Check = (value, at) => (value === true ? [] : wrong(at, "must be true"));
-
 const names: Check = (value, at) => {
   if (!Array.isArray(value)) return wrong(at, "must be a list of non-empty strings");
   return value.flatMap((item, index) => nonEmptyText(item, `${at}/${index}`));
@@ -122,12 +120,12 @@ function object(shape: ObjectShape): Check {
 
 const commandValidator = object({ props: { command: nonEmptyText }, extra: false });
 
-const ciValidator = object({ props: { ci: onlyTrue }, extra: false });
+const ciValidator = object({ props: { ci: nonEmptyText }, extra: false });
 
 const validator: Check = (value, at) => {
   if (isObject(value) && Object.hasOwn(value, "command")) return commandValidator(value, at);
   if (isObject(value) && Object.hasOwn(value, "ci")) return ciValidator(value, at);
-  return wrong(at, 'must be an object with either a "command" or "ci": true');
+  return wrong(at, 'must be an object with either a "command" or a "ci" key');
 };
 
 const validatorFailAction: Check = (value, at) =>

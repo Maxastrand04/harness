@@ -33,7 +33,7 @@ export interface HostProcess {
 
 /**
  * The program the engine runs inside (ADR-0006). The engine reaches storage,
- * git, progress display and processes only through this.
+ * head commits, progress display and processes only through this.
  */
 export interface Host {
   /**

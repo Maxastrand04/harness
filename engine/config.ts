@@ -1,6 +1,7 @@
 import { MissingFileError } from "../host/host.ts";
 import type { Host } from "../host/host.ts";
 import type { RunnerTable } from "../runner/runner.ts";
+import type { VersionControlTable } from "../vc/vc.ts";
 import { checkGlobal, checkRepo, escapePointer } from "./config-checks.ts";
 import type {
   Check,
@@ -11,6 +12,7 @@ import type {
   StationSource,
   TransitionsSource,
 } from "./config-checks.ts";
+import { UnknownVersionControlError } from "./errors/unknown-version-control.ts";
 import { messageOf } from "./message.ts";
 import { RESUME } from "./machine.ts";
 import type { StateMachine, StationDefinition, ValidatorDefinition } from "./machine.ts";
@@ -50,6 +52,7 @@ export type ConfigProblemKind =
   | "unknown-runner"
   | "runner-not-installed"
   | "unknown-validator"
+  | "unknown-version-control"
   | "reserved-station-name";
 
 /** One thing wrong with the config, and where it is. */
@@ -83,6 +86,8 @@ export interface LoadConfigOptions {
   readonly host: Host;
   /** Every runner a station may name. Each one the machine names is asked whether it is installed (ADR-0016). */
   readonly runners: RunnerTable;
+  /** Every version control module the harness has. Every CI validator in either file must name one, used or not. */
+  readonly versionControls: VersionControlTable;
 }
 
 /**
@@ -90,11 +95,11 @@ export interface LoadConfigOptions {
  * schema and each other, and build the requested state machine. Call it
  * before `startRun`, and start no run when it reports problems.
  *
- * @param options The machine's name, where to find both files, the host and the runner table.
+ * @param options The machine's name, where to find both files, the host, the runner table and the version control table.
  * @returns The machine and the host's sections, or every problem found in both files.
  */
 export async function loadConfig(options: LoadConfigOptions): Promise<LoadResult> {
-  const { machine: machineName, repoRoot, host, runners } = options;
+  const { machine: machineName, repoRoot, host, runners, versionControls } = options;
   const globalPath = await globalConfigPath(host);
   const repoPath = `${withoutTrailingSlash(repoRoot)}/.harness/config.json`;
 
@@ -110,12 +115,21 @@ export async function loadConfig(options: LoadConfigOptions): Promise<LoadResult
 
   const config = globalFile.value as GlobalConfig;
   const repoConfig = (repoFile.value ?? {}) as RepoConfig;
+  const unknownModules = [
+    ...Object.entries(config.stateMachines).flatMap(([name, source]) =>
+      versionControlProblems(globalPath, `${machinePointer(name)}/validators`, source.validators, versionControls),
+    ),
+    ...versionControlProblems(repoPath, "/validators", repoConfig.validators, versionControls),
+  ];
   const machine = ownValue(config.stateMachines, machineName);
-  if (machine === undefined) return { ok: false, problems: [unknownMachine(globalPath, machineName)] };
+  if (machine === undefined) {
+    return { ok: false, problems: [unknownMachine(globalPath, machineName), ...unknownModules] };
+  }
 
   const validators = { ...machine.validators, ...repoConfig.validators };
   const broken = await nameProblems({ machineName, machine, config, validators, host, runners });
-  if (broken.length > 0) return { ok: false, problems: broken.map((problem) => ({ ...problem, file: globalPath })) };
+  const problems = [...broken.map((problem) => ({ ...problem, file: globalPath })), ...unknownModules];
+  if (problems.length > 0) return { ok: false, problems };
 
   return {
     ok: true,
@@ -178,6 +192,21 @@ function wholeFileProblem(kind: ConfigProblemKind, file: string, message: string
 function schemaProblems(file: string, value: unknown, check: Check): ConfigProblem[] {
   if (value === undefined) return [];
   return check(value, "").map((finding) => ({ kind: "schema", file, ...finding }));
+}
+
+/** Check that every CI validator in one `validators` section names a module the harness has. */
+function versionControlProblems(
+  file: string,
+  at: string,
+  validators: Readonly<Record<string, ValidatorDefinition>> | undefined,
+  versionControls: VersionControlTable,
+): ConfigProblem[] {
+  return Object.entries(validators ?? {}).flatMap(([name, definition]): ConfigProblem[] => {
+    if (!("ci" in definition) || ownValue(versionControls, definition.ci) !== undefined) return [];
+    const pointer = `${at}/${escapePointer(name)}/ci`;
+    const { message } = new UnknownVersionControlError(definition.ci, Object.keys(versionControls));
+    return [{ kind: "unknown-version-control", file, pointer, message }];
+  });
 }
 
 // ---------------------------------------------------------------------------

@@ -9,6 +9,7 @@ import { loadConfig } from "../engine/config.ts";
 import type { ConfigProblem, LoadResult, LoadedConfig } from "../engine/config.ts";
 import { startRun } from "../engine/run.ts";
 import { RESUME } from "../engine/machine.ts";
+import type { VersionControlFactory, VersionControlTable } from "../vc/vc.ts";
 
 // ---------------------------------------------------------------------------
 // Fakes (PCR-0003). State lives in values each test builds, never at module
@@ -85,6 +86,15 @@ function fakeRunners(installed: Record<string, boolean>): { runners: RunnerTable
   return { runners, models };
 }
 
+const passingModule: VersionControlFactory = () => ({
+  requirement: "Every check must pass.",
+  commands: [],
+  judge: async () => ({ passed: true }),
+});
+
+/** The version control modules the harness has in these tests. */
+const VERSION_CONTROLS: VersionControlTable = { hub: passingModule, forge: passingModule };
+
 type Json = Record<string, any>;
 
 /** A valid global config: two machines over three shared stations, on runners `claude` and `codex`. */
@@ -104,7 +114,7 @@ function globalConfig(): Json {
         start: "implement",
         defaultVisitLimit: 2,
         inputs: { ticket: { required: true }, note: { required: false } },
-        validators: { tests: { command: "npm test" }, ci: { ci: true } },
+        validators: { tests: { command: "npm test" }, ci: { ci: "hub" } },
         stations: {
           implement: { next: { pass: "refactor", fail: "implement" }, visitLimit: 3 },
           refactor: {},
@@ -139,7 +149,13 @@ async function load(setup: Setup = {}): Promise<LoadResult> {
   }
   for (const [name, value] of Object.entries(setup.env ?? {})) host.env.set(name, value);
   const { runners } = fakeRunners(setup.installed ?? { claude: true, codex: true });
-  return loadConfig({ machine: setup.machine ?? "medium", repoRoot: setup.repoRoot ?? REPO, host, runners });
+  return loadConfig({
+    machine: setup.machine ?? "medium",
+    repoRoot: setup.repoRoot ?? REPO,
+    host,
+    runners,
+    versionControls: VERSION_CONTROLS,
+  });
 }
 
 function loaded(result: LoadResult): LoadedConfig {
@@ -181,7 +197,7 @@ describe("finding the global config", () => {
     host.files.set(CUSTOM_PATH, JSON.stringify(globalConfig()));
     host.env.set("HARNESS_CONFIG", CUSTOM_PATH);
     const { runners } = fakeRunners({ claude: true, codex: true });
-    const result = await loadConfig({ machine: "medium", repoRoot: REPO, host, runners });
+    const result = await loadConfig({ machine: "medium", repoRoot: REPO, host, runners, versionControls: VERSION_CONTROLS });
     assert.equal(loaded(result).machine.start, "implement");
   });
 
@@ -230,7 +246,7 @@ async function loadUnreadable(path: string, why: string): Promise<readonly Confi
   host.files.set(DEFAULT_PATH, JSON.stringify(globalConfig()));
   host.readErrors.set(path, new Error(why));
   const { runners } = fakeRunners({ claude: true, codex: true });
-  return problems(await loadConfig({ machine: "medium", repoRoot: REPO, host, runners }));
+  return problems(await loadConfig({ machine: "medium", repoRoot: REPO, host, runners, versionControls: VERSION_CONTROLS }));
 }
 
 describe("an unreadable config file", () => {
@@ -328,10 +344,6 @@ describe("building the requested state machine", () => {
     assert.deepEqual(loaded(await load({ machine: "review" })).machine.inputs, {});
   });
 
-  test("the machine carries its own validators", async () => {
-    assert.deepEqual(loaded(await load()).machine.validators["ci"], { ci: true });
-  });
-
   test("the machine carries a validator only the repo config defines", async () => {
     const result = await load({ repo: { validators: { lint: { command: "npm run lint" } } } });
     assert.deepEqual(loaded(result).machine.validators["lint"], { command: "npm run lint" });
@@ -346,8 +358,9 @@ describe("building the requested state machine", () => {
     const host = new FakeHost();
     host.files.set(DEFAULT_PATH, JSON.stringify(globalConfig()));
     const { runners, models } = fakeRunners({ claude: true, codex: true });
-    const result = await loadConfig({ machine: "medium", repoRoot: REPO, host, runners });
-    await startRun({ machine: loaded(result).machine, branch: "b", inputs: { ticket: "#5" }, host, runners });
+    const result = await loadConfig({ machine: "medium", repoRoot: REPO, host, runners, versionControls: VERSION_CONTROLS });
+    const { machine } = loaded(result);
+    await startRun({ machine, branch: "b", inputs: { ticket: "#5" }, host, runners, versionControls: VERSION_CONTROLS });
     assert.equal(models[0], "opus");
   });
 });
@@ -587,6 +600,77 @@ describe("a state machine that names what does not exist", () => {
   });
 });
 
+/** The global config, with the `medium` machine's CI validator naming this module. No station uses the validator. */
+function configNaming(module: unknown): Json {
+  const config = globalConfig();
+  config["stateMachines"].medium.validators.ci = { ci: module };
+  return config;
+}
+
+/** Where each problem is, without its wording. */
+function places(result: LoadResult): object[] {
+  return problems(result).map(({ kind, file, pointer }) => ({ kind, file, pointer }));
+}
+
+describe("a CI validator", () => {
+  const CI_POINTER = "/stateMachines/medium/validators/ci/ci";
+
+  test("names the version control module it uses", async () => {
+    assert.deepEqual(loaded(await load()).machine.validators["ci"], { ci: "hub" });
+  });
+
+  test("is refused when it names no module", async () => {
+    const result = await load({ global: configNaming(true) });
+    assert.deepEqual(places(result), [{ kind: "schema", file: DEFAULT_PATH, pointer: CI_POINTER }]);
+  });
+
+  test("is refused when the name is empty", async () => {
+    const result = await load({ global: configNaming("") });
+    assert.match(problems(result)[0]?.message ?? "", /empty/i);
+  });
+
+  test("is a config problem when it names a module the harness lacks", async () => {
+    const config = configNaming("hubb");
+    config["stations"].refactor.validators = ["ci"];
+    const result = await load({ global: config });
+    assert.deepEqual(places(result), [{ kind: "unknown-version-control", file: DEFAULT_PATH, pointer: CI_POINTER }]);
+  });
+
+  test("lists the modules the harness has when it names an unknown one", async () => {
+    const result = await load({ global: configNaming("hubb") });
+    assert.match(problems(result)[0]?.message ?? "", /(?=.*\bhub\b)(?=.*\bforge\b)/s);
+  });
+
+  test("is checked when no station uses it", async () => {
+    assert.deepEqual(kinds(await load({ global: configNaming("hubb") })), ["unknown-version-control"]);
+  });
+
+  test("is checked in a state machine that is not the one to run", async () => {
+    const result = await load({ global: configNaming("hubb"), machine: "review" });
+    assert.deepEqual(places(result), [{ kind: "unknown-version-control", file: DEFAULT_PATH, pointer: CI_POINTER }]);
+  });
+
+  test("is reported in the repo config when the typo is there", async () => {
+    const result = await load({ repo: { validators: { pipeline: { ci: "hubb" } } } });
+    assert.deepEqual(places(result), [
+      { kind: "unknown-version-control", file: REPO_PATH, pointer: "/validators/pipeline/ci" },
+    ]);
+  });
+
+  test("is checked in both files before either is reported", async () => {
+    const result = await load({ global: configNaming("hubb"), repo: { validators: { extra: { ci: "forgge" } } } });
+    const found = problems(result).map(({ kind, file }) => `${kind} in ${file}`);
+    assert.deepEqual(found.sort(), [
+      `unknown-version-control in ${DEFAULT_PATH}`,
+      `unknown-version-control in ${REPO_PATH}`,
+    ]);
+  });
+
+  test("does not mistake a name every object has for a module", async () => {
+    assert.deepEqual(kinds(await load({ global: configNaming("toString") })), ["unknown-version-control"]);
+  });
+});
+
 describe("a runner that is not installed", () => {
   test("a station on a runner that reports itself not installed is refused", async () => {
     const result = await load({ installed: { claude: false, codex: true } });
@@ -637,7 +721,7 @@ describe("a runner that is not installed", () => {
         },
       }),
     };
-    return problems(await loadConfig({ machine: "medium", repoRoot: REPO, host, runners }));
+    return problems(await loadConfig({ machine: "medium", repoRoot: REPO, host, runners, versionControls: VERSION_CONTROLS }));
   }
 });
 

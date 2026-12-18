@@ -4,8 +4,9 @@ import assert from "node:assert/strict";
 import type { StateMachine, StationDefinition } from "../engine/machine.ts";
 import { failureBlock, stationPrompt } from "../engine/prompt.ts";
 import type { CarriedFailure, RunSnapshot } from "../engine/snapshot.ts";
+import type { ValidatorBrief } from "../engine/validator.ts";
 
-/** A machine of these stations, with a command validator, a second one and a CI validator defined. */
+/** A machine of these stations, with no validators. */
 function machine(stations: Record<string, Partial<StationDefinition>>): StateMachine {
   const names = Object.keys(stations);
   return {
@@ -13,7 +14,7 @@ function machine(stations: Record<string, Partial<StationDefinition>>): StateMac
     start: names[0] ?? "",
     defaultVisitLimit: 5,
     inputs: {},
-    validators: { "unit-checks": { command: "npm test" }, style: { command: "npm run lint" }, pipeline: { ci: true } },
+    validators: {},
     stations: Object.fromEntries(
       names.map((name) => [name, { skill: `${name}-skill`, runner: "fake", model: "m1", next: {}, ...stations[name] }]),
     ),
@@ -46,31 +47,33 @@ function reported(changes: Partial<CarriedFailure> = {}): CarriedFailure {
   return { station: "review", reason: "missing null check", validators: [], answer: undefined, ...changes };
 }
 
-/** The block for a CI validator that gave no verdict. */
-function noVerdict(): string {
-  const failure = { kind: "ci", validator: "pipeline", commit: "abc123", runIds: [], reason: "checks never ended" } as const;
-  return failureBlock({ station: "build", reason: undefined, validators: [failure], answer: undefined });
+/** The line about a failed validator with these commands. */
+function failureLine(...commands: string[]): string | undefined {
+  const failure = { validator: "pipeline", reason: "checks never ended", commands };
+  const block = failureBlock({ station: "build", reason: undefined, validators: [failure], answer: undefined });
+  return block.split("\n").at(-1);
 }
 
+const BRIEF: ValidatorBrief = {
+  validator: "pipeline",
+  requirement: "Every hub pipeline must be green, so upload your work.",
+  commands: [],
+};
+
 describe("the station prompt", () => {
-  test("says that the PR's CI checks judge a station with a CI validator", () => {
-    assert.match(stationPrompt(entered(machine({ build: { validators: ["pipeline"] } }), "build")), /\bCI\b/);
+  test("gives each validator's requirement under its name", () => {
+    const prompt = stationPrompt(entered(machine({ build: {} }), "build"), [BRIEF]);
+    assert.ok(prompt.split("\n").includes(`- pipeline: ${BRIEF.requirement}`), prompt);
   });
 
-  test("does not list another station's validators", () => {
-    const m = machine({ build: { validators: ["unit-checks"] }, review: { validators: ["style"] } });
-    assert.doesNotMatch(stationPrompt(entered(m, "build")), /npm run lint/);
-  });
-
-  test("lists no validators for a yolo station", () => {
-    const m = machine({ build: { validators: ["unit-checks"], onValidatorFail: "yolo" } });
-    assert.doesNotMatch(stationPrompt(entered(m, "build")), /npm test/);
+  test("has no validation block when nothing judges the station", () => {
+    assert.doesNotMatch(stationPrompt(entered(machine({ build: {} }), "build"), []), /Validation:|After you report pass/);
   });
 
   test("holds the failure block when a failure led to the station", () => {
     const carried = reported();
     const run = entered(machine({ fix: {} }), "fix", { carried });
-    assert.ok(stationPrompt(run).includes(failureBlock(carried)));
+    assert.ok(stationPrompt(run, []).includes(failureBlock(carried)));
   });
 });
 
@@ -83,11 +86,11 @@ describe("the failure block", () => {
     assert.match(failureBlock(reported()), /review/);
   });
 
-  test("with no verdict tells the fixer why", () => {
-    assert.match(noVerdict(), /checks never ended/);
+  test("gives a failed validator's name and reason, and no command when it has none", () => {
+    assert.equal(failureLine(), "- pipeline: checks never ended.");
   });
 
-  test("names no log command when CI gave no run id", () => {
-    assert.doesNotMatch(noVerdict(), /gh run view|failed logs/);
+  test("gives every command that looks into a failure after its reason", () => {
+    assert.match(failureLine("hub logs 41", "hub logs 42") ?? "", /checks never ended\..*`hub logs 41`.*`hub logs 42`/);
   });
 });

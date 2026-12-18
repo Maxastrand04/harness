@@ -125,7 +125,7 @@
       "enum": ["fail", "halt", "yolo"]
     },
     "validator": {
-      "description": "A shell command that passes on exit 0, or the PR's CI checks.",
+      "description": "A shell command that passes on exit 0, or the CI checks a version control module reads.",
       "oneOf": [
         {
           "type": "object",
@@ -137,7 +137,9 @@
           "type": "object",
           "additionalProperties": false,
           "required": ["ci"],
-          "properties": { "ci": { "const": true } }
+          "properties": {
+            "ci": { "type": "string", "minLength": 1, "description": "The version control module that reads the checks. The loader refuses a name the harness has no module for." }
+          }
         }
       ]
     }

@@ -1,5 +1,6 @@
 import type { Host } from "../host/host.ts";
 import type { Runner, RunnerTable, StationReport } from "../runner/runner.ts";
+import type { VersionControlTable } from "../vc/vc.ts";
 import { HeadMovedError } from "./errors/head-moved.ts";
 import { MissingInputError } from "./errors/missing-input.ts";
 import { NoHaltedRunError } from "./errors/no-halted-run.ts";
@@ -13,8 +14,8 @@ import { RESUME, stationNamed } from "./machine.ts";
 import type { Outcome, StateMachine } from "./machine.ts";
 import { failureBlock, stationPrompt } from "./prompt.ts";
 import type { CarriedFailure, RunSnapshot, SessionRef } from "./snapshot.ts";
-import { logCommand, runValidators, validatorsOf } from "./validator.ts";
-import type { ValidatorFailure } from "./validator.ts";
+import { requireVersionControls, runValidators, validatorBriefs } from "./validator.ts";
+import type { ValidatorBrief, ValidatorFailure } from "./validator.ts";
 
 /** Where a run stopped moving, as `startRun` and `answerRun` report it. */
 export interface RunEnd {
@@ -34,10 +35,12 @@ export interface StartRunOptions {
   readonly branch: string;
   /** Named values put into every station's prompt, such as the ticket number. */
   readonly inputs: Readonly<Record<string, string>>;
-  /** The host the run saves, reads git and reports progress through. */
+  /** The host the run saves, reads the head commit and reports progress through. */
   readonly host: Host;
   /** Every runner a station may name. */
   readonly runners: RunnerTable;
+  /** Every version control module a CI validator may name. */
+  readonly versionControls: VersionControlTable;
 }
 
 /** What `answerRun` needs to continue a halted run. */
@@ -50,12 +53,15 @@ export interface AnswerRunOptions {
   readonly host: Host;
   /** Every runner a station may name. */
   readonly runners: RunnerTable;
+  /** Every version control module a CI validator may name. */
+  readonly versionControls: VersionControlTable;
 }
 
-/** The host and runner table a run is driven through. */
+/** The host, runner table and version control table a run is driven through. */
 interface Wiring {
   readonly host: Host;
   readonly runners: RunnerTable;
+  readonly versionControls: VersionControlTable;
 }
 
 /** What went wrong in the current station, before it is carried on under the station's name. */
@@ -66,7 +72,7 @@ type StationFailure = Omit<CarriedFailure, "station">;
  * until it ends or halts. Saves a snapshot and sends a progress update at
  * every transition.
  *
- * @param options The machine, branch, inputs, host and runner table.
+ * @param options The machine, branch, inputs, host, runner table and version control table.
  * @returns Where the run stopped, and the question if it halted.
  * @throws {UnknownRunnerError} A station's runner or rerun runner is not in the runner table.
  * @throws {RunInProgressError} The branch already has a run that has not ended.
@@ -74,12 +80,14 @@ type StationFailure = Omit<CarriedFailure, "station">;
  * @throws {UnknownInputError} An input has a value but the machine does not declare it.
  * @throws {UnknownStationError} The machine's `start` or a station's `next` names a station it does not define.
  * @throws {UnknownValidatorError} A station names a validator the machine does not define.
+ * @throws {UnknownVersionControlError} A CI validator of the machine names a module the version control table lacks.
  */
 export async function startRun(options: StartRunOptions): Promise<RunEnd> {
-  const { machine, branch, inputs, host, runners } = options;
+  const { machine, branch, inputs, host, runners, versionControls } = options;
   requireRunners(machine, runners);
   requireStations(machine);
   requireValidators(machine);
+  requireVersionControls(machine, versionControls);
   requireInputs(machine, inputs);
   const earlier = await host.loadSnapshot(branch);
   if (earlier !== undefined && earlier.status !== "ended") throw new RunInProgressError(branch);
@@ -100,7 +108,7 @@ export async function startRun(options: StartRunOptions): Promise<RunEnd> {
     head: await host.headCommit(branch),
     session: undefined,
   };
-  return runStation(run, machine.start, { host, runners });
+  return runStation(run, machine.start, { host, runners, versionControls });
 }
 
 /**
@@ -109,23 +117,26 @@ export async function startRun(options: StartRunOptions): Promise<RunEnd> {
  * validator halt follows its fail transition (ADR-0020). Saves a snapshot and
  * sends a progress update at every transition.
  *
- * @param options The branch, the answer, the host and runner table.
+ * @param options The branch, the answer, the host, runner table and version control table.
  * @returns Where the run stopped, and the question if it halted.
  * @throws {NoHaltedRunError} The branch has no run, or its run is not waiting for an answer.
  * @throws {HeadMovedError} The branch's head commit differs from the snapshot's.
  * @throws {UnknownRunnerError} A station's runner or rerun runner is not in the runner table.
+ * @throws {UnknownVersionControlError} A CI validator of the machine names a module the version control table lacks.
  */
 export async function answerRun(options: AnswerRunOptions): Promise<RunEnd> {
-  const { branch, answer, host, runners } = options;
+  const { branch, answer, host, runners, versionControls } = options;
+  const wiring: Wiring = { host, runners, versionControls };
   const run = await host.loadSnapshot(branch);
   if (run?.status !== "halted" || run.session === undefined) throw new NoHaltedRunError(branch);
   const head = await host.headCommit(branch);
   if (head !== run.head) throw new HeadMovedError(branch, run.head, head);
   requireRunners(run.machine, runners);
+  requireVersionControls(run.machine, versionControls);
   const answered = withAnswer(run, answer);
-  if (run.haltedOn.length === 0) return resumeStation(answered, run.session, answer, { host, runners });
+  if (run.haltedOn.length === 0) return resumeStation(answered, run.session, answer, wiring);
   const failure: StationFailure = { reason: undefined, validators: run.haltedOn, answer };
-  return sendBack({ ...answered, haltedOn: [] }, failure, run.session, { host, runners });
+  return sendBack({ ...answered, haltedOn: [] }, failure, run.session, wiring);
 }
 
 /** The halted snapshot with the answer stored under the station that asked, and its question cleared. */
@@ -152,7 +163,7 @@ async function resumeStation(run: RunSnapshot, session: SessionRef, message: str
       prompt: message,
       model: session.model,
       allow: stationNamed(resumed.machine, name).allow ?? [],
-      commands: commandsFor(resumed),
+      commands: commandsFor(resumed, briefsFor(resumed, wiring)),
     });
   } catch (error) {
     const question = `Station "${name}" could not resume session "${session.id}": ${messageOf(error)}`;
@@ -178,11 +189,12 @@ async function runStation(run: RunSnapshot, name: string, wiring: Wiring): Promi
   await record(entered, wiring.host);
   let report: StationReport;
   try {
+    const briefs = briefsFor(entered, wiring);
     report = await runnerNamed(runner, wiring).run({
-      prompt: stationPrompt(entered),
+      prompt: stationPrompt(entered, briefs),
       model,
       allow: station.allow ?? [],
-      commands: commandsFor(entered),
+      commands: commandsFor(entered, briefs),
     });
   } catch (error) {
     const question = `Station "${name}" could not start on runner "${runner}": ${messageOf(error)}`;
@@ -208,10 +220,10 @@ async function follow(run: RunSnapshot, report: StationReport, session: SessionR
 
 /** Judge the current station's pass, and take the run where its validators send it. */
 async function validate(run: RunSnapshot, session: SessionRef, wiring: Wiring): Promise<RunEnd> {
-  const { host } = wiring;
+  const { host, versionControls } = wiring;
   let failures: readonly ValidatorFailure[];
   try {
-    failures = await runValidators({ machine: run.machine, station: run.current, branch: run.branch, host });
+    failures = await runValidators({ machine: run.machine, station: run.current, host, versionControls });
   } catch (error) {
     const question = `Station "${run.current}" passed, but its validators could not run: ${messageOf(error)}`;
     return end(run, "halt", question, host);
@@ -256,16 +268,15 @@ function validatorQuestion(station: string, failures: readonly ValidatorFailure[
   return `Station "${station}" passed, but these validators failed: ${failed}. How should this be fixed?`;
 }
 
+/** What judges the current station, as its session is told before it works. */
+function briefsFor(run: RunSnapshot, { host, versionControls }: Wiring): readonly ValidatorBrief[] {
+  return validatorBriefs({ machine: run.machine, station: run.current, host, versionControls });
+}
+
 /** The shell commands the current station's session must be able to run (ADR-0009). */
-function commandsFor(run: RunSnapshot): string[] {
-  const own = validatorsOf(run.machine, run.current).flatMap(({ definition }) =>
-    "command" in definition ? [definition.command] : [],
-  );
-  const carried = (run.carried?.validators ?? []).flatMap((failure) => {
-    if (failure.kind === "command") return [failure.command];
-    return failure.kind === "ci" ? failure.runIds.map(logCommand) : [];
-  });
-  return [...new Set([...own, ...carried])];
+function commandsFor(run: RunSnapshot, briefs: readonly ValidatorBrief[]): string[] {
+  const carried = run.carried?.validators ?? [];
+  return [...new Set([...briefs, ...carried].flatMap(({ commands }) => commands))];
 }
 
 /** The snapshot with a station current, running and counted as one more visit. */
