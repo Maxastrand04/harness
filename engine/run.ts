@@ -1,9 +1,10 @@
-import type { Host } from "../host/host.ts";
+import { randomUUID } from "node:crypto";
+import type { Host, HostProcess } from "../host/host.ts";
 import type { Runner, RunnerTable, StationReport } from "../runner/runner.ts";
 import type { VersionControlTable } from "../vc/vc.ts";
-import { HeadMovedError } from "./errors/head-moved.ts";
 import { MissingInputError } from "./errors/missing-input.ts";
 import { NoHaltedRunError } from "./errors/no-halted-run.ts";
+import { NoUnfinishedRunError } from "./errors/no-unfinished-run.ts";
 import { RunInProgressError } from "./errors/run-in-progress.ts";
 import { UnknownInputError } from "./errors/unknown-input.ts";
 import { UnknownRunnerError } from "./errors/unknown-runner.ts";
@@ -64,13 +65,18 @@ export interface ActiveRun {
  * right now (ADR-0024). A host creates one when it loads and keeps it.
  */
 export class Engine {
+  private readonly host: Host;
+  private readonly liveRuns = new Map<string, LiveRun>();
+  private readonly answeringIds = new Set<string>();
+  private startingId: string | undefined = undefined;
+
   /**
    * Build the engine for a host. Call it once, when the host loads.
    *
    * @param host The host every run saves, reports progress and starts processes through.
    */
   constructor(host: Host) {
-    throw new Error("not implemented");
+    this.host = host;
   }
 
   /**
@@ -89,7 +95,42 @@ export class Engine {
    * @throws {UnknownVersionControlError} A CI validator of the machine names a module the version control table lacks.
    */
   async start(request: StartRequest): Promise<ActiveRun> {
-    throw new Error("not implemented");
+    const { machine, inputs, runners, versionControls } = request;
+    requireRunners(machine, runners);
+    requireStations(machine);
+    requireValidators(machine);
+    requireVersionControls(machine, versionControls);
+    requireInputs(machine, inputs);
+
+    if (this.startingId !== undefined) throw new RunInProgressError(this.startingId);
+    const active = this.liveRuns.keys().next().value;
+    if (active !== undefined) throw new RunInProgressError(active);
+
+    const id = randomUUID();
+    this.startingId = id;
+    try {
+      const earlier = await this.host.loadUnfinished();
+      if (earlier !== undefined) throw new RunInProgressError(earlier.id);
+
+      const initial: RunSnapshot = {
+        id,
+        machine: structuredClone(machine),
+        inputs: { ...inputs },
+        status: "running",
+        current: machine.start,
+        stations: Object.fromEntries(Object.keys(machine.stations).map((name) => [name, "pending"])),
+        visits: {},
+        carried: undefined,
+        haltedOn: [],
+        answers: {},
+        question: undefined,
+        outcome: undefined,
+        session: undefined,
+      };
+      return await this.launchStation(initial, machine.start, runners, versionControls);
+    } finally {
+      if (this.startingId === id) this.startingId = undefined;
+    }
   }
 
   /**
@@ -104,7 +145,36 @@ export class Engine {
    * @throws {UnknownVersionControlError} A CI validator of the machine names a module the version control table lacks.
    */
   async answer(request: AnswerRequest): Promise<ActiveRun> {
-    throw new Error("not implemented");
+    const { id, answer, runners, versionControls } = request;
+    if (this.answeringIds.has(id) || this.liveRuns.has(id)) throw new NoHaltedRunError(id);
+
+    this.answeringIds.add(id);
+    try {
+      const run = await this.host.loadSnapshot(id);
+      if (run?.status !== "halted" || run.session === undefined) throw new NoHaltedRunError(id);
+      requireRunners(run.machine, runners);
+      requireVersionControls(run.machine, versionControls);
+
+      const answered = withAnswer(run, answer);
+      if (run.haltedOn.length === 0) {
+        return await this.launchResume(answered, run.session, answer, runners, versionControls);
+      }
+      const failure: StationFailure = { reason: undefined, validators: run.haltedOn, answer };
+      const cleared: RunSnapshot = { ...answered, haltedOn: [] };
+      const carried: CarriedFailure = { station: cleared.current, ...failure };
+      const failed: RunSnapshot = { ...cleared, carried, stations: { ...cleared.stations, [cleared.current]: "fail" } };
+      const next = stationNamed(cleared.machine, cleared.current).next.fail;
+      if (next === RESUME || (next === undefined && carried.validators.length > 0)) {
+        return await this.launchResume(failed, run.session, failureBlock(carried), runners, versionControls);
+      }
+      if (next === undefined) {
+        const result = await end(failed, "fail", undefined, this.host);
+        return { id, finished: Promise.resolve(result) };
+      }
+      return await this.launchStation(failed, next, runners, versionControls);
+    } finally {
+      this.answeringIds.delete(id);
+    }
   }
 
   /**
@@ -117,7 +187,101 @@ export class Engine {
    * @throws {NoUnfinishedRunError} No run has this id, or it has already ended.
    */
   async end(id: string): Promise<void> {
-    throw new Error("not implemented");
+    const live = this.liveRuns.get(id);
+    if (live !== undefined) {
+      if (live.stopped) throw new NoUnfinishedRunError(id);
+      live.stopped = true;
+      for (const wake of [...live.stopWaiters]) wake();
+      const running = [...live.processes];
+      for (const proc of running) proc.stop();
+      await Promise.allSettled(running.map((proc) => proc.exited));
+      const stopped = stoppedSnapshot(live.current);
+      await record(stopped, this.host);
+      this.liveRuns.delete(id);
+      live.resolveFinished({ outcome: "stopped", station: stopped.current, question: undefined });
+      return;
+    }
+
+    const snapshot = await this.host.loadSnapshot(id);
+    if (snapshot === undefined || snapshot.status === "ended") throw new NoUnfinishedRunError(id);
+    await record(stoppedSnapshot(snapshot), this.host);
+  }
+
+  private async launchStation(
+    run: RunSnapshot,
+    name: string,
+    runners: RunnerTable,
+    versionControls: VersionControlTable,
+  ): Promise<ActiveRun> {
+    if (atVisitLimit(run, name)) {
+      const result = await endAtVisitLimit(run, name, this.host);
+      return { id: run.id, finished: Promise.resolve(result) };
+    }
+    const rerun = run.stations[name] === "fail";
+    const entered = enter(run, name, undefined);
+    const { live, finished } = this.createLiveRun(entered);
+    await record(entered, this.host);
+    if (!live.stopped) {
+      const wiring = this.wiringFor(live, runners, versionControls);
+      void this.drive(live, () => executeStation(entered, rerun, wiring));
+    }
+    return { id: run.id, finished };
+  }
+
+  private async launchResume(
+    run: RunSnapshot,
+    session: SessionRef,
+    message: string,
+    runners: RunnerTable,
+    versionControls: VersionControlTable,
+  ): Promise<ActiveRun> {
+    const name = run.current;
+    if (atVisitLimit(run, name)) {
+      const result = await endAtVisitLimit(run, name, this.host);
+      return { id: run.id, finished: Promise.resolve(result) };
+    }
+    const resumed = enter(run, name, session);
+    const { live, finished } = this.createLiveRun(resumed);
+    await record(resumed, this.host);
+    if (!live.stopped) {
+      const wiring = this.wiringFor(live, runners, versionControls);
+      void this.drive(live, () => executeResume(resumed, session, message, wiring));
+    }
+    return { id: run.id, finished };
+  }
+
+  private createLiveRun(initial: RunSnapshot): { live: LiveRun; finished: Promise<RunEnd> } {
+    let resolveFinished = (_end: RunEnd): void => {};
+    const finished = new Promise<RunEnd>((resolve) => {
+      resolveFinished = resolve;
+    });
+    const live: LiveRun = {
+      id: initial.id,
+      current: initial,
+      stopped: false,
+      processes: new Set(),
+      stopWaiters: new Set(),
+      resolveFinished,
+    };
+    this.liveRuns.set(initial.id, live);
+    return { live, finished };
+  }
+
+  private wiringFor(live: LiveRun, runners: RunnerTable, versionControls: VersionControlTable): Wiring {
+    return {
+      host: scopedHost(this.host, live),
+      rawHost: this.host,
+      runners,
+      versionControls,
+      live,
+    };
+  }
+
+  private async drive(live: LiveRun, step: () => Promise<RunEnd | undefined>): Promise<void> {
+    const result = await step();
+    if (live.stopped || result === undefined) return;
+    this.liveRuns.delete(live.id);
+    live.resolveFinished(result);
   }
 }
 
@@ -151,11 +315,23 @@ export interface AnswerRunOptions {
   readonly versionControls: VersionControlTable;
 }
 
+/** Live state of a run while one of its stations or validators is working. */
+interface LiveRun {
+  readonly id: string;
+  current: RunSnapshot;
+  stopped: boolean;
+  readonly processes: Set<HostProcess>;
+  readonly stopWaiters: Set<() => void>;
+  readonly resolveFinished: (end: RunEnd) => void;
+}
+
 /** The host, runner table and version control table a run is driven through. */
 interface Wiring {
   readonly host: Host;
+  readonly rawHost: Host;
   readonly runners: RunnerTable;
   readonly versionControls: VersionControlTable;
+  readonly live: LiveRun | undefined;
 }
 
 /** What went wrong in the current station, before it is carried on under the station's name. */
@@ -188,7 +364,7 @@ export async function startRun(options: StartRunOptions): Promise<RunEnd> {
   if (earlier !== undefined && earlier.status !== "ended") throw new RunInProgressError(branch);
 
   const run: RunSnapshot = {
-    branch,
+    id: branch,
     machine: structuredClone(machine),
     inputs: { ...inputs },
     status: "running",
@@ -200,10 +376,16 @@ export async function startRun(options: StartRunOptions): Promise<RunEnd> {
     answers: {},
     question: undefined,
     outcome: undefined,
-    head: await host.headCommit(branch),
     session: undefined,
   };
-  return runStation(run, machine.start, { host, runners, versionControls });
+  const result = await runStation(run, machine.start, {
+    host,
+    rawHost: host,
+    runners,
+    versionControls,
+    live: undefined,
+  });
+  return result!;
 }
 
 /**
@@ -222,17 +404,78 @@ export async function startRun(options: StartRunOptions): Promise<RunEnd> {
  */
 export async function answerRun(options: AnswerRunOptions): Promise<RunEnd> {
   const { branch, answer, host, runners, versionControls } = options;
-  const wiring: Wiring = { host, runners, versionControls };
+  const wiring: Wiring = { host, rawHost: host, runners, versionControls, live: undefined };
   const run = await host.loadSnapshot(branch);
   if (run?.status !== "halted" || run.session === undefined) throw new NoHaltedRunError(branch);
-  const head = await host.headCommit(branch);
-  if (head !== run.head) throw new HeadMovedError(branch, run.head, head);
   requireRunners(run.machine, runners);
   requireVersionControls(run.machine, versionControls);
   const answered = withAnswer(run, answer);
-  if (run.haltedOn.length === 0) return resumeStation(answered, run.session, answer, wiring);
+  if (run.haltedOn.length === 0) return (await resumeStation(answered, run.session, answer, wiring))!;
   const failure: StationFailure = { reason: undefined, validators: run.haltedOn, answer };
-  return sendBack({ ...answered, haltedOn: [] }, failure, run.session, wiring);
+  return (await sendBack({ ...answered, haltedOn: [] }, failure, run.session, wiring))!;
+}
+
+/** A host view that tracks one run's processes and stops spawning once the run is stopped. */
+function scopedHost(host: Host, live: LiveRun): Host {
+  return {
+    saveSnapshot: (snapshot) => host.saveSnapshot(snapshot),
+    loadSnapshot: (id) => host.loadSnapshot(id),
+    loadUnfinished: () => host.loadUnfinished(),
+    sendProgress: (snapshot) => host.sendProgress(snapshot),
+    readTextFile: (path) => host.readTextFile(path),
+    environmentVariable: (name) => host.environmentVariable(name),
+    homeFolder: () => host.homeFolder(),
+    startProcess(command, args) {
+      if (live.stopped) {
+        return {
+          output: (async function* () {})(),
+          exited: Promise.resolve(143),
+          stop() {},
+        };
+      }
+      const proc = host.startProcess(command, args);
+      live.processes.add(proc);
+      void proc.exited.finally(() => {
+        live.processes.delete(proc);
+      });
+      return proc;
+    },
+    wait(milliseconds) {
+      if (live.stopped) return Promise.resolve();
+      return new Promise<void>((resolve, reject) => {
+        const onStop = (): void => {
+          live.stopWaiters.delete(onStop);
+          resolve();
+        };
+        live.stopWaiters.add(onStop);
+        host.wait(milliseconds).then(
+          () => {
+            live.stopWaiters.delete(onStop);
+            resolve();
+          },
+          (error) => {
+            live.stopWaiters.delete(onStop);
+            reject(error);
+          },
+        );
+      });
+    },
+  };
+}
+
+/** The snapshot marked as stopped by the user, preserving a station that had already halted. */
+function stoppedSnapshot(snapshot: RunSnapshot): RunSnapshot {
+  const stations =
+    snapshot.stations[snapshot.current] === "running"
+      ? { ...snapshot.stations, [snapshot.current]: "stopped" as const }
+      : snapshot.stations;
+  return {
+    ...snapshot,
+    status: "ended",
+    stations,
+    outcome: "stopped",
+    question: undefined,
+  };
 }
 
 /** The halted snapshot with the answer stored under the station that asked, and its question cleared. */
@@ -246,12 +489,29 @@ function withAnswer(run: RunSnapshot, answer: string): RunSnapshot {
 }
 
 /** Re-enter the current station in its runner session with a message, and drive the run on from there. */
-async function resumeStation(run: RunSnapshot, session: SessionRef, message: string, wiring: Wiring): Promise<RunEnd> {
+async function resumeStation(
+  run: RunSnapshot,
+  session: SessionRef,
+  message: string,
+  wiring: Wiring,
+): Promise<RunEnd | undefined> {
+  if (wiring.live?.stopped) return undefined;
   const name = run.current;
-  if (atVisitLimit(run, name)) return endAtVisitLimit(run, name, wiring.host);
+  if (atVisitLimit(run, name)) return endAtVisitLimit(run, name, wiring.rawHost, wiring.live);
 
   const resumed = enter(run, name, session);
-  await record(resumed, wiring.host);
+  if (!(await recordLive(resumed, wiring))) return undefined;
+  return executeResume(resumed, session, message, wiring);
+}
+
+/** Run the already-recorded resumed station session, and drive the run on from there. */
+async function executeResume(
+  resumed: RunSnapshot,
+  session: SessionRef,
+  message: string,
+  wiring: Wiring,
+): Promise<RunEnd | undefined> {
+  const name = resumed.current;
   let report: StationReport;
   try {
     report = await runnerNamed(session.runner, wiring).resume({
@@ -262,27 +522,36 @@ async function resumeStation(run: RunSnapshot, session: SessionRef, message: str
       commands: commandsFor(resumed, briefsFor(resumed, wiring)),
     });
   } catch (error) {
+    if (wiring.live?.stopped) return undefined;
     const question = `Station "${name}" could not resume session "${session.id}": ${messageOf(error)}`;
-    return end(resumed, "halt", question, wiring.host);
+    return end(resumed, "halt", question, wiring.rawHost, wiring.live);
   }
+  if (wiring.live?.stopped) return undefined;
   if (report.sessionId !== session.id) {
     const question = `Station "${name}" asked to resume session "${session.id}" but the runner reported "${report.sessionId}"`;
-    return end(resumed, "halt", question, wiring.host);
+    return end(resumed, "halt", question, wiring.rawHost, wiring.live);
   }
   return follow(resumed, report, session, wiring);
 }
 
 /** Enter a station in a new runner session, and drive the run on from there. */
-async function runStation(run: RunSnapshot, name: string, wiring: Wiring): Promise<RunEnd> {
-  if (atVisitLimit(run, name)) return endAtVisitLimit(run, name, wiring.host);
+async function runStation(run: RunSnapshot, name: string, wiring: Wiring): Promise<RunEnd | undefined> {
+  if (wiring.live?.stopped) return undefined;
+  if (atVisitLimit(run, name)) return endAtVisitLimit(run, name, wiring.rawHost, wiring.live);
 
-  const station = stationNamed(run.machine, name);
   const rerun = run.stations[name] === "fail";
+  const entered = enter(run, name, undefined);
+  if (!(await recordLive(entered, wiring))) return undefined;
+  return executeStation(entered, rerun, wiring);
+}
+
+/** Run the already-recorded station in a new runner session, and drive the run on from there. */
+async function executeStation(entered: RunSnapshot, rerun: boolean, wiring: Wiring): Promise<RunEnd | undefined> {
+  const name = entered.current;
+  const station = stationNamed(entered.machine, name);
   const runner = (rerun ? station.rerunRunner : undefined) ?? station.runner;
   const model = (rerun ? station.rerunModel : undefined) ?? station.model;
 
-  const entered = enter(run, name, undefined);
-  await record(entered, wiring.host);
   let report: StationReport;
   try {
     const briefs = briefsFor(entered, wiring);
@@ -293,21 +562,28 @@ async function runStation(run: RunSnapshot, name: string, wiring: Wiring): Promi
       commands: commandsFor(entered, briefs),
     });
   } catch (error) {
+    if (wiring.live?.stopped) return undefined;
     const question = `Station "${name}" could not start on runner "${runner}": ${messageOf(error)}`;
-    return end(entered, "halt", question, wiring.host);
+    return end(entered, "halt", question, wiring.rawHost, wiring.live);
   }
+  if (wiring.live?.stopped) return undefined;
   return follow(entered, report, { id: report.sessionId, runner, model }, wiring);
 }
 
 /** Take the current station's report to the next station, a halt, or the end of the run. */
-async function follow(run: RunSnapshot, report: StationReport, session: SessionRef, wiring: Wiring): Promise<RunEnd> {
+async function follow(
+  run: RunSnapshot,
+  report: StationReport,
+  session: SessionRef,
+  wiring: Wiring,
+): Promise<RunEnd | undefined> {
+  if (wiring.live?.stopped) return undefined;
   const reported: RunSnapshot = {
     ...run,
     session,
-    head: await wiring.host.headCommit(run.branch),
     stations: { ...run.stations, [run.current]: report.result },
   };
-  if (report.result === "halt") return halt(reported, report.question ?? report.reason, wiring.host);
+  if (report.result === "halt") return halt(reported, report.question ?? report.reason, wiring.rawHost, wiring.live);
   if (report.result === "fail") {
     return sendBack(reported, { reason: report.reason, validators: [], answer: undefined }, session, wiring);
   }
@@ -315,31 +591,42 @@ async function follow(run: RunSnapshot, report: StationReport, session: SessionR
 }
 
 /** Judge the current station's pass, and take the run where its validators send it. */
-async function validate(run: RunSnapshot, session: SessionRef, wiring: Wiring): Promise<RunEnd> {
-  const { host, versionControls } = wiring;
+async function validate(run: RunSnapshot, session: SessionRef, wiring: Wiring): Promise<RunEnd | undefined> {
+  if (wiring.live?.stopped) return undefined;
+  const { host, rawHost, versionControls, live } = wiring;
   let failures: readonly ValidatorFailure[];
   try {
     failures = await runValidators({ machine: run.machine, station: run.current, host, versionControls });
   } catch (error) {
+    if (live?.stopped) return undefined;
     const question = `Station "${run.current}" passed, but its validators could not run: ${messageOf(error)}`;
-    return end(run, "halt", question, host);
+    return end(run, "halt", question, rawHost, live);
   }
+  if (live?.stopped) return undefined;
   const station = stationNamed(run.machine, run.current);
   if (failures.length === 0) {
     const next = station.next.pass;
-    if (next === undefined) return end(run, "pass", undefined, host);
+    if (next === undefined) return end(run, "pass", undefined, rawHost, live);
     return runStation({ ...run, carried: undefined }, next, wiring);
   }
   if (station.onValidatorFail === "halt") {
     const stations = { ...run.stations, [run.current]: "halt" as const };
-    return halt({ ...run, stations, haltedOn: failures }, validatorQuestion(run.current, failures), host);
+    return halt({ ...run, stations, haltedOn: failures }, validatorQuestion(run.current, failures), rawHost, live);
   }
   return sendBack(run, { reason: undefined, validators: failures, answer: undefined }, session, wiring);
 }
 
 /** Stop in the current station until the user answers. */
-async function halt(run: RunSnapshot, question: string, host: Host): Promise<RunEnd> {
-  await record({ ...run, status: "halted", question }, host);
+async function halt(
+  run: RunSnapshot,
+  question: string,
+  host: Host,
+  live: LiveRun | undefined,
+): Promise<RunEnd | undefined> {
+  if (live?.stopped) return undefined;
+  const halted: RunSnapshot = { ...run, status: "halted", question };
+  if (live !== undefined) live.current = halted;
+  await record(halted, host);
   return { outcome: "halt", station: run.current, question };
 }
 
@@ -348,14 +635,20 @@ async function halt(run: RunSnapshot, question: string, host: Host): Promise<Run
  * Failed validators with no transition go back into the same session. A station
  * that reported fail itself with no transition ends the run.
  */
-function sendBack(run: RunSnapshot, failure: StationFailure, session: SessionRef, wiring: Wiring): Promise<RunEnd> {
+function sendBack(
+  run: RunSnapshot,
+  failure: StationFailure,
+  session: SessionRef,
+  wiring: Wiring,
+): Promise<RunEnd | undefined> {
+  if (wiring.live?.stopped) return Promise.resolve(undefined);
   const carried: CarriedFailure = { station: run.current, ...failure };
   const failed: RunSnapshot = { ...run, carried, stations: { ...run.stations, [run.current]: "fail" } };
   const next = stationNamed(run.machine, run.current).next.fail;
   if (next === RESUME || (next === undefined && carried.validators.length > 0)) {
     return resumeStation(failed, session, failureBlock(carried), wiring);
   }
-  if (next === undefined) return end(failed, "fail", undefined, wiring.host);
+  if (next === undefined) return end(failed, "fail", undefined, wiring.rawHost, wiring.live);
   return runStation(failed, next, wiring);
 }
 
@@ -395,17 +688,39 @@ function atVisitLimit(run: RunSnapshot, name: string): boolean {
   return (run.visits[name] ?? 0) >= visitLimit(run.machine, name);
 }
 
-function endAtVisitLimit(run: RunSnapshot, name: string, host: Host): Promise<RunEnd> {
+function endAtVisitLimit(
+  run: RunSnapshot,
+  name: string,
+  host: Host,
+  live: LiveRun | undefined = undefined,
+): Promise<RunEnd> {
   const stopped: RunSnapshot = { ...run, current: name, session: undefined };
   const question = `Station "${name}" reached its visit limit of ${visitLimit(run.machine, name)}`;
-  return end(stopped, "halt", question, host);
+  return end(stopped, "halt", question, host, live);
 }
 
 /** End the run in its current station. It takes no further answer. */
-async function end(run: RunSnapshot, outcome: Outcome, question: string | undefined, host: Host): Promise<RunEnd> {
+async function end(
+  run: RunSnapshot,
+  outcome: Outcome,
+  question: string | undefined,
+  host: Host,
+  live: LiveRun | undefined = undefined,
+): Promise<RunEnd> {
   const stations = { ...run.stations, [run.current]: outcome };
-  await record({ ...run, status: "ended", stations, outcome, question }, host);
+  const ended: RunSnapshot = { ...run, status: "ended", stations, outcome, question };
+  if (live?.stopped) return { outcome: "stopped", station: run.current, question: undefined };
+  if (live !== undefined) live.current = ended;
+  await record(ended, host);
   return { outcome, station: run.current, question };
+}
+
+/** Record a transition for a live run, unless the user already stopped it. */
+async function recordLive(run: RunSnapshot, wiring: Wiring): Promise<boolean> {
+  if (wiring.live?.stopped) return false;
+  if (wiring.live !== undefined) wiring.live.current = run;
+  await record(run, wiring.rawHost);
+  return !wiring.live?.stopped;
 }
 
 /**
