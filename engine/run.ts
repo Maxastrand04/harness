@@ -13,18 +13,112 @@ import { messageOf } from "./message.ts";
 import { RESUME, stationNamed } from "./machine.ts";
 import type { Outcome, StateMachine } from "./machine.ts";
 import { failureBlock, stationPrompt } from "./prompt.ts";
-import type { CarriedFailure, RunSnapshot, SessionRef } from "./snapshot.ts";
+import type { CarriedFailure, RunOutcome, RunSnapshot, SessionRef } from "./snapshot.ts";
 import { requireVersionControls, runValidators, validatorBriefs } from "./validator.ts";
 import type { ValidatorBrief, ValidatorFailure } from "./validator.ts";
 
-/** Where a run stopped moving, as `startRun` and `answerRun` report it. */
+/** Where a run stopped moving, as the engine reports it. */
 export interface RunEnd {
   /** How the run stopped. `halt` means it waits for an answer, or hit a visit limit. */
-  readonly outcome: Outcome;
+  readonly outcome: RunOutcome;
   /** The station the run stopped in. */
   readonly station: string;
   /** The question for the user, when `outcome` is `halt`. */
   readonly question: string | undefined;
+}
+
+/** What `Engine.start` needs to start a run. */
+export interface StartRequest {
+  /** The state machine to run. The snapshot keeps a copy of it. */
+  readonly machine: StateMachine;
+  /** Named values put into every station's prompt, such as the ticket number. */
+  readonly inputs: Readonly<Record<string, string>>;
+  /** Every runner a station may name. */
+  readonly runners: RunnerTable;
+  /** Every version control module a CI validator may name. */
+  readonly versionControls: VersionControlTable;
+}
+
+/** What `Engine.answer` needs to continue a halted run. */
+export interface AnswerRequest {
+  /** The id of the halted run. */
+  readonly id: string;
+  /** The user's answer to the halted station's question. */
+  readonly answer: string;
+  /** Every runner a station may name. */
+  readonly runners: RunnerTable;
+  /** Every version control module a CI validator may name. */
+  readonly versionControls: VersionControlTable;
+}
+
+/** A run on its way, as the engine hands it over while its stations still work. */
+export interface ActiveRun {
+  /** The run's id, which names it wherever it is stored, answered, ended or reported. */
+  readonly id: string;
+  /** Resolves once the run ends, halts or is stopped. */
+  readonly finished: Promise<RunEnd>;
+}
+
+/**
+ * Drives every run of one host, and knows which of them has a station working
+ * right now (ADR-0024). A host creates one when it loads and keeps it.
+ */
+export class Engine {
+  /**
+   * Build the engine for a host. Call it once, when the host loads.
+   *
+   * @param host The host every run saves, reports progress and starts processes through.
+   */
+  constructor(host: Host) {
+    throw new Error("not implemented");
+  }
+
+  /**
+   * Start a run of a state machine in the host's project folder. Call it for
+   * every new run. Saves the run's first snapshot, then drives the run on in
+   * the background, saving and sending progress at every transition.
+   *
+   * @param request The machine, its inputs, the runner table and the version control table.
+   * @returns The run's id and a promise of where the run stops, while its first station still works.
+   * @throws {UnknownRunnerError} A station's runner or rerun runner is not in the runner table.
+   * @throws {RunInProgressError} The project folder has a run that has not ended. It holds that run's id.
+   * @throws {MissingInputError} A required input the machine declares has no value.
+   * @throws {UnknownInputError} An input has a value but the machine does not declare it.
+   * @throws {UnknownStationError} The machine's `start` or a station's `next` names a station it does not define.
+   * @throws {UnknownValidatorError} A station names a validator the machine does not define.
+   * @throws {UnknownVersionControlError} A CI validator of the machine names a module the version control table lacks.
+   */
+  async start(request: StartRequest): Promise<ActiveRun> {
+    throw new Error("not implemented");
+  }
+
+  /**
+   * Give a halted run the user's answer. Call it once the user has answered the
+   * question the run halted with. Drives the run on in the background, saving
+   * and sending progress at every transition.
+   *
+   * @param request The run's id, the answer, the runner table and the version control table.
+   * @returns The run's id and a promise of where the run stops next, while its station works again.
+   * @throws {NoHaltedRunError} No run has this id, or it is not waiting for an answer.
+   * @throws {UnknownRunnerError} A station's runner or rerun runner is not in the runner table.
+   * @throws {UnknownVersionControlError} A CI validator of the machine names a module the version control table lacks.
+   */
+  async answer(request: AnswerRequest): Promise<ActiveRun> {
+    throw new Error("not implemented");
+  }
+
+  /**
+   * End a run the user no longer wants, whether it is running or halted. Stops
+   * every process the run has going, and saves the run as stopped, so a new one
+   * can start in the project folder.
+   *
+   * @param id The id of the run to end.
+   * @returns Resolves once the run's processes have exited and the run is saved as stopped.
+   * @throws {NoUnfinishedRunError} No run has this id, or it has already ended.
+   */
+  async end(id: string): Promise<void> {
+    throw new Error("not implemented");
+  }
 }
 
 /** What `startRun` needs to start a run. */
@@ -72,6 +166,7 @@ type StationFailure = Omit<CarriedFailure, "station">;
  * until it ends or halts. Saves a snapshot and sends a progress update at
  * every transition.
  *
+ * @deprecated `Engine.start` replaces it (ADR-0024). Remove it once its tests call the engine.
  * @param options The machine, branch, inputs, host, runner table and version control table.
  * @returns Where the run stopped, and the question if it halted.
  * @throws {UnknownRunnerError} A station's runner or rerun runner is not in the runner table.
@@ -117,6 +212,7 @@ export async function startRun(options: StartRunOptions): Promise<RunEnd> {
  * validator halt follows its fail transition (ADR-0020). Saves a snapshot and
  * sends a progress update at every transition.
  *
+ * @deprecated `Engine.answer` replaces it (ADR-0024). Remove it once its tests call the engine.
  * @param options The branch, the answer, the host, runner table and version control table.
  * @returns Where the run stopped, and the question if it halted.
  * @throws {NoHaltedRunError} The branch has no run, or its run is not waiting for an answer.

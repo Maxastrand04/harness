@@ -32,12 +32,12 @@ export interface HostProcess {
 }
 
 /**
- * The program the engine runs inside (ADR-0006). The engine reaches storage,
- * head commits, progress display and processes only through this.
+ * The program the engine runs inside, for one project folder (ADR-0006). The
+ * engine reaches storage, progress display and processes only through this.
  */
 export interface Host {
   /**
-   * Store a run's snapshot under its branch, replacing any earlier one. The
+   * Store a run's snapshot under its id, replacing that run's earlier one. The
    * engine calls it at every transition.
    *
    * @param snapshot The run's full snapshot.
@@ -46,21 +46,21 @@ export interface Host {
   saveSnapshot(snapshot: RunSnapshot): Promise<void>;
 
   /**
-   * Read back the snapshot last stored for a branch.
+   * Read back the snapshot last stored for a run. The engine calls it before it
+   * answers or ends one.
    *
-   * @param branch The branch the run works on.
-   * @returns The snapshot, or `undefined` when the branch has none.
+   * @param id The run's id.
+   * @returns The snapshot, or `undefined` when no run has this id.
    */
-  loadSnapshot(branch: string): Promise<RunSnapshot | undefined>;
+  loadSnapshot(id: string): Promise<RunSnapshot | undefined>;
 
   /**
-   * Read a branch's newest commit. The engine compares it with the snapshot's
-   * `head` before continuing a run.
+   * Find the project folder's run that has not ended, whether it is running or
+   * halted. The engine calls it before it starts a new one.
    *
-   * @param branch The branch to read.
-   * @returns The head commit's hash.
+   * @returns That run's latest snapshot, or `undefined` when the folder has none.
    */
-  headCommit(branch: string): Promise<string>;
+  loadUnfinished(): Promise<RunSnapshot | undefined>;
 
   /**
    * Show the user where a run stands, such as in the mod's pane.

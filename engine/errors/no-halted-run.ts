@@ -1,16 +1,16 @@
-/** The branch has no run waiting for an answer. */
+/** No run with this id is waiting for an answer. */
 export class NoHaltedRunError extends Error {
-  /** The branch with no halted run. */
-  readonly branch: string;
+  /** The id that names no halted run. */
+  readonly id: string;
 
   /**
-   * Build the error for a branch with nothing to answer.
+   * Build the error for a run id with nothing to answer.
    *
-   * @param branch The branch with no halted run.
+   * @param id The id that names no halted run.
    */
-  constructor(branch: string) {
-    super(`Branch "${branch}" has no run waiting for an answer`);
+  constructor(id: string) {
+    super(`No run "${id}" is waiting for an answer`);
     this.name = "NoHaltedRunError";
-    this.branch = branch;
+    this.id = id;
   }
 }

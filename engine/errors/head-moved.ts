@@ -1,4 +1,8 @@
-/** The branch's head commit moved since the run last saw it (ADR-0007). */
+/**
+ * The branch's head commit moved since the run last saw it.
+ *
+ * @deprecated A run no longer knows any commit (ADR-0007). Remove it with `answerRun`.
+ */
 export class HeadMovedError extends Error {
   /** The branch whose head moved. */
   readonly branch: string;
