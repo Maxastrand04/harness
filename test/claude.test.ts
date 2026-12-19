@@ -56,8 +56,8 @@ class FakeHost implements Host {
     return undefined;
   }
 
-  async headCommit(): Promise<string> {
-    return "c0";
+  async loadUnfinished(): Promise<RunSnapshot | undefined> {
+    return undefined;
   }
 
   async sendProgress(): Promise<void> {}

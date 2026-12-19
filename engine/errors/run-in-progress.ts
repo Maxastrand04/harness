@@ -1,16 +1,16 @@
-/** The branch already has a run that has not ended. */
+/** The project folder already has a run that has not ended. */
 export class RunInProgressError extends Error {
-  /** The branch whose run has not ended. */
-  readonly branch: string;
+  /** The id of the run that has not ended. */
+  readonly id: string;
 
   /**
-   * Build the error for a branch that is still running or halted.
+   * Build the error for a folder whose run is still running or halted.
    *
-   * @param branch The branch whose run has not ended.
+   * @param id The id of the run that has not ended.
    */
-  constructor(branch: string) {
-    super(`Branch "${branch}" already has a run that has not ended`);
+  constructor(id: string) {
+    super(`Run "${id}" in this project folder has not ended`);
     this.name = "RunInProgressError";
-    this.branch = branch;
+    this.id = id;
   }
 }

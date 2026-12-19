@@ -56,6 +56,10 @@ _Avoid_: Result, status
 An outcome where the run stops to ask the user something, either the station's own question, whose answer resumes the session that asked, or a **Validator halt**.
 _Avoid_: Escalation, pause
 
+**Stopped**:
+How a run ended when the user ended it, instead of a station's **Outcome** ending it.
+_Avoid_: Cancelled, killed, aborted
+
 **Validator halt**:
 A halt the engine makes, not the station: the station reported `pass`, a validator failed, and the station is set to ask the user first.
 _Avoid_: Failed halt, CI halt
@@ -81,6 +85,8 @@ _Avoid_: Retry count, max loops
 - A **Validator** is run by exactly one **Handler**, and a **Version control module** gives the **Handler** for its service's CI checks
 - A CI **Validator** names exactly one **Version control module**; a **Run** with no CI **Validator** uses none
 - A project folder has at most one **Run** that has not ended
+- A **Host** serves one project folder
+- A **Run** has one id, made when it starts, which names it wherever it is stored, answered, ended or reported
 - A **State machine** declares zero or more **Inputs**; a **Run** gets a value for every required one and for none the **State machine** does not declare
 - A **Run** reads one **Global config** and the **Repo config** of the repo it runs in
 

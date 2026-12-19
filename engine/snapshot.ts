@@ -1,14 +1,20 @@
 import type { Outcome, StateMachine } from "./machine.ts";
 import type { ValidatorFailure } from "./validator.ts";
 
-/** How far one station got in this run. `pending` means not yet entered. */
-export type StationState = "pending" | "running" | Outcome;
+/**
+ * How far one station got in this run. `pending` means not yet entered, and
+ * `stopped` means the user ended the run while the station was working.
+ */
+export type StationState = "pending" | "running" | "stopped" | Outcome;
 
 /**
  * Whether the run is moving, waiting for an answer, or over. A run ended by a
  * visit limit is `ended`, not `halted`, since no answer can continue it.
  */
 export type RunStatus = "running" | "halted" | "ended";
+
+/** How a run ended. `stopped` means the user ended it, so no station's outcome did. */
+export type RunOutcome = Outcome | "stopped";
 
 /** Why the run came back, as the station that gets the failure is told it. */
 export interface CarriedFailure {
@@ -28,8 +34,8 @@ export interface CarriedFailure {
  * one through the host at every transition (ADR-0007).
  */
 export interface RunSnapshot {
-  /** The branch the run works on, and the key its snapshot is stored under. */
-  readonly branch: string;
+  /** The run's id, made when it started, and the key its snapshot is stored under. */
+  readonly id: string;
   /** The machine as it was when the run started. Later config edits do not reach it. */
   readonly machine: StateMachine;
   /** The inputs the run started with, put into every station's prompt. */
@@ -50,10 +56,8 @@ export interface RunSnapshot {
   readonly answers: Readonly<Record<string, readonly string[]>>;
   /** The question waiting for an answer, while `status` is `halted` or the run ended in a halt. */
   readonly question: string | undefined;
-  /** The outcome the run ended with, once `status` is `ended`. */
-  readonly outcome: Outcome | undefined;
-  /** The branch's head commit as the engine last saw it. */
-  readonly head: string;
+  /** How the run ended, once `status` is `ended`. */
+  readonly outcome: RunOutcome | undefined;
   /** The runner session of the current station, once the runner has reported one. */
   readonly session: SessionRef | undefined;
 }

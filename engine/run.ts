@@ -1,99 +1,213 @@
 import type { Host } from "../host/host.ts";
 import type { Runner, RunnerTable, StationReport } from "../runner/runner.ts";
 import type { VersionControlTable } from "../vc/vc.ts";
-import { HeadMovedError } from "./errors/head-moved.ts";
 import { MissingInputError } from "./errors/missing-input.ts";
 import { NoHaltedRunError } from "./errors/no-halted-run.ts";
+import { NoUnfinishedRunError } from "./errors/no-unfinished-run.ts";
 import { RunInProgressError } from "./errors/run-in-progress.ts";
 import { UnknownInputError } from "./errors/unknown-input.ts";
 import { UnknownRunnerError } from "./errors/unknown-runner.ts";
 import { UnknownStationError } from "./errors/unknown-station.ts";
 import { UnknownValidatorError } from "./errors/unknown-validator.ts";
+import { LiveRun } from "./live.ts";
 import { messageOf } from "./message.ts";
 import { RESUME, stationNamed } from "./machine.ts";
 import type { Outcome, StateMachine } from "./machine.ts";
 import { failureBlock, stationPrompt } from "./prompt.ts";
-import type { CarriedFailure, RunSnapshot, SessionRef } from "./snapshot.ts";
+import type { CarriedFailure, RunOutcome, RunSnapshot, SessionRef } from "./snapshot.ts";
 import { requireVersionControls, runValidators, validatorBriefs } from "./validator.ts";
 import type { ValidatorBrief, ValidatorFailure } from "./validator.ts";
 
-/** Where a run stopped moving, as `startRun` and `answerRun` report it. */
+/** Where a run stopped moving, as the engine reports it. */
 export interface RunEnd {
   /** How the run stopped. `halt` means it waits for an answer, or hit a visit limit. */
-  readonly outcome: Outcome;
+  readonly outcome: RunOutcome;
   /** The station the run stopped in. */
   readonly station: string;
   /** The question for the user, when `outcome` is `halt`. */
   readonly question: string | undefined;
 }
 
-/** What `startRun` needs to start a run. */
-export interface StartRunOptions {
+/** What `Engine.start` needs to start a run. */
+export interface StartRequest {
   /** The state machine to run. The snapshot keeps a copy of it. */
   readonly machine: StateMachine;
-  /** The branch the run works on. Its snapshot is stored under this name. */
-  readonly branch: string;
   /** Named values put into every station's prompt, such as the ticket number. */
   readonly inputs: Readonly<Record<string, string>>;
-  /** The host the run saves, reads the head commit and reports progress through. */
-  readonly host: Host;
   /** Every runner a station may name. */
   readonly runners: RunnerTable;
   /** Every version control module a CI validator may name. */
   readonly versionControls: VersionControlTable;
 }
 
-/** What `answerRun` needs to continue a halted run. */
-export interface AnswerRunOptions {
-  /** The branch whose halted run to continue. */
-  readonly branch: string;
+/** What `Engine.answer` needs to continue a halted run. */
+export interface AnswerRequest {
+  /** The id of the halted run. */
+  readonly id: string;
   /** The user's answer to the halted station's question. */
   readonly answer: string;
-  /** The host the run was saved through. */
-  readonly host: Host;
   /** Every runner a station may name. */
   readonly runners: RunnerTable;
   /** Every version control module a CI validator may name. */
   readonly versionControls: VersionControlTable;
 }
 
-/** The host, runner table and version control table a run is driven through. */
-interface Wiring {
+/** A run on its way, as the engine hands it over while its stations still work. */
+export interface ActiveRun {
+  /** The run's id, which names it wherever it is stored, answered, ended or reported. */
+  readonly id: string;
+  /** Resolves once the run ends, halts or is stopped. Rejects when the host could not save a transition. */
+  readonly finished: Promise<RunEnd>;
+}
+
+/**
+ * Drives every run of one host, and knows which of them has a station working
+ * right now (ADR-0024). A host creates one when it loads and keeps it.
+ */
+export class Engine {
+  private readonly host: Host;
+  private readonly working = new Map<string, WorkingRun>();
+  /** Settles once the latest `start`, `answer` or `end` is done. */
+  private lastTurn: Promise<unknown> = Promise.resolve();
+
+  /**
+   * Build the engine for a host. Call it once, when the host loads.
+   *
+   * @param host The host every run saves, reports progress and starts processes through.
+   */
+  constructor(host: Host) {
+    this.host = host;
+  }
+
+  /**
+   * Start a run of a state machine in the host's project folder. Call it for
+   * every new run. Saves the run's first snapshot, then drives the run on in
+   * the background, saving and sending progress at every transition.
+   *
+   * @param request The machine, its inputs, the runner table and the version control table.
+   * @returns The run's id and a promise of where the run stops, while its first station still works.
+   * @throws {UnknownRunnerError} A station's runner or rerun runner is not in the runner table.
+   * @throws {RunInProgressError} The project folder has a run that has not ended. It holds that run's id.
+   * @throws {MissingInputError} A required input the machine declares has no value.
+   * @throws {UnknownInputError} An input has a value but the machine does not declare it.
+   * @throws {UnknownStationError} The machine's `start` or a station's `next` names a station it does not define.
+   * @throws {UnknownValidatorError} A station names a validator the machine does not define.
+   * @throws {UnknownVersionControlError} A CI validator of the machine names a module the version control table lacks.
+   */
+  async start(request: StartRequest): Promise<ActiveRun> {
+    requireStartable(request);
+    return this.inTurn(async () => {
+      const unfinished = await this.host.loadUnfinished();
+      if (unfinished !== undefined) throw new RunInProgressError(unfinished.id);
+      return this.launch(firstVisit(crypto.randomUUID(), request), request);
+    });
+  }
+
+  /**
+   * Give a halted run the user's answer. Call it once the user has answered the
+   * question the run halted with. Drives the run on in the background, saving
+   * and sending progress at every transition.
+   *
+   * @param request The run's id, the answer, the runner table and the version control table.
+   * @returns The run's id and a promise of where the run stops next, while its station works again.
+   * @throws {NoHaltedRunError} No run has this id, or it is not waiting for an answer.
+   * @throws {UnknownRunnerError} A station's runner or rerun runner is not in the runner table.
+   * @throws {UnknownVersionControlError} A CI validator of the machine names a module the version control table lacks.
+   */
+  async answer(request: AnswerRequest): Promise<ActiveRun> {
+    return this.inTurn(async () => {
+      if (this.working.has(request.id)) throw new NoHaltedRunError(request.id);
+      return this.launch(await visitAfterAnswer(request, this.host), request);
+    });
+  }
+
+  /**
+   * End a run the user no longer wants, whether it is running or halted. Stops
+   * every process the run has going, and saves the run as stopped, so a new one
+   * can start in the project folder.
+   *
+   * @param id The id of the run to end.
+   * @returns Resolves once the run's processes have exited and the run is saved as stopped.
+   * @throws {NoUnfinishedRunError} No run has this id, or it has already ended.
+   */
+  async end(id: string): Promise<void> {
+    return this.inTurn(async () => {
+      await this.working.get(id)?.stop();
+      const run = await this.host.loadSnapshot(id);
+      if (run === undefined || run.status === "ended") throw new NoUnfinishedRunError(id);
+      await record(stoppedSnapshot(run), this.host);
+    });
+  }
+
+  /** Let one `start`, `answer` or `end` through at a time, so each one sees the runs as the one before it left them. */
+  private inTurn<T>(work: () => Promise<T>): Promise<T> {
+    const turn = this.lastTurn.then(work);
+    this.lastTurn = turn.catch(() => {});
+    return turn;
+  }
+
+  /** Save the visit's first snapshot, then leave its station working in the background. */
+  private async launch(visit: Visit, { runners, versionControls }: Tables): Promise<ActiveRun> {
+    const { id } = visit.run;
+    const live = new LiveRun();
+    const wiring: Wiring = { host: live.viewOf(this.host), runners, versionControls, live };
+    if (atVisitLimit(visit)) return { id, finished: Promise.resolve(await endAtVisitLimit(visit, wiring)) };
+
+    const entered = enter(visit);
+    await record(entered, wiring.host);
+    const finished = work(entered, visit, wiring).finally(() => this.working.delete(id));
+    allowUnheard(finished);
+    this.working.set(id, {
+      async stop() {
+        await Promise.allSettled([live.stop(), finished]);
+      },
+    });
+    return { id, finished };
+  }
+}
+
+/** A run with a station working. */
+interface WorkingRun {
+  /** Stop the run where it is. Resolves once its processes have exited and it saves nothing more. */
+  stop(): Promise<void>;
+}
+
+/** Keep a rejection nobody waits for from ending the host's process. Whoever does wait still gets the error. */
+function allowUnheard(promise: Promise<unknown>): void {
+  promise.catch(() => {});
+}
+
+/** The runners and version control modules a run may use. */
+type Tables = Pick<StartRequest, "runners" | "versionControls">;
+
+/** What a run is driven through. */
+interface Wiring extends Tables {
   readonly host: Host;
-  readonly runners: RunnerTable;
-  readonly versionControls: VersionControlTable;
+  readonly live: LiveRun;
+}
+
+/** A station the run is about to enter. */
+interface Visit {
+  /** The run as it was before the visit. */
+  readonly run: RunSnapshot;
+  readonly station: string;
+  /** The session the visit continues, or `undefined` when it starts a new one. */
+  readonly resume: Resume | undefined;
+}
+
+/** An earlier runner session, and the message that continues it. */
+interface Resume {
+  readonly session: SessionRef;
+  readonly message: string;
 }
 
 /** What went wrong in the current station, before it is carried on under the station's name. */
 type StationFailure = Omit<CarriedFailure, "station">;
 
-/**
- * Start a run of a state machine on a branch, and drive it station by station
- * until it ends or halts. Saves a snapshot and sends a progress update at
- * every transition.
- *
- * @param options The machine, branch, inputs, host, runner table and version control table.
- * @returns Where the run stopped, and the question if it halted.
- * @throws {UnknownRunnerError} A station's runner or rerun runner is not in the runner table.
- * @throws {RunInProgressError} The branch already has a run that has not ended.
- * @throws {MissingInputError} A required input the machine declares has no value.
- * @throws {UnknownInputError} An input has a value but the machine does not declare it.
- * @throws {UnknownStationError} The machine's `start` or a station's `next` names a station it does not define.
- * @throws {UnknownValidatorError} A station names a validator the machine does not define.
- * @throws {UnknownVersionControlError} A CI validator of the machine names a module the version control table lacks.
- */
-export async function startRun(options: StartRunOptions): Promise<RunEnd> {
-  const { machine, branch, inputs, host, runners, versionControls } = options;
-  requireRunners(machine, runners);
-  requireStations(machine);
-  requireValidators(machine);
-  requireVersionControls(machine, versionControls);
-  requireInputs(machine, inputs);
-  const earlier = await host.loadSnapshot(branch);
-  if (earlier !== undefined && earlier.status !== "ended") throw new RunInProgressError(branch);
-
+/** The visit that starts a new run: its machine's start station, with every station still pending. */
+function firstVisit(id: string, { machine, inputs }: Pick<StartRequest, "machine" | "inputs">): Visit {
   const run: RunSnapshot = {
-    branch,
+    id,
     machine: structuredClone(machine),
     inputs: { ...inputs },
     status: "running",
@@ -105,38 +219,35 @@ export async function startRun(options: StartRunOptions): Promise<RunEnd> {
     answers: {},
     question: undefined,
     outcome: undefined,
-    head: await host.headCommit(branch),
     session: undefined,
   };
-  return runStation(run, machine.start, { host, runners, versionControls });
+  return { run, station: machine.start, resume: undefined };
 }
 
 /**
- * Give a halted run the user's answer and drive it on until it ends or halts
- * again. A station's own question resumes its session (ADR-0013), and a
- * validator halt follows its fail transition (ADR-0020). Saves a snapshot and
- * sends a progress update at every transition.
- *
- * @param options The branch, the answer, the host, runner table and version control table.
- * @returns Where the run stopped, and the question if it halted.
- * @throws {NoHaltedRunError} The branch has no run, or its run is not waiting for an answer.
- * @throws {HeadMovedError} The branch's head commit differs from the snapshot's.
- * @throws {UnknownRunnerError} A station's runner or rerun runner is not in the runner table.
- * @throws {UnknownVersionControlError} A CI validator of the machine names a module the version control table lacks.
+ * Where the user's answer takes a halted run. A station's own question resumes
+ * its session (ADR-0013), and a validator halt follows its fail transition (ADR-0020).
  */
-export async function answerRun(options: AnswerRunOptions): Promise<RunEnd> {
-  const { branch, answer, host, runners, versionControls } = options;
-  const wiring: Wiring = { host, runners, versionControls };
-  const run = await host.loadSnapshot(branch);
-  if (run?.status !== "halted" || run.session === undefined) throw new NoHaltedRunError(branch);
-  const head = await host.headCommit(branch);
-  if (head !== run.head) throw new HeadMovedError(branch, run.head, head);
+async function visitAfterAnswer(request: AnswerRequest, host: Host): Promise<Visit> {
+  const { id, answer, runners, versionControls } = request;
+  const run = await host.loadSnapshot(id);
+  if (run?.status !== "halted" || run.session === undefined) throw new NoHaltedRunError(id);
   requireRunners(run.machine, runners);
   requireVersionControls(run.machine, versionControls);
+
+  const { session, haltedOn } = run;
   const answered = withAnswer(run, answer);
-  if (run.haltedOn.length === 0) return resumeStation(answered, run.session, answer, wiring);
-  const failure: StationFailure = { reason: undefined, validators: run.haltedOn, answer };
-  return sendBack({ ...answered, haltedOn: [] }, failure, run.session, wiring);
+  if (haltedOn.length === 0) return { run: answered, station: run.current, resume: { session, message: answer } };
+  return visitAfterFailure({ ...answered, haltedOn: [] }, { reason: undefined, validators: haltedOn, answer }, session);
+}
+
+/** Where the current station's fail transition takes the run. A missing one means the same session (ADR-0020). */
+function visitAfterFailure(run: RunSnapshot, failure: StationFailure, session: SessionRef): Visit {
+  const carried: CarriedFailure = { station: run.current, ...failure };
+  const failed = withFailure(run, carried);
+  const next = stationNamed(run.machine, run.current).next.fail ?? RESUME;
+  if (next !== RESUME) return { run: failed, station: next, resume: undefined };
+  return { run: failed, station: run.current, resume: { session, message: failureBlock(carried) } };
 }
 
 /** The halted snapshot with the answer stored under the station that asked, and its question cleared. */
@@ -149,73 +260,109 @@ function withAnswer(run: RunSnapshot, answer: string): RunSnapshot {
   };
 }
 
-/** Re-enter the current station in its runner session with a message, and drive the run on from there. */
-async function resumeStation(run: RunSnapshot, session: SessionRef, message: string, wiring: Wiring): Promise<RunEnd> {
-  const name = run.current;
-  if (atVisitLimit(run, name)) return endAtVisitLimit(run, name, wiring.host);
+/** The snapshot with its current station failed, and what went wrong carried on. */
+function withFailure(run: RunSnapshot, carried: CarriedFailure): RunSnapshot {
+  return { ...run, carried, stations: { ...run.stations, [run.current]: "fail" } };
+}
 
-  const resumed = enter(run, name, session);
-  await record(resumed, wiring.host);
+/** The snapshot ended by the user. A station that was still working counts as stopped too. */
+function stoppedSnapshot(run: RunSnapshot): RunSnapshot {
+  const cutOff = run.stations[run.current] === "running";
+  return {
+    ...run,
+    status: "ended",
+    stations: cutOff ? { ...run.stations, [run.current]: "stopped" } : run.stations,
+    outcome: "stopped",
+    question: undefined,
+  };
+}
+
+function stoppedEnd(run: RunSnapshot): RunEnd {
+  return { outcome: "stopped", station: run.current, question: undefined };
+}
+
+/** Enter a station, and drive the run on from there until it ends, halts or is stopped. */
+async function visitStation(visit: Visit, wiring: Wiring): Promise<RunEnd> {
+  if (wiring.live.stopped) return stoppedEnd(visit.run);
+  if (atVisitLimit(visit)) return endAtVisitLimit(visit, wiring);
+  const entered = enter(visit);
+  await record(entered, wiring.host);
+  return work(entered, visit, wiring);
+}
+
+/** Let the station the run has entered do its work, and drive the run on from there. */
+async function work(entered: RunSnapshot, { run, station, resume }: Visit, wiring: Wiring): Promise<RunEnd> {
+  if (wiring.live.stopped) return stoppedEnd(entered);
+  if (resume !== undefined) return continueSession(entered, resume, wiring);
+  return startSession(entered, run.stations[station] === "fail", wiring);
+}
+
+/** Send a message into an earlier session of the current station, and act on its report. */
+async function continueSession(run: RunSnapshot, { session, message }: Resume, wiring: Wiring): Promise<RunEnd> {
+  const name = run.current;
   let report: StationReport;
   try {
     report = await runnerNamed(session.runner, wiring).resume({
       sessionId: session.id,
       prompt: message,
       model: session.model,
-      allow: stationNamed(resumed.machine, name).allow ?? [],
-      commands: commandsFor(resumed, briefsFor(resumed, wiring)),
+      allow: stationNamed(run.machine, name).allow ?? [],
+      commands: commandsFor(run, briefsFor(run, wiring)),
     });
   } catch (error) {
     const question = `Station "${name}" could not resume session "${session.id}": ${messageOf(error)}`;
-    return end(resumed, "halt", question, wiring.host);
+    return end(run, "halt", question, wiring);
   }
   if (report.sessionId !== session.id) {
     const question = `Station "${name}" asked to resume session "${session.id}" but the runner reported "${report.sessionId}"`;
-    return end(resumed, "halt", question, wiring.host);
+    return end(run, "halt", question, wiring);
   }
-  return follow(resumed, report, session, wiring);
+  return follow(run, report, session, wiring);
 }
 
-/** Enter a station in a new runner session, and drive the run on from there. */
-async function runStation(run: RunSnapshot, name: string, wiring: Wiring): Promise<RunEnd> {
-  if (atVisitLimit(run, name)) return endAtVisitLimit(run, name, wiring.host);
-
+/** Run the current station in a new session, on its rerun settings when it failed before, and act on its report. */
+async function startSession(run: RunSnapshot, rerun: boolean, wiring: Wiring): Promise<RunEnd> {
+  const name = run.current;
   const station = stationNamed(run.machine, name);
-  const rerun = run.stations[name] === "fail";
   const runner = (rerun ? station.rerunRunner : undefined) ?? station.runner;
   const model = (rerun ? station.rerunModel : undefined) ?? station.model;
 
-  const entered = enter(run, name, undefined);
-  await record(entered, wiring.host);
   let report: StationReport;
   try {
-    const briefs = briefsFor(entered, wiring);
+    const briefs = briefsFor(run, wiring);
     report = await runnerNamed(runner, wiring).run({
-      prompt: stationPrompt(entered, briefs),
+      prompt: stationPrompt(run, briefs),
       model,
       allow: station.allow ?? [],
-      commands: commandsFor(entered, briefs),
+      commands: commandsFor(run, briefs),
     });
   } catch (error) {
     const question = `Station "${name}" could not start on runner "${runner}": ${messageOf(error)}`;
-    return end(entered, "halt", question, wiring.host);
+    return end(run, "halt", question, wiring);
   }
-  return follow(entered, report, { id: report.sessionId, runner, model }, wiring);
+  return follow(run, report, { id: report.sessionId, runner, model }, wiring);
 }
 
 /** Take the current station's report to the next station, a halt, or the end of the run. */
 async function follow(run: RunSnapshot, report: StationReport, session: SessionRef, wiring: Wiring): Promise<RunEnd> {
+  if (wiring.live.stopped) return stoppedEnd(run);
   const reported: RunSnapshot = {
     ...run,
     session,
-    head: await wiring.host.headCommit(run.branch),
     stations: { ...run.stations, [run.current]: report.result },
   };
-  if (report.result === "halt") return halt(reported, report.question ?? report.reason, wiring.host);
-  if (report.result === "fail") {
-    return sendBack(reported, { reason: report.reason, validators: [], answer: undefined }, session, wiring);
-  }
+  if (report.result === "halt") return halt(reported, report.question ?? report.reason, wiring);
+  if (report.result === "fail") return followFail(reported, report.reason, session, wiring);
   return validate(reported, session, wiring);
+}
+
+/** Act on a fail the current station reported itself. With no fail transition, the run ends. */
+async function followFail(run: RunSnapshot, reason: string, session: SessionRef, wiring: Wiring): Promise<RunEnd> {
+  const failure: StationFailure = { reason, validators: [], answer: undefined };
+  if (stationNamed(run.machine, run.current).next.fail === undefined) {
+    return end(withFailure(run, { station: run.current, ...failure }), "fail", undefined, wiring);
+  }
+  return visitStation(visitAfterFailure(run, failure, session), wiring);
 }
 
 /** Judge the current station's pass, and take the run where its validators send it. */
@@ -226,41 +373,25 @@ async function validate(run: RunSnapshot, session: SessionRef, wiring: Wiring): 
     failures = await runValidators({ machine: run.machine, station: run.current, host, versionControls });
   } catch (error) {
     const question = `Station "${run.current}" passed, but its validators could not run: ${messageOf(error)}`;
-    return end(run, "halt", question, host);
+    return end(run, "halt", question, wiring);
   }
   const station = stationNamed(run.machine, run.current);
   if (failures.length === 0) {
     const next = station.next.pass;
-    if (next === undefined) return end(run, "pass", undefined, host);
-    return runStation({ ...run, carried: undefined }, next, wiring);
+    if (next === undefined) return end(run, "pass", undefined, wiring);
+    return visitStation({ run: { ...run, carried: undefined }, station: next, resume: undefined }, wiring);
   }
   if (station.onValidatorFail === "halt") {
     const stations = { ...run.stations, [run.current]: "halt" as const };
-    return halt({ ...run, stations, haltedOn: failures }, validatorQuestion(run.current, failures), host);
+    return halt({ ...run, stations, haltedOn: failures }, validatorQuestion(run.current, failures), wiring);
   }
-  return sendBack(run, { reason: undefined, validators: failures, answer: undefined }, session, wiring);
+  const failure: StationFailure = { reason: undefined, validators: failures, answer: undefined };
+  return visitStation(visitAfterFailure(run, failure, session), wiring);
 }
 
 /** Stop in the current station until the user answers. */
-async function halt(run: RunSnapshot, question: string, host: Host): Promise<RunEnd> {
-  await record({ ...run, status: "halted", question }, host);
-  return { outcome: "halt", station: run.current, question };
-}
-
-/**
- * Follow the current station's fail transition with what failed (ADR-0020).
- * Failed validators with no transition go back into the same session. A station
- * that reported fail itself with no transition ends the run.
- */
-function sendBack(run: RunSnapshot, failure: StationFailure, session: SessionRef, wiring: Wiring): Promise<RunEnd> {
-  const carried: CarriedFailure = { station: run.current, ...failure };
-  const failed: RunSnapshot = { ...run, carried, stations: { ...run.stations, [run.current]: "fail" } };
-  const next = stationNamed(run.machine, run.current).next.fail;
-  if (next === RESUME || (next === undefined && carried.validators.length > 0)) {
-    return resumeStation(failed, session, failureBlock(carried), wiring);
-  }
-  if (next === undefined) return end(failed, "fail", undefined, wiring.host);
-  return runStation(failed, next, wiring);
+function halt(run: RunSnapshot, question: string, wiring: Wiring): Promise<RunEnd> {
+  return stopMoving({ ...run, status: "halted", question }, "halt", wiring);
 }
 
 function validatorQuestion(station: string, failures: readonly ValidatorFailure[]): string {
@@ -279,15 +410,15 @@ function commandsFor(run: RunSnapshot, briefs: readonly ValidatorBrief[]): strin
   return [...new Set([...briefs, ...carried].flatMap(({ commands }) => commands))];
 }
 
-/** The snapshot with a station current, running and counted as one more visit. */
-function enter(run: RunSnapshot, name: string, session: SessionRef | undefined): RunSnapshot {
+/** The snapshot with the visit's station current, running and counted as one more visit. */
+function enter({ run, station, resume }: Visit): RunSnapshot {
   return {
     ...run,
     status: "running",
-    current: name,
-    stations: { ...run.stations, [name]: "running" },
-    visits: { ...run.visits, [name]: (run.visits[name] ?? 0) + 1 },
-    session,
+    current: station,
+    stations: { ...run.stations, [station]: "running" },
+    visits: { ...run.visits, [station]: (run.visits[station] ?? 0) + 1 },
+    session: resume?.session,
   };
 }
 
@@ -295,21 +426,27 @@ function visitLimit(machine: StateMachine, name: string): number {
   return stationNamed(machine, name).visitLimit ?? machine.defaultVisitLimit;
 }
 
-function atVisitLimit(run: RunSnapshot, name: string): boolean {
-  return (run.visits[name] ?? 0) >= visitLimit(run.machine, name);
+function atVisitLimit({ run, station }: Visit): boolean {
+  return (run.visits[station] ?? 0) >= visitLimit(run.machine, station);
 }
 
-function endAtVisitLimit(run: RunSnapshot, name: string, host: Host): Promise<RunEnd> {
-  const stopped: RunSnapshot = { ...run, current: name, session: undefined };
-  const question = `Station "${name}" reached its visit limit of ${visitLimit(run.machine, name)}`;
-  return end(stopped, "halt", question, host);
+function endAtVisitLimit({ run, station }: Visit, wiring: Wiring): Promise<RunEnd> {
+  const stopped: RunSnapshot = { ...run, current: station, session: undefined };
+  const question = `Station "${station}" reached its visit limit of ${visitLimit(run.machine, station)}`;
+  return end(stopped, "halt", question, wiring);
 }
 
 /** End the run in its current station. It takes no further answer. */
-async function end(run: RunSnapshot, outcome: Outcome, question: string | undefined, host: Host): Promise<RunEnd> {
+function end(run: RunSnapshot, outcome: Outcome, question: string | undefined, wiring: Wiring): Promise<RunEnd> {
   const stations = { ...run.stations, [run.current]: outcome };
-  await record({ ...run, status: "ended", stations, outcome, question }, host);
-  return { outcome, station: run.current, question };
+  return stopMoving({ ...run, status: "ended", stations, outcome, question }, outcome, wiring);
+}
+
+/** Save and report where the run came to a stop, unless the user stopped it before it got there. */
+async function stopMoving(run: RunSnapshot, outcome: Outcome, { host, live }: Wiring): Promise<RunEnd> {
+  if (live.stopped) return stoppedEnd(run);
+  await record(run, host);
+  return { outcome, station: run.current, question: run.question };
 }
 
 /**
@@ -327,6 +464,15 @@ function runnerNamed(name: string, wiring: Wiring): Runner {
   const factory = wiring.runners[name];
   if (factory === undefined) throw new UnknownRunnerError(name);
   return factory(wiring.host);
+}
+
+/** Refuse a run whose machine, inputs and tables do not fit together. */
+function requireStartable({ machine, inputs, runners, versionControls }: StartRequest): void {
+  requireRunners(machine, runners);
+  requireStations(machine);
+  requireValidators(machine);
+  requireVersionControls(machine, versionControls);
+  requireInputs(machine, inputs);
 }
 
 function requireRunners(machine: StateMachine, runners: RunnerTable): void {

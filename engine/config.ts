@@ -93,7 +93,7 @@ export interface LoadConfigOptions {
 /**
  * Read the global config and the repo config, check both against the config
  * schema and each other, and build the requested state machine. Call it
- * before `startRun`, and start no run when it reports problems.
+ * before `Engine.start`, and start no run when it reports problems.
  *
  * @param options The machine's name, where to find both files, the host, the runner table and the version control table.
  * @returns The machine and the host's sections, or every problem found in both files.

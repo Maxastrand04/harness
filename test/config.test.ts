@@ -7,7 +7,6 @@ import type { RunSnapshot } from "../engine/snapshot.ts";
 import type { Runner, RunnerTable, StationReport } from "../runner/runner.ts";
 import { loadConfig } from "../engine/config.ts";
 import type { ConfigProblem, LoadResult, LoadedConfig } from "../engine/config.ts";
-import { startRun } from "../engine/run.ts";
 import { RESUME } from "../engine/machine.ts";
 import type { VersionControlFactory, VersionControlTable } from "../vc/vc.ts";
 
@@ -45,15 +44,15 @@ class FakeHost implements Host {
   }
 
   async saveSnapshot(snapshot: RunSnapshot): Promise<void> {
-    this.snapshots.set(snapshot.branch, structuredClone(snapshot));
+    this.snapshots.set(snapshot.id, structuredClone(snapshot));
   }
 
-  async loadSnapshot(branch: string): Promise<RunSnapshot | undefined> {
-    return this.snapshots.get(branch);
+  async loadSnapshot(id: string): Promise<RunSnapshot | undefined> {
+    return this.snapshots.get(id);
   }
 
-  async headCommit(): Promise<string> {
-    return "c0";
+  async loadUnfinished(): Promise<RunSnapshot | undefined> {
+    return [...this.snapshots.values()].find(({ status }) => status !== "ended");
   }
 
   async sendProgress(): Promise<void> {}
@@ -65,14 +64,12 @@ class FakeHost implements Host {
   async wait(): Promise<void> {}
 }
 
-/** Runners that pass every station, recording each station's model. `installed` says which report themselves installed. */
-function fakeRunners(installed: Record<string, boolean>): { runners: RunnerTable; models: string[] } {
-  const models: string[] = [];
+/** Runners that pass every station. `installed` says which report themselves installed. */
+function fakeRunners(installed: Record<string, boolean>): RunnerTable {
   const runners: Record<string, RunnerTable[string]> = {};
   for (const [name, isInstalled] of Object.entries(installed)) {
     runners[name] = (): Runner => ({
-      async run(request): Promise<StationReport> {
-        models.push(request.model);
+      async run(): Promise<StationReport> {
         return { result: "pass", reason: "done", question: undefined, sessionId: `${name}-1`, denied: [] };
       },
       async resume(): Promise<StationReport> {
@@ -83,7 +80,7 @@ function fakeRunners(installed: Record<string, boolean>): { runners: RunnerTable
       },
     });
   }
-  return { runners, models };
+  return runners;
 }
 
 const passingModule: VersionControlFactory = () => ({
@@ -148,7 +145,7 @@ async function load(setup: Setup = {}): Promise<LoadResult> {
     host.files.set(REPO_PATH, typeof setup.repo === "string" ? setup.repo : JSON.stringify(setup.repo));
   }
   for (const [name, value] of Object.entries(setup.env ?? {})) host.env.set(name, value);
-  const { runners } = fakeRunners(setup.installed ?? { claude: true, codex: true });
+  const runners = fakeRunners(setup.installed ?? { claude: true, codex: true });
   return loadConfig({
     machine: setup.machine ?? "medium",
     repoRoot: setup.repoRoot ?? REPO,
@@ -196,7 +193,7 @@ describe("finding the global config", () => {
     host.files.set(DEFAULT_PATH, JSON.stringify({ ...globalConfig(), stateMachines: {} }));
     host.files.set(CUSTOM_PATH, JSON.stringify(globalConfig()));
     host.env.set("HARNESS_CONFIG", CUSTOM_PATH);
-    const { runners } = fakeRunners({ claude: true, codex: true });
+    const runners = fakeRunners({ claude: true, codex: true });
     const result = await loadConfig({ machine: "medium", repoRoot: REPO, host, runners, versionControls: VERSION_CONTROLS });
     assert.equal(loaded(result).machine.start, "implement");
   });
@@ -245,7 +242,7 @@ async function loadUnreadable(path: string, why: string): Promise<readonly Confi
   const host = new FakeHost();
   host.files.set(DEFAULT_PATH, JSON.stringify(globalConfig()));
   host.readErrors.set(path, new Error(why));
-  const { runners } = fakeRunners({ claude: true, codex: true });
+  const runners = fakeRunners({ claude: true, codex: true });
   return problems(await loadConfig({ machine: "medium", repoRoot: REPO, host, runners, versionControls: VERSION_CONTROLS }));
 }
 
@@ -335,6 +332,10 @@ describe("building the requested state machine", () => {
     assert.equal(loaded(await load()).machine.stations["implement"]?.visitLimit, 3);
   });
 
+  test("a station carries its model", async () => {
+    assert.equal(loaded(await load()).machine.stations["implement"]?.model, "opus");
+  });
+
   test("the machine carries its declared inputs", async () => {
     const inputs = loaded(await load()).machine.inputs;
     assert.deepEqual(inputs, { ticket: { required: true }, note: { required: false } });
@@ -352,16 +353,6 @@ describe("building the requested state machine", () => {
   test("the repo config's validator wins over the machine's of the same name", async () => {
     const result = await load({ repo: { validators: { tests: { command: "npm run test:all" } } } });
     assert.deepEqual(loaded(result).machine.validators["tests"], { command: "npm run test:all" });
-  });
-
-  test("a loaded machine runs its start station on the station's model", async () => {
-    const host = new FakeHost();
-    host.files.set(DEFAULT_PATH, JSON.stringify(globalConfig()));
-    const { runners, models } = fakeRunners({ claude: true, codex: true });
-    const result = await loadConfig({ machine: "medium", repoRoot: REPO, host, runners, versionControls: VERSION_CONTROLS });
-    const { machine } = loaded(result);
-    await startRun({ machine, branch: "b", inputs: { ticket: "#5" }, host, runners, versionControls: VERSION_CONTROLS });
-    assert.equal(models[0], "opus");
   });
 });
 

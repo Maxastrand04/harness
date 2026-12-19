@@ -26,10 +26,6 @@ class FakeHost implements Host {
     this.exits = exits;
   }
 
-  async headCommit(): Promise<string> {
-    return "abc123";
-  }
-
   startProcess(command: string, args: readonly string[]): HostProcess {
     const exit = command === "sh" && args[0] === "-c" ? this.exits[args[1] ?? ""] : undefined;
     if (exit === undefined) throw new Error(`the fake host cannot run "${command} ${args.join(" ")}"`);
@@ -41,6 +37,10 @@ class FakeHost implements Host {
   async saveSnapshot(): Promise<void> {}
 
   async loadSnapshot(): Promise<RunSnapshot | undefined> {
+    return undefined;
+  }
+
+  async loadUnfinished(): Promise<RunSnapshot | undefined> {
     return undefined;
   }
 
