@@ -222,6 +222,7 @@ function firstVisit(id: string, { machine, inputs }: Pick<StartRequest, "machine
     inputs: { ...inputs },
     status: "running",
     current: machine.start,
+    enteredAt: undefined,
     stations: Object.fromEntries(Object.keys(machine.stations).map((name) => [name, "pending"])),
     visits: {},
     carried: undefined,

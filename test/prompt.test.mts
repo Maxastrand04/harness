@@ -29,6 +29,7 @@ function entered(m: StateMachine, station: string, changes: Partial<RunSnapshot>
     inputs: {},
     status: "running",
     current: station,
+    enteredAt: undefined,
     stations: {},
     visits: { [station]: 1 },
     carried: undefined,

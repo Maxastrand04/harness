@@ -174,6 +174,10 @@ class FakeHost implements Host {
     return this.waitHangs ? new Promise(() => {}) : Promise.resolve();
   }
 
+  async now(): Promise<number> {
+    return 0;
+  }
+
   private keepRunning(): HostProcess {
     const stopping = gate();
     const over = stopping.opened.then(() => this.exitGate);

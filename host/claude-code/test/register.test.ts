@@ -306,7 +306,7 @@ describe("loading the mod", () => {
     /** The user can type /run once the session has started. */
     const it = world(on);
     await open($);
-    expect(it.commands).toEqual(["run"]);
+    expect(it.commands).toContain("run");
   });
 
   test("registers the start, answer and end tools", async ($, on) => {

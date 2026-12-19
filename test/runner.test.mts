@@ -52,6 +52,10 @@ class CapturingHost implements Host {
     return undefined;
   }
   async wait(): Promise<void> {}
+
+  async now(): Promise<number> {
+    return 0;
+  }
 }
 
 describe("distinctCalls", () => {

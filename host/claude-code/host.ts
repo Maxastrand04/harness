@@ -65,6 +65,10 @@ export function claudeCodeHost($: EngineInterface, projectFolder: string): Host 
     async wait(milliseconds) {
       await $.clock.sleep(milliseconds);
     },
+
+    async now() {
+      throw new Error("Not implemented");
+    },
   };
 }
 

@@ -7,6 +7,12 @@ export const RUN_COMMAND: CommandSpec = {
   argumentHint: '<state machine> [input=value] [input="two words"]',
 };
 
+/** The command the user opens the pane with, whether or not the folder has had a run. */
+export const PANE_COMMAND: CommandSpec = {
+  name: "harness",
+  description: "Open the harness pane, which shows where this folder's run stands",
+};
+
 /** The tool the main agent starts a run with. Claude Code lists it as `mcp__harness__start`. */
 export const START_TOOL: ToolSpec = {
   name: "start",

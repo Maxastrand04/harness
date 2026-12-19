@@ -120,4 +120,12 @@ export interface Host {
    * @returns Resolves once that time has passed.
    */
   wait(milliseconds: number): Promise<void>;
+
+  /**
+   * Tell the time. The engine calls it as a run enters a station, and saves the
+   * answer with the run (ADR-0029).
+   *
+   * @returns The time now, in milliseconds since the epoch.
+   */
+  now(): Promise<number>;
 }

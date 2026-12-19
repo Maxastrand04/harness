@@ -45,6 +45,12 @@ export interface RunSnapshot {
   readonly status: RunStatus;
   /** The station the run is in, or ended in. */
   readonly current: string;
+  /**
+   * When the run entered its current station, in milliseconds since the epoch
+   * (ADR-0029). `undefined` before the first station, and in a snapshot stored
+   * by a version that did not record it.
+   */
+  readonly enteredAt: number | undefined;
   /** How far each station got, keyed by station name. */
   readonly stations: Readonly<Record<string, StationState>>;
   /** How many times the run has entered each station, keyed by station name. */

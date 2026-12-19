@@ -14,7 +14,15 @@ _Avoid_: Harness, agent, provider
 
 **Host**:
 The program the engine runs inside, which gives it processes, storage and a place to show progress; the Claude Code mod is the first.
-_Avoid_: Front-end, client, pane (the pane is one part of a host)
+_Avoid_: Front-end, client, pane (a host only opens and draws the pane)
+
+**Pane**:
+The view beside or near the chat that shows where a run stands; what it shows is the same in every host, and each host draws it in its own way.
+_Avoid_: Panel, window, sidebar
+
+**Section**:
+One titled part of the **Pane**, with a short note and rows of text, such as a run's stations.
+_Avoid_: Widget, block, view
 
 **Main agent**:
 The agent the user chats with in the host, which can start, answer and end runs and is told when one halts or ends.
@@ -94,6 +102,7 @@ _Avoid_: Retry count, max loops
 - A **State machine** declares zero or more **Inputs**; a **Run** gets a value for every required one and for none the **State machine** does not declare
 - A **Run** reads one **Global config** and the **Repo config** of the repo it runs in; its **State machine** stays as it was at the start, while the **Runner** settings are read again at every answer
 - A **Host** tells the **Main agent** when a **Run** halts or ends
+- The **Pane** shows one or more **Sections**; a **Section** describes what to show, and the **Host** draws it
 
 ## Example dialogue
 

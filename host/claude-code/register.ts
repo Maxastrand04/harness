@@ -10,9 +10,9 @@ const NOT_STARTED = "Harness session has not started";
 
 /**
  * Load the harness into a Claude Code session. Claude Code calls it when the
- * mod loads. Once the session starts, it puts the folder's stored run back into
- * session state, registers the `/run` command and the start, answer and end
- * tools, and answers them through one `Runs`.
+ * mod loads. Once the session starts, it restores the folder's stored run and
+ * registers the `/run` and `/harness` commands and the start, answer and end
+ * tools. It draws the pane, which a new run or `/harness` opens.
  *
  * @param on Adds a hook to the session.
  * @returns Nothing.
