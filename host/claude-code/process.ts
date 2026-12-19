@@ -1,10 +1,7 @@
 import type { EngineInterface } from "claude-code";
 import { messageOf } from "../../engine/message.ts";
 import type { HostProcess, ProcessEnvironment } from "../host.ts";
-
-const NO_SUCH_COMMAND = 127;
-/** The exit code of a process ended by SIGTERM, which one that never got to start reports too. */
-const STOPPED_EXIT_CODE = 143;
+import { COULD_NOT_START, NO_SUCH_COMMAND, STOPPED } from "../process.ts";
 
 /**
  * Start a process for the engine through the mod's process API. The host calls
@@ -34,23 +31,34 @@ export function startProcess(
   });
 
   async function* readLines(): AsyncGenerator<string> {
-    if (stopped) return reportExit(STOPPED_EXIT_CODE);
+    if (stopped) return reportExit(STOPPED);
     let exitCode: number;
-    let unfinished = "";
+    const unfinished = { stdout: "", stderr: "" };
+    let problem: string | undefined;
     try {
       child = $.process.spawn({ argv, cwd: folder, env });
       let step = await child.next();
       while (!step.done) {
-        const lines = (unfinished + step.value.text).split("\n");
-        unfinished = lines.pop() ?? "";
+        const { stream, text } = step.value;
+        const lines = (unfinished[stream] + text).split("\n");
+        unfinished[stream] = lines.pop() ?? "";
         yield* lines.map(withoutCarriageReturn);
         step = await child.next();
       }
-      exitCode = step.value?.code ?? STOPPED_EXIT_CODE;
+      exitCode = step.value?.code ?? STOPPED;
     } catch (error) {
-      exitCode = messageOf(error).includes("ENOENT") ? NO_SUCH_COMMAND : STOPPED_EXIT_CODE;
+      const reason = messageOf(error);
+      if (stopped) exitCode = STOPPED;
+      else if (reason.includes("ENOENT")) exitCode = NO_SUCH_COMMAND;
+      else {
+        exitCode = COULD_NOT_START;
+        problem = reason;
+      }
     }
-    if (unfinished !== "") yield withoutCarriageReturn(unfinished);
+    for (const line of [unfinished.stdout, unfinished.stderr]) {
+      if (line !== "") yield withoutCarriageReturn(line);
+    }
+    if (problem !== undefined) yield* problem.split("\n");
     reportExit(exitCode);
   }
 

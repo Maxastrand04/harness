@@ -19,9 +19,13 @@ export class MissingFileError extends Error {
 
 /** A process the host started for a runner, with its output as it arrives. */
 export interface HostProcess {
-  /** The process's stdout and stderr, one line per item, in the order written. */
+  /** The process's stdout and stderr, one line per item, in the order the lines were finished. A line never mixes the two. */
   readonly output: AsyncIterable<string>;
-  /** Resolves to the exit code once the process has exited, or to 127 when the command does not exist. */
+  /**
+   * Resolves to the exit code once the process has exited. A process that never
+   * ran gets one of the codes in `host/process.ts`, and the reason is in
+   * `output` when that code is `COULD_NOT_START`.
+   */
   readonly exited: Promise<number>;
   /**
    * Stop the process. Call it when the run is cancelled or the host unloads.

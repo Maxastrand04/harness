@@ -1,5 +1,6 @@
 import type { RunnerSettings } from "../../engine/config.ts";
 import type { Host } from "../../host/host.ts";
+import { NO_SUCH_COMMAND } from "../../host/process.ts";
 import { SessionFailedError } from "../errors/session-failed.ts";
 import { REPORT_SCHEMA, distinctCalls } from "../runner.ts";
 import type { DeniedCall, Runner, RunnerFactory, StationReport, StationRequest } from "../runner.ts";
@@ -9,8 +10,6 @@ import { BASE_PERMISSIONS, commandsIn, covered, homePath, parseRule } from "./pe
 import type { Folders, Permissions } from "./permissions.ts";
 
 const COMMAND = "claude";
-/** The exit code a host gives for a command that does not exist. */
-const NO_SUCH_COMMAND = 127;
 
 /**
  * Make the runner that runs stations in headless Claude Code sessions. Call it
