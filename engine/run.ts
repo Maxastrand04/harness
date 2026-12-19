@@ -123,10 +123,9 @@ export class Engine {
    * @throws {UnknownVersionControlError} A CI validator of the machine names a module the version control table lacks.
    */
   async answer(request: AnswerRequest): Promise<ActiveRun> {
-    const { id, answer } = request;
     return this.inTurn(async () => {
-      if (this.working.has(id)) throw new NoHaltedRunError(id);
-      return this.launch(await visitAfterAnswer(id, answer, this.host, request), request);
+      if (this.working.has(request.id)) throw new NoHaltedRunError(request.id);
+      return this.launch(await visitAfterAnswer(request, this.host), request);
     });
   }
 
@@ -179,8 +178,7 @@ export class Engine {
     const finished = new Promise<RunEnd>((finish, breakOff) => {
       this.working.set(id, { live, finish, breakOff });
     });
-    // Whoever holds `finished` still gets the error. This keeps one nobody waits for from ending the host's process.
-    finished.catch(() => {});
+    allowUnheard(finished);
     try {
       await moveTo(entered, wiring);
     } catch (error) {
@@ -210,6 +208,11 @@ interface WorkingRun {
   readonly live: LiveRun;
   readonly finish: (end: RunEnd) => void;
   readonly breakOff: (error: unknown) => void;
+}
+
+/** Keep a rejection nobody waits for from ending the host's process. Whoever does wait still gets the error. */
+function allowUnheard(promise: Promise<unknown>): void {
+  promise.catch(() => {});
 }
 
 /** The runners and version control modules a run may use. */
@@ -263,11 +266,12 @@ function firstVisit(id: string, { machine, inputs }: Pick<StartRequest, "machine
  * Where the user's answer takes a halted run. A station's own question resumes
  * its session (ADR-0013), and a validator halt follows its fail transition (ADR-0020).
  */
-async function visitAfterAnswer(id: string, answer: string, host: Host, tables: Tables): Promise<Visit> {
+async function visitAfterAnswer(request: AnswerRequest, host: Host): Promise<Visit> {
+  const { id, answer, runners, versionControls } = request;
   const run = await host.loadSnapshot(id);
   if (run?.status !== "halted" || run.session === undefined) throw new NoHaltedRunError(id);
-  requireRunners(run.machine, tables.runners);
-  requireVersionControls(run.machine, tables.versionControls);
+  requireRunners(run.machine, runners);
+  requireVersionControls(run.machine, versionControls);
 
   const { session, haltedOn } = run;
   const answered = withAnswer(run, answer);
