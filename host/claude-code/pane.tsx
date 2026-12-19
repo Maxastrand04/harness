@@ -1,4 +1,7 @@
 import type { EngineInterface, RenderElement, RenderInput } from "claude-code";
+import { runSection } from "../../ui/run-section.ts";
+import type { Row } from "../../ui/section.ts";
+import { currentRun } from "./state.ts";
 
 /** The pane's id, which Claude Code opens it under and asks for its drawing by. */
 export const PANE_ID = "harness";
@@ -11,7 +14,9 @@ export const PANE_ID = "harness";
  * @returns Resolves once Claude Code has taken the request, whether or not the pane fits on screen.
  */
 export async function openPane($: EngineInterface): Promise<void> {
-  throw new Error("Not implemented");
+  try {
+    await $.ui.open({ id: PANE_ID, title: "Harness", placement: "dock" });
+  } catch {}
 }
 
 /**
@@ -24,5 +29,41 @@ export async function openPane($: EngineInterface): Promise<void> {
  * @returns The pane's content.
  */
 export async function drawPane($: EngineInterface, e: RenderInput<"Pane">): Promise<RenderElement> {
-  throw new Error("Not implemented");
+  const { Box, Text } = await $.ui.resolve(e);
+  const run = await currentRun($);
+  const now = await $.clock.now();
+  const section = runSection(run, now);
+  if (run !== undefined && Object.values(run.stations).includes("running")) {
+    await $.clock.after(1_000, async () => {
+      await $.ui.invalidate("ui.render");
+    });
+  }
+  return (
+    <Box flexDirection="column">
+      <Box gap={1}>
+        <Text bold>{section.title}</Text>
+        {section.note !== undefined ? <Text dimColor>{section.note}</Text> : null}
+      </Box>
+      {section.rows.map((row, index) => (
+        <RowLine key={`${index}-${row.text}`} Box={Box} Text={Text} row={row} />
+      ))}
+    </Box>
+  );
+}
+
+interface RowLineProps {
+  readonly Box: Awaited<ReturnType<EngineInterface["ui"]["resolve"]>>["Box"];
+  readonly Text: Awaited<ReturnType<EngineInterface["ui"]["resolve"]>>["Text"];
+  readonly row: Row;
+}
+
+function RowLine({ Box, Text, row }: RowLineProps): RenderElement {
+  const colorProps = row.colour !== undefined ? { color: row.colour } : { dimColor: true };
+  return (
+    <Box gap={1}>
+      {row.symbol !== undefined ? <Text {...colorProps}>{row.symbol}</Text> : null}
+      <Text {...colorProps}>{row.text}</Text>
+      {row.note !== undefined ? <Text dimColor>{row.note}</Text> : null}
+    </Box>
+  );
 }

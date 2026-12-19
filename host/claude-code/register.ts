@@ -2,9 +2,10 @@ import type { Register } from "claude-code";
 import { messageOf } from "../../engine/message.ts";
 import { claudeCodeHost, restoreRun } from "./host.ts";
 import { tellMainAgent } from "./message.ts";
+import { drawPane, openPane } from "./pane.tsx";
 import { parseRunCommand } from "./run-command.ts";
 import { Runs } from "./runs.ts";
-import { ANSWER_TOOL, END_TOOL, RUN_COMMAND, START_TOOL } from "./tools.ts";
+import { ANSWER_TOOL, END_TOOL, PANE_COMMAND, RUN_COMMAND, START_TOOL } from "./tools.ts";
 
 const NOT_STARTED = "Harness session has not started";
 
@@ -27,26 +28,38 @@ export const register: Register = (on) => {
     await restoreRun($, projectFolder);
 
     await $.command.register(RUN_COMMAND);
+    await $.command.register(PANE_COMMAND);
     await $.tool.register(START_TOOL);
     await $.tool.register(ANSWER_TOOL);
     await $.tool.register(END_TOOL);
     return result;
   });
 
-  on("command.run", { command: RUN_COMMAND.name }, async (_, e) => {
+  on("ui.render", { component: "Pane" }, ($, e) => drawPane($, e));
+
+  on("command.run", { command: PANE_COMMAND.name }, async ($) => {
+    await openPane($);
+    return { text: "" };
+  });
+
+  on("command.run", { command: RUN_COMMAND.name }, async ($, e) => {
     if (runs === undefined) return { text: NOT_STARTED };
     try {
       const { machine, inputs } = parseRunCommand(e.args ?? "");
-      return { text: `Started run ${await runs.start(machine, inputs)}` };
+      const id = await runs.start(machine, inputs);
+      await openPane($);
+      return { text: `Started run ${id}` };
     } catch (error) {
       return { text: messageOf(error) };
     }
   });
 
-  on("tool.call", { tool: "mcp__harness__start" }, (_, e) =>
+  on("tool.call", { tool: "mcp__harness__start" }, ($, e) =>
     toolResult(runs, async (started) => {
       const { machine, inputs = {} } = e as unknown as { machine: string; inputs?: Readonly<Record<string, string>> };
-      return { id: await started.start(machine, inputs) };
+      const id = await started.start(machine, inputs);
+      await openPane($);
+      return { id };
     }),
   );
 

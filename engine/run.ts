@@ -163,7 +163,7 @@ export class Engine {
     const wiring: Wiring = { host, runners, versionControls, live };
     if (atVisitLimit(visit)) return { id, finished: Promise.resolve(await endAtVisitLimit(visit, wiring)) };
 
-    const entered = enter(visit);
+    const entered = enter(visit, await wiring.host.now());
     await record(entered, wiring.host);
     const finished = work(entered, visit, wiring).finally(() => this.working.delete(id));
     allowUnheard(finished);
@@ -297,7 +297,7 @@ function stoppedEnd(run: RunSnapshot): RunEnd {
 async function visitStation(visit: Visit, wiring: Wiring): Promise<RunEnd> {
   if (wiring.live.stopped) return stoppedEnd(visit.run);
   if (atVisitLimit(visit)) return endAtVisitLimit(visit, wiring);
-  const entered = enter(visit);
+  const entered = enter(visit, await wiring.host.now());
   await record(entered, wiring.host);
   return work(entered, visit, wiring);
 }
@@ -430,11 +430,12 @@ function commandsFor(run: RunSnapshot, briefs: readonly ValidatorBrief[]): strin
 }
 
 /** The snapshot with the visit's station current, running and counted as one more visit. */
-function enter({ run, station, resume }: Visit): RunSnapshot {
+function enter({ run, station, resume }: Visit, enteredAt: number): RunSnapshot {
   return {
     ...run,
     status: "running",
     current: station,
+    enteredAt,
     stations: { ...run.stations, [station]: "running" },
     visits: { ...run.visits, [station]: (run.visits[station] ?? 0) + 1 },
     session: resume?.session,
