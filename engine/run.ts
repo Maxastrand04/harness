@@ -67,9 +67,8 @@ export interface ActiveRun {
 export class Engine {
   private readonly host: Host;
   private readonly working = new Map<string, WorkingRun>();
-  /** Settles once the latest `answer` or `end` is done. */
+  /** Settles once the latest `start`, `answer` or `end` is done. */
   private lastTurn: Promise<unknown> = Promise.resolve();
-  private startingId: string | undefined = undefined;
 
   /**
    * Build the engine for a host. Call it once, when the host loads.
@@ -97,18 +96,11 @@ export class Engine {
    */
   async start(request: StartRequest): Promise<ActiveRun> {
     requireStartable(request);
-    const unfinished = this.startingId ?? this.working.keys().next().value;
-    if (unfinished !== undefined) throw new RunInProgressError(unfinished);
-
-    const id = crypto.randomUUID();
-    this.startingId = id;
-    try {
-      const earlier = await this.host.loadUnfinished();
-      if (earlier !== undefined) throw new RunInProgressError(earlier.id);
-      return await this.launch(firstVisit(id, request), request);
-    } finally {
-      this.startingId = undefined;
-    }
+    return this.inTurn(async () => {
+      const unfinished = await this.host.loadUnfinished();
+      if (unfinished !== undefined) throw new RunInProgressError(unfinished.id);
+      return this.launch(firstVisit(crypto.randomUUID(), request), request);
+    });
   }
 
   /**
@@ -140,74 +132,44 @@ export class Engine {
    */
   async end(id: string): Promise<void> {
     return this.inTurn(async () => {
-      const working = this.working.get(id);
-      if (working !== undefined) return this.stopWorking(id, working);
+      await this.working.get(id)?.stop();
       const run = await this.host.loadSnapshot(id);
       if (run === undefined || run.status === "ended") throw new NoUnfinishedRunError(id);
       await record(stoppedSnapshot(run), this.host);
     });
   }
 
-  /** Let one `answer` or `end` through at a time, so each one sees what the one before it did to the run. */
+  /** Let one `start`, `answer` or `end` through at a time, so each one sees the runs as the one before it left them. */
   private inTurn<T>(work: () => Promise<T>): Promise<T> {
     const turn = this.lastTurn.then(work);
     this.lastTurn = turn.catch(() => {});
     return turn;
   }
 
-  /** Stop a working run and save it as stopped. It no longer works afterwards, even when the save fails. */
-  private async stopWorking(id: string, { live, finish }: WorkingRun): Promise<void> {
-    await live.stop();
-    const stopped = stoppedSnapshot(live.current);
-    try {
-      await record(stopped, this.host);
-    } finally {
-      this.working.delete(id);
-      finish(stoppedEnd(stopped));
-    }
-  }
-
   /** Save the visit's first snapshot, then leave its station working in the background. */
   private async launch(visit: Visit, { runners, versionControls }: Tables): Promise<ActiveRun> {
     const { id } = visit.run;
-    const live = new LiveRun(visit.run);
+    const live = new LiveRun();
     const wiring: Wiring = { host: live.viewOf(this.host), runners, versionControls, live };
     if (atVisitLimit(visit)) return { id, finished: Promise.resolve(await endAtVisitLimit(visit, wiring)) };
 
     const entered = enter(visit);
-    const finished = new Promise<RunEnd>((finish, breakOff) => {
-      this.working.set(id, { live, finish, breakOff });
-    });
+    await record(entered, wiring.host);
+    const finished = work(entered, visit, wiring).finally(() => this.working.delete(id));
     allowUnheard(finished);
-    try {
-      await moveTo(entered, wiring);
-    } catch (error) {
-      this.working.delete(id);
-      throw error;
-    }
-    void this.finishAfter(work(entered, visit, wiring), id);
+    this.working.set(id, {
+      async stop() {
+        await Promise.allSettled([live.stop(), finished]);
+      },
+    });
     return { id, finished };
-  }
-
-  /** Report where a working run stopped by itself, or why it broke off. `end` reports a run the user stopped. */
-  private async finishAfter(stopping: Promise<RunEnd>, id: string): Promise<void> {
-    const working = this.working.get(id);
-    if (working === undefined) return;
-    try {
-      const end = await stopping;
-      if (!working.live.stopped) working.finish(end);
-    } catch (error) {
-      if (!working.live.stopped) working.breakOff(error);
-    }
-    if (!working.live.stopped) this.working.delete(id);
   }
 }
 
-/** A run with a station working, and what tells whoever started it where it stopped or why it broke off. */
+/** A run with a station working. */
 interface WorkingRun {
-  readonly live: LiveRun;
-  readonly finish: (end: RunEnd) => void;
-  readonly breakOff: (error: unknown) => void;
+  /** Stop the run where it is. Resolves once its processes have exited and it saves nothing more. */
+  stop(): Promise<void>;
 }
 
 /** Keep a rejection nobody waits for from ending the host's process. Whoever does wait still gets the error. */
@@ -324,7 +286,7 @@ async function visitStation(visit: Visit, wiring: Wiring): Promise<RunEnd> {
   if (wiring.live.stopped) return stoppedEnd(visit.run);
   if (atVisitLimit(visit)) return endAtVisitLimit(visit, wiring);
   const entered = enter(visit);
-  await moveTo(entered, wiring);
+  await record(entered, wiring.host);
   return work(entered, visit, wiring);
 }
 
@@ -428,9 +390,8 @@ async function validate(run: RunSnapshot, session: SessionRef, wiring: Wiring): 
 }
 
 /** Stop in the current station until the user answers. */
-async function halt(run: RunSnapshot, question: string, wiring: Wiring): Promise<RunEnd> {
-  await moveTo({ ...run, status: "halted", question }, wiring);
-  return { outcome: "halt", station: run.current, question };
+function halt(run: RunSnapshot, question: string, wiring: Wiring): Promise<RunEnd> {
+  return stopMoving({ ...run, status: "halted", question }, "halt", wiring);
 }
 
 function validatorQuestion(station: string, failures: readonly ValidatorFailure[]): string {
@@ -476,17 +437,16 @@ function endAtVisitLimit({ run, station }: Visit, wiring: Wiring): Promise<RunEn
 }
 
 /** End the run in its current station. It takes no further answer. */
-async function end(run: RunSnapshot, outcome: Outcome, question: string | undefined, wiring: Wiring): Promise<RunEnd> {
+function end(run: RunSnapshot, outcome: Outcome, question: string | undefined, wiring: Wiring): Promise<RunEnd> {
   const stations = { ...run.stations, [run.current]: outcome };
-  await moveTo({ ...run, status: "ended", stations, outcome, question }, wiring);
-  return { outcome, station: run.current, question };
+  return stopMoving({ ...run, status: "ended", stations, outcome, question }, outcome, wiring);
 }
 
-/** Record a transition the run makes itself. A run the user stopped makes none. */
-async function moveTo(run: RunSnapshot, { host, live }: Wiring): Promise<void> {
-  if (live.stopped) return;
-  live.moveTo(run);
+/** Save and report where the run came to a stop, unless the user stopped it before it got there. */
+async function stopMoving(run: RunSnapshot, outcome: Outcome, { host, live }: Wiring): Promise<RunEnd> {
+  if (live.stopped) return stoppedEnd(run);
   await record(run, host);
+  return { outcome, station: run.current, question: run.question };
 }
 
 /**

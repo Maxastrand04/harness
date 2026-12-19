@@ -93,9 +93,12 @@ class FakeHost implements Host {
   progressFails = false;
   /** Which snapshots the host fails to save. */
   saveFails: (snapshot: RunSnapshot) => boolean = () => false;
+  /** Holds back the save of a snapshot until the promise it gives resolves. */
+  saveWaits: (snapshot: RunSnapshot) => Promise<void> | undefined = () => undefined;
 
   async saveSnapshot(snapshot: RunSnapshot): Promise<void> {
     if (this.saveFails(snapshot)) throw new Error(SAVE_ERROR);
+    await this.saveWaits(snapshot);
     this.snapshots.set(snapshot.id, structuredClone(snapshot));
     this.saves.push(structuredClone(snapshot));
   }
@@ -929,6 +932,50 @@ describe("ending a run whose validators are working", () => {
   });
 });
 
+describe("ending a run while the host still saves its last move", () => {
+  /** End a run whose save of the matching snapshot finishes only after the end was asked for. */
+  async function endDuringSave(
+    host: FakeHost,
+    m: StateMachine,
+    runners: RunnerTable,
+    held: (snapshot: RunSnapshot) => boolean,
+  ): Promise<{ readonly run: ActiveRun; readonly ending: PromiseSettledResult<void> }> {
+    const saved = gate();
+    host.saveWaits = (snapshot) => (held(snapshot) ? saved.opened : undefined);
+    const engine = new Engine(host);
+    const run = await start(engine, m, runners);
+    await settle();
+    const ending = Promise.allSettled([engine.end(run.id)]);
+    await settle();
+    saved.open();
+    const [result] = await ending;
+    await settle();
+    return { run, ending: result };
+  }
+
+  test("keeps the run stopped when it was halting", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [halt("which db?")] });
+    const { run } = await endDuringSave(host, machine(ONE_STATION), runners, ({ status }) => status === "halted");
+    assert.equal(stored(host, run.id).outcome, "stopped");
+  });
+
+  test("keeps the run stopped when it was moving to its next station", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [pass(), pass()] });
+    const moving = ({ current, status }: RunSnapshot): boolean => current === "build" && status === "running";
+    const { run } = await endDuringSave(host, machine(TWO_STATIONS), runners, moving);
+    assert.equal(stored(host, run.id).outcome, "stopped");
+  });
+
+  test("is refused when the run was ending by itself", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [pass()] });
+    const { run, ending } = await endDuringSave(host, machine(ONE_STATION), runners, ({ outcome }) => outcome === "pass");
+    assert.ok(ending.status === "rejected" && names(NoUnfinishedRunError, run.id)(ending.reason));
+  });
+});
+
 describe("ending a run whose process died with the host", () => {
   test("saves it as stopped", async () => {
     const host = new FakeHost();
@@ -1341,6 +1388,18 @@ describe("refusing to start a run", () => {
     ]);
     const refusals = starts.flatMap((result) => (result.status === "rejected" ? [result.reason] : []));
     assert.deepEqual(refusals.map((error) => error instanceof RunInProgressError), [true]);
+  });
+
+  test("names the halted run to both of two starts at the same moment", async () => {
+    const engine = new Engine(new FakeHost());
+    const { runners } = fakeRunners({ fake: [halt("which db?")] });
+    const id = await haltedRun(engine, runners);
+    const results = await Promise.allSettled([
+      start(engine, machine(ONE_STATION), runners),
+      start(engine, machine(ONE_STATION), runners),
+    ]);
+    const refusals = results.flatMap((result) => (result.status === "rejected" ? [result.reason] : []));
+    assert.deepEqual(refusals.map(names(RunInProgressError, id)), [true, true]);
   });
 
   test("leaves the unfinished run as it was", async () => {

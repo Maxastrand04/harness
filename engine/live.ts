@@ -1,12 +1,10 @@
 import type { Host, HostProcess } from "../host/host.ts";
-import type { RunSnapshot } from "./snapshot.ts";
 
 /** The exit code of a process ended by SIGTERM, which one refused after the stop reports too. */
 const STOPPED_EXIT_CODE = 143;
 
 /** A run with a station or its validators working, and every process it has going (ADR-0024). */
 export class LiveRun {
-  private latest: RunSnapshot;
   private stopRequested = false;
   private readonly processes = new Set<HostProcess>();
   private readonly stopSignal: Promise<void>;
@@ -14,23 +12,11 @@ export class LiveRun {
 
   /**
    * Track a run from here on. Call it right before the run's station starts working.
-   *
-   * @param run The run's snapshot as it is now.
    */
-  constructor(run: RunSnapshot) {
-    this.latest = run;
+  constructor() {
     this.stopSignal = new Promise((resolve) => {
       this.sendStopSignal = resolve;
     });
-  }
-
-  /**
-   * The run's newest snapshot, which is where a stop cuts it off.
-   *
-   * @returns The snapshot last given to `moveTo`, or the one the run was tracked from.
-   */
-  get current(): RunSnapshot {
-    return this.latest;
   }
 
   /**
@@ -40,16 +26,6 @@ export class LiveRun {
    */
   get stopped(): boolean {
     return this.stopRequested;
-  }
-
-  /**
-   * Note the run's newest snapshot. Call it at every transition, before saving.
-   *
-   * @param run The snapshot the run moves to.
-   * @returns Nothing.
-   */
-  moveTo(run: RunSnapshot): void {
-    this.latest = run;
   }
 
   /**
