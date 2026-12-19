@@ -66,7 +66,12 @@ export interface StateMachine {
   readonly stations: Readonly<Record<string, StationDefinition>>;
   /** The user's own rules for every station, from the global config, in order (ADR-0021). Defaults to none. */
   readonly stationRules?: readonly string[];
-  /** Every input a run of this machine takes, keyed by its name (ADR-0012). */
+  /**
+   * Every input a run of this machine takes, keyed by its name (ADR-0012). A
+   * name holds only letters, digits, dashes and underscores. The input
+   * `acceptance-command` is the environment variable
+   * `HARNESS_INPUT_ACCEPTANCE_COMMAND` (ADR-0025).
+   */
   readonly inputs: Readonly<Record<string, InputDeclaration>>;
   /**
    * Every validator a station of this machine may name, keyed by its name: the

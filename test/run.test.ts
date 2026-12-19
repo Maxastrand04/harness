@@ -2,7 +2,7 @@ import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { setImmediate as turn } from "node:timers/promises";
 
-import type { Host, HostProcess } from "../host/host.ts";
+import type { Host, HostProcess, ProcessEnvironment } from "../host/host.ts";
 import type { StateMachine, StationDefinition } from "../engine/machine.ts";
 import type { RunSnapshot } from "../engine/snapshot.ts";
 import type {
@@ -16,6 +16,8 @@ import type { ActiveRun, RunEnd } from "../engine/run.ts";
 import type { Rejection, Verdict } from "../engine/handler.ts";
 import { RESUME } from "../engine/machine.ts";
 import { HARNESS_RULES } from "../engine/prompt.ts";
+import { InputNameClashError } from "../engine/errors/input-name-clash.ts";
+import { InvalidInputNameError } from "../engine/errors/invalid-input-name.ts";
 import { MissingInputError } from "../engine/errors/missing-input.ts";
 import { NoHaltedRunError } from "../engine/errors/no-halted-run.ts";
 import { NoUnfinishedRunError } from "../engine/errors/no-unfinished-run.ts";
@@ -73,15 +75,33 @@ function ended(text: string, exit: number): HostProcess {
   };
 }
 
+type Variables = Readonly<Record<string, string>>;
+
+/** A process the fake host started, with the environment it really got. */
+interface StartedProcess {
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly variables: Variables;
+}
+
+/** What a shell command exits with, given the environment it runs in. */
+type Shell = (script: string, variables: Variables) => number;
+
 class FakeHost implements Host {
   /** Every shell command run, in order. */
   readonly commands: string[] = [];
+  /** Every process started, with its arguments and merged environment. */
+  readonly started: StartedProcess[] = [];
   /** What a command exits with, one per time it runs, the last one repeating. A command with no entry exits 0. */
   readonly exits = new Map<string, number[]>();
   readonly snapshots = new Map<string, RunSnapshot>();
   readonly saves: RunSnapshot[] = [];
   readonly progress: RunSnapshot[] = [];
   readonly processes: LongProcess[] = [];
+  /** The environment of the program the host runs in. */
+  surrounding: Variables = {};
+  /** When set, decides each shell command's exit code from its script and environment. */
+  shell: Shell | undefined = undefined;
   /** When true, every `sh` process stays running until stopped. */
   shellStaysRunning = false;
   /** What git prints, or `undefined` when the folder has none. */
@@ -130,13 +150,20 @@ class FakeHost implements Host {
     return "/home/user";
   }
 
-  startProcess(command: string, args: readonly string[]): HostProcess {
+  startProcess(command: string, args: readonly string[], environment: ProcessEnvironment = {}): HostProcess {
+    const merged = Object.entries({ ...this.surrounding, ...environment });
+    const variables = Object.fromEntries(merged.filter((entry): entry is [string, string] => entry[1] !== undefined));
+    this.started.push({ command, args: [...args], variables });
     if (command === "git") return ended(this.git ?? "git: command not found", this.git === undefined ? 127 : 0);
     if (command === "agent") return this.keepRunning();
     if (command === "sh" && this.shellStaysRunning) return this.keepRunning();
     const script = args[1];
     if (command !== "sh" || script === undefined) throw new Error(`the fake host cannot run "${command}"`);
     this.commands.push(script);
+    if (this.shell !== undefined) {
+      const exit = this.shell(script, variables);
+      return ended(exit === 0 ? "" : PRINTED, exit);
+    }
     const exits = this.exits.get(script) ?? [0];
     const exit = (exits.length > 1 ? exits.shift() : exits[0]) ?? 0;
     return ended(exit === 0 ? "" : PRINTED, exit);
@@ -1475,6 +1502,72 @@ describe("refusing to start a run", () => {
     assert.equal(host.saves.length, 0);
   });
 
+  const INVALID_INPUT_NAMES = ["", "test command", "test.command", "test=command", "tést", "$check", "line\nbreak"];
+  const CLASHING_INPUTS: readonly (readonly [first: string, second: string])[] = [
+    ["test-command", "test_command"],
+    ["ticket", "Ticket"],
+  ];
+
+  function withOptionalInputs(names: readonly string[]): StateMachine {
+    return machine(ONE_STATION, 5, Object.fromEntries(names.map((name) => [name, { required: false }])));
+  }
+
+  for (const name of INVALID_INPUT_NAMES) {
+    test(`when an input name is ${JSON.stringify(name)}`, async () => {
+      const { runners } = fakeRunners({ fake: [pass()] });
+      await assert.rejects(runToStop(withOptionalInputs([name]), new FakeHost(), runners), InvalidInputNameError);
+    });
+  }
+
+  test("the refusal of an invalid input name names the input", async () => {
+    const { runners } = fakeRunners({ fake: [pass()] });
+    await assert.rejects(
+      runToStop(withOptionalInputs(["ticket", "test command"]), new FakeHost(), runners),
+      (error: unknown) => error instanceof InvalidInputNameError && error.input === "test command",
+    );
+  });
+
+  for (const [first, second] of CLASHING_INPUTS) {
+    test(`when inputs ${first} and ${second} clash`, async () => {
+      const { runners } = fakeRunners({ fake: [pass()] });
+      await assert.rejects(runToStop(withOptionalInputs([first, second]), new FakeHost(), runners), InputNameClashError);
+    });
+  }
+
+  test("the refusal of clashing inputs holds their names in declaration order", async () => {
+    const { runners } = fakeRunners({ fake: [pass()] });
+    await assert.rejects(
+      runToStop(withOptionalInputs(["test-command", "ticket", "test_command"]), new FakeHost(), runners),
+      (error: unknown) =>
+        error instanceof InputNameClashError &&
+        error.inputs.length === 2 &&
+        error.inputs[0] === "test-command" &&
+        error.inputs[1] === "test_command",
+    );
+  });
+
+  test("the refusal of clashing inputs holds the shared variable", async () => {
+    const { runners } = fakeRunners({ fake: [pass()] });
+    await assert.rejects(
+      runToStop(withOptionalInputs(["test-command", "test_command"]), new FakeHost(), runners),
+      (error: unknown) => error instanceof InputNameClashError && error.variable === "HARNESS_INPUT_TEST_COMMAND",
+    );
+  });
+
+  test("before saving any snapshot, when an input name is invalid", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [pass()] });
+    await runToStop(withOptionalInputs(["test command"]), host, runners).catch(() => {});
+    assert.equal(host.snapshots.size, 0);
+  });
+
+  test("before saving any snapshot, when input names clash", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [pass()] });
+    await runToStop(withOptionalInputs(["test-command", "test_command"]), host, runners).catch(() => {});
+    assert.equal(host.snapshots.size, 0);
+  });
+
   test("when the start station is not in the machine", async () => {
     const host = new FakeHost();
     const { runners } = fakeRunners({ fake: [pass()] });
@@ -1978,5 +2071,174 @@ describe("the commands a session may run", () => {
     const { runners, calls } = fakeRunners({ fake: [pass()] });
     await runToStop(validated({ build: { validators: ["unit-checks", "style"] } }), new FakeHost(), runners);
     assert.deepEqual(calls[0]?.commands, ["npm test", "npm run lint"]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Process environments for inputs
+// ---------------------------------------------------------------------------
+
+const INPUT_CHECK = 'sh -c "$HARNESS_INPUT_CHECK"';
+
+/** A machine with one station, judged by one command, taking these optional inputs. */
+function inputMachine(inputs: readonly string[], visitLimit = 1): StateMachine {
+  return {
+    ...machine({ build: { validators: ["check"] } }, visitLimit, Object.fromEntries(inputs.map((name) => [name, { required: false }]))),
+    validators: { check: { command: INPUT_CHECK } },
+  };
+}
+
+/** A station step that starts one `agent` process on the host (with optional extra variables) and replies. */
+function agentStep(reply: Reply = pass(), environment?: ProcessEnvironment): Step {
+  return async (_request, host) => {
+    const process = host.startProcess("agent", [], environment);
+    process.stop();
+    await process.exited;
+    return reply;
+  };
+}
+
+function hostWith(surrounding: Variables = {}, shell?: Shell): FakeHost {
+  const host = new FakeHost();
+  host.surrounding = surrounding;
+  host.shell = shell;
+  return host;
+}
+
+/** Every environment a process of this command got, in the order they started. */
+function processEnvironments(host: FakeHost, command: "sh" | "agent"): Variables[] {
+  return host.started.filter((process) => process.command === command).map(({ variables }) => variables);
+}
+
+describe("a validator command's environment", () => {
+  test("holds the input the run was started with", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [pass()] });
+    await runToStop(inputMachine(["check"]), host, runners, { check: "npm test" });
+    assert.deepEqual(processEnvironments(host, "sh"), [{ HARNESS_INPUT_CHECK: "npm test" }]);
+  });
+
+  test("holds every input the run was started with", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [pass()] });
+    await runToStop(inputMachine(["check", "ticket"]), host, runners, { check: "npm test", ticket: "42" });
+    assert.deepEqual(processEnvironments(host, "sh"), [{ HARNESS_INPUT_CHECK: "npm test", HARNESS_INPUT_TICKET: "42" }]);
+  });
+
+  test("names an input's variable in capitals, with dashes as underscores", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [pass()] });
+    await runToStop(inputMachine(["acceptance-command"]), host, runners, { "acceptance-command": "npm test" });
+    assert.deepEqual(processEnvironments(host, "sh"), [{ HARNESS_INPUT_ACCEPTANCE_COMMAND: "npm test" }]);
+  });
+
+  test("holds an input whose name starts with a digit or has an underscore", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [pass()] });
+    await runToStop(inputMachine(["2nd_try"]), host, runners, { "2nd_try": "yes" });
+    assert.deepEqual(processEnvironments(host, "sh"), [{ HARNESS_INPUT_2ND_TRY: "yes" }]);
+  });
+
+  test("keeps the surrounding PATH when an input is named path", async () => {
+    const host = hostWith({ PATH: "/usr/bin" });
+    const { runners } = fakeRunners({ fake: [pass()] });
+    await runToStop(inputMachine(["path"]), host, runners, { path: "src" });
+    assert.deepEqual(processEnvironments(host, "sh"), [{ PATH: "/usr/bin", HARNESS_INPUT_PATH: "src" }]);
+  });
+
+  test("holds the run's value when the surrounding environment has another", async () => {
+    const host = hostWith({ HARNESS_INPUT_CHECK: "stale" });
+    const { runners } = fakeRunners({ fake: [pass()] });
+    await runToStop(inputMachine(["check"]), host, runners, { check: "npm test" });
+    assert.deepEqual(processEnvironments(host, "sh"), [{ HARNESS_INPUT_CHECK: "npm test" }]);
+  });
+
+  test("leaves an optional input the run was not given unset, whatever the surrounding environment has", async () => {
+    const host = hostWith({ HARNESS_INPUT_CHECK: "stale" });
+    const { runners } = fakeRunners({ fake: [pass()] });
+    await runToStop(inputMachine(["check"]), host, runners);
+    assert.deepEqual(processEnvironments(host, "sh"), [{}]);
+  });
+
+  test("holds an input given as empty text as an empty value", async () => {
+    const host = hostWith({ HARNESS_INPUT_CHECK: "stale" });
+    const { runners } = fakeRunners({ fake: [pass()] });
+    await runToStop(inputMachine(["check"]), host, runners, { check: "" });
+    assert.deepEqual(processEnvironments(host, "sh"), [{ HARNESS_INPUT_CHECK: "" }]);
+  });
+
+  test("gets quotes and shell characters as a plain value, with the command's text as the config has it", async () => {
+    const hostile = `"; touch owned; echo '$(whoami)' \`id\` \\ | & \n done`;
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [pass()] });
+    await runToStop(inputMachine(["check"]), host, runners, { check: hostile });
+    const shells = host.started.filter(({ command }) => command === "sh");
+    assert.deepEqual(shells, [{ command: "sh", args: ["-c", INPUT_CHECK], variables: { HARNESS_INPUT_CHECK: hostile } }]);
+  });
+});
+
+describe("a validator command that reads an input", () => {
+  const onlyGood: Shell = (_script, variables) => (variables["HARNESS_INPUT_CHECK"] === "good" ? 0 : 3);
+  const onlyBadFails: Shell = (_script, variables) => (variables["HARNESS_INPUT_CHECK"] === "bad" ? 3 : 0);
+
+  test("passes the station on a value it accepts", async () => {
+    const { runners } = fakeRunners({ fake: [pass()] });
+    const end = await runToStop(inputMachine(["check"]), hostWith({}, onlyGood), runners, { check: "good" });
+    assert.equal(end.outcome, "pass");
+  });
+
+  test("does not pass the station on a value it refuses", async () => {
+    const { runners } = fakeRunners({ fake: [pass()] });
+    const end = await runToStop(inputMachine(["check"]), hostWith({}, onlyBadFails), runners, { check: "bad" });
+    assert.notEqual(end.outcome, "pass");
+  });
+});
+
+describe("a station session's environment", () => {
+  test("holds the run's inputs in a new session", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [agentStep()] });
+    await runToStop(inputMachine(["check"]), host, runners, { check: "npm test" });
+    assert.deepEqual(processEnvironments(host, "agent"), [{ HARNESS_INPUT_CHECK: "npm test" }]);
+  });
+
+  test("leaves an optional input the run was not given unset, whatever the surrounding environment has", async () => {
+    const host = hostWith({ HARNESS_INPUT_CHECK: "stale" });
+    const { runners } = fakeRunners({ fake: [agentStep()] });
+    await runToStop(inputMachine(["check"]), host, runners);
+    assert.deepEqual(processEnvironments(host, "agent"), [{}]);
+  });
+
+  test("keeps a runner's own process variables alongside the run's inputs", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [agentStep(pass(), { RUNNER_FLAG: "1" })] });
+    await runToStop(inputMachine(["check"]), host, runners, { check: "npm test" });
+    assert.deepEqual(processEnvironments(host, "agent"), [{ HARNESS_INPUT_CHECK: "npm test", RUNNER_FLAG: "1" }]);
+  });
+
+  test("gives a rerun of a failed command the exit code the engine got", async () => {
+    const shell: Shell = (_script, variables) => ({ bad: 3 })[variables["HARNESS_INPUT_CHECK"] ?? ""] ?? 99;
+    const host = hostWith({}, shell);
+    const { runners } = fakeRunners({ fake: [agentStep(), agentStep()] });
+    await runToStop(inputMachine(["check"], 2), host, runners, { check: "bad" });
+    const resumed = processEnvironments(host, "agent")[1];
+    assert.ok(resumed, "expected the failed validator to resume the session");
+    assert.equal(shell(INPUT_CHECK, resumed), 3);
+  });
+
+  test("holds the run's inputs after the user answered, even on an engine that did not start the run", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [agentStep(halt("Which one?")), agentStep()] });
+    const { id } = await runToStop(inputMachine(["check"], 2), host, runners, { check: "npm test" });
+    await answerToStop(id, "That one", host, runners);
+    assert.deepEqual(processEnvironments(host, "agent")[1], { HARNESS_INPUT_CHECK: "npm test" });
+  });
+
+  test("holds the run's inputs for the validator command that runs after an answer", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [agentStep(halt("Which one?")), agentStep()] });
+    const { id } = await runToStop(inputMachine(["check"], 2), host, runners, { check: "npm test" });
+    await answerToStop(id, "That one", host, runners);
+    assert.deepEqual(processEnvironments(host, "sh"), [{ HARNESS_INPUT_CHECK: "npm test" }]);
   });
 });

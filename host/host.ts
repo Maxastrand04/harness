@@ -31,6 +31,9 @@ export interface HostProcess {
   stop(): void;
 }
 
+/** Changes to the environment a process starts with, keyed by variable name. `undefined` removes the variable. */
+export type ProcessEnvironment = Readonly<Record<string, string | undefined>>;
+
 /**
  * The program the engine runs inside, for one project folder (ADR-0006). The
  * engine reaches storage, progress display and processes only through this.
@@ -101,9 +104,10 @@ export interface Host {
    *
    * @param command The program to run.
    * @param args Its arguments, passed as given with no shell.
+   * @param environment Environment variables laid over the host's own for this process, keyed by name. One set to `undefined` is left unset. Defaults to none.
    * @returns The running process.
    */
-  startProcess(command: string, args: readonly string[]): HostProcess;
+  startProcess(command: string, args: readonly string[], environment?: ProcessEnvironment): HostProcess;
 
   /**
    * Let time pass, such as between two looks at the PR's CI checks (ADR-0006).

@@ -12,10 +12,12 @@ import type {
   StationSource,
   TransitionsSource,
 } from "./config-checks.ts";
+import { InputNameClashError } from "./errors/input-name-clash.ts";
 import { UnknownVersionControlError } from "./errors/unknown-version-control.ts";
+import { findInputClashes } from "./inputs.ts";
 import { messageOf } from "./message.ts";
 import { RESUME } from "./machine.ts";
-import type { StateMachine, StationDefinition, ValidatorDefinition } from "./machine.ts";
+import type { InputDeclaration, StateMachine, StationDefinition, ValidatorDefinition } from "./machine.ts";
 
 /** One runner's settings from the global config's `runners` section (ADR-0002). */
 export interface RunnerSettings {
@@ -53,7 +55,8 @@ export type ConfigProblemKind =
   | "runner-not-installed"
   | "unknown-validator"
   | "unknown-version-control"
-  | "reserved-station-name";
+  | "reserved-station-name"
+  | "input-name-clash";
 
 /** One thing wrong with the config, and where it is. */
 export interface ConfigProblem {
@@ -115,7 +118,10 @@ export async function loadConfig(options: LoadConfigOptions): Promise<LoadResult
 
   const config = globalFile.value as GlobalConfig;
   const repoConfig = (repoFile.value ?? {}) as RepoConfig;
-  const unknownModules = [
+  const globalProblems = [
+    ...Object.entries(config.stateMachines).flatMap(([name, source]) =>
+      inputClashProblems(globalPath, `${machinePointer(name)}/inputs`, source.inputs),
+    ),
     ...Object.entries(config.stateMachines).flatMap(([name, source]) =>
       versionControlProblems(globalPath, `${machinePointer(name)}/validators`, source.validators, versionControls),
     ),
@@ -123,12 +129,12 @@ export async function loadConfig(options: LoadConfigOptions): Promise<LoadResult
   ];
   const machine = ownValue(config.stateMachines, machineName);
   if (machine === undefined) {
-    return { ok: false, problems: [unknownMachine(globalPath, machineName), ...unknownModules] };
+    return { ok: false, problems: [unknownMachine(globalPath, machineName), ...globalProblems] };
   }
 
   const validators = { ...machine.validators, ...repoConfig.validators };
   const broken = await nameProblems({ machineName, machine, config, validators, host, runners });
-  const problems = [...broken.map((problem) => ({ ...problem, file: globalPath })), ...unknownModules];
+  const problems = [...broken.map((problem) => ({ ...problem, file: globalPath })), ...globalProblems];
   if (problems.length > 0) return { ok: false, problems };
 
   return {
@@ -192,6 +198,20 @@ function wholeFileProblem(kind: ConfigProblemKind, file: string, message: string
 function schemaProblems(file: string, value: unknown, check: Check): ConfigProblem[] {
   if (value === undefined) return [];
   return check(value, "").map((finding) => ({ kind: "schema", file, ...finding }));
+}
+
+/** Check that no two inputs in one `inputs` section map to the same environment variable. */
+function inputClashProblems(
+  file: string,
+  at: string,
+  inputs: Readonly<Record<string, InputDeclaration>> | undefined,
+): ConfigProblem[] {
+  return findInputClashes(Object.keys(inputs ?? {})).map(({ inputs: clashing, variable }) => ({
+    kind: "input-name-clash",
+    file,
+    pointer: at,
+    message: new InputNameClashError(clashing, variable).message,
+  }));
 }
 
 /** Check that every CI validator in one `validators` section names a module the harness has. */
