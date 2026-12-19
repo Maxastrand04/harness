@@ -1,10 +1,12 @@
 import type { Register } from "claude-code";
 import { messageOf } from "../../engine/message.ts";
-import type { RunSnapshot } from "../../engine/snapshot.ts";
-import { claudeCodeHost, folderRunKey } from "./host.ts";
+import { claudeCodeHost, restoreRun } from "./host.ts";
+import { tellMainAgent } from "./message.ts";
 import { parseRunCommand } from "./run-command.ts";
 import { Runs } from "./runs.ts";
 import { ANSWER_TOOL, END_TOOL, RUN_COMMAND, START_TOOL } from "./tools.ts";
+
+const NOT_STARTED = "Harness session has not started";
 
 /**
  * Load the harness into a Claude Code session. Claude Code calls it when the
@@ -21,17 +23,8 @@ export const register: Register = (on) => {
   on("session.start", async ($, e, next) => {
     const result = await next(e);
     const projectFolder = result.cwd;
-    const host = claudeCodeHost($, projectFolder);
-    const tell = async (text: string): Promise<void> => {
-      await $.clock.sleep(0);
-      await $.prompt.submit({ text });
-    };
-    runs = new Runs(host, projectFolder, tell);
-
-    const stored = (await $.store.get(folderRunKey(projectFolder))) as RunSnapshot | undefined;
-    if (stored !== undefined) {
-      await $.state.set({ plugin: "harness", key: "run" }, stored);
-    }
+    runs = new Runs(claudeCodeHost($, projectFolder), projectFolder, (text) => tellMainAgent($, text));
+    await restoreRun($, projectFolder);
 
     await $.command.register(RUN_COMMAND);
     await $.tool.register(START_TOOL);
@@ -41,46 +34,48 @@ export const register: Register = (on) => {
   });
 
   on("command.run", { command: RUN_COMMAND.name }, async (_, e) => {
-    if (runs === undefined) return { text: "Harness session has not started" };
+    if (runs === undefined) return { text: NOT_STARTED };
     try {
-      const parsed = parseRunCommand(e.args ?? "");
-      const id = await runs.start(parsed.machine, parsed.inputs);
-      return { text: `Started run ${id}` };
+      const { machine, inputs } = parseRunCommand(e.args ?? "");
+      return { text: `Started run ${await runs.start(machine, inputs)}` };
     } catch (error) {
       return { text: messageOf(error) };
     }
   });
 
-  on("tool.call", { tool: "mcp__harness__start" }, async (_, e) => {
-    if (runs === undefined) return { deny: "Harness session has not started" };
-    try {
-      const input = e as unknown as { machine: string; inputs?: Readonly<Record<string, string>> };
-      const id = await runs.start(input.machine, input.inputs ?? {});
-      return { result: { id } };
-    } catch (error) {
-      return { deny: messageOf(error) };
-    }
-  });
+  on("tool.call", { tool: "mcp__harness__start" }, (_, e) =>
+    toolResult(runs, async (started) => {
+      const { machine, inputs = {} } = e as unknown as { machine: string; inputs?: Readonly<Record<string, string>> };
+      return { id: await started.start(machine, inputs) };
+    }),
+  );
 
-  on("tool.call", { tool: "mcp__harness__answer" }, async (_, e) => {
-    if (runs === undefined) return { deny: "Harness session has not started" };
-    try {
-      const input = e as unknown as { run: string; answer: string };
-      await runs.answer(input.run, input.answer);
-      return { result: { ok: true } };
-    } catch (error) {
-      return { deny: messageOf(error) };
-    }
-  });
+  on("tool.call", { tool: "mcp__harness__answer" }, (_, e) =>
+    toolResult(runs, async (started) => {
+      const { run, answer } = e as unknown as { run: string; answer: string };
+      await started.answer(run, answer);
+      return { ok: true };
+    }),
+  );
 
-  on("tool.call", { tool: "mcp__harness__end" }, async (_, e) => {
-    if (runs === undefined) return { deny: "Harness session has not started" };
-    try {
-      const input = e as unknown as { run: string };
-      await runs.end(input.run);
-      return { result: { ok: true } };
-    } catch (error) {
-      return { deny: messageOf(error) };
-    }
-  });
+  on("tool.call", { tool: "mcp__harness__end" }, (_, e) =>
+    toolResult(runs, async (started) => {
+      const { run } = e as unknown as { run: string };
+      await started.end(run);
+      return { ok: true };
+    }),
+  );
 };
+
+/** What a tool call gives the main agent: what the work returned, or why it was refused. */
+async function toolResult<T>(
+  runs: Runs | undefined,
+  work: (runs: Runs) => Promise<T>,
+): Promise<{ result: T } | { deny: string }> {
+  if (runs === undefined) return { deny: NOT_STARTED };
+  try {
+    return { result: await work(runs) };
+  } catch (error) {
+    return { deny: messageOf(error) };
+  }
+}

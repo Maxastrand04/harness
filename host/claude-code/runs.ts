@@ -1,4 +1,5 @@
 import { loadConfig } from "../../engine/config.ts";
+import type { LoadedConfig } from "../../engine/config.ts";
 import { NoHaltedRunError } from "../../engine/errors/no-halted-run.ts";
 import { messageOf } from "../../engine/message.ts";
 import { Engine } from "../../engine/run.ts";
@@ -46,18 +47,11 @@ export class Runs {
    * @throws {UnknownInputError} The state machine does not declare one of the inputs.
    */
   async start(machine: string, inputs: Readonly<Record<string, string>>): Promise<string> {
-    const loaded = await loadConfig({
-      machine,
-      repoRoot: this.projectFolder,
-      host: this.host,
-      runners: runnerTable({}),
-      versionControls: VERSION_CONTROLS,
-    });
-    if (!loaded.ok) throw new ConfigProblemsError(loaded.problems);
+    const config = await this.configFor(machine);
     const active = await this.engine.start({
-      machine: loaded.config.machine,
+      machine: config.machine,
       inputs,
-      runners: runnerTable(loaded.config.runners),
+      runners: runnerTable(config.runners),
       versionControls: VERSION_CONTROLS,
     });
     this.watch(active.finished);
@@ -77,18 +71,11 @@ export class Runs {
   async answer(id: string, answer: string): Promise<void> {
     const run = await this.host.loadSnapshot(id);
     if (run?.status !== "halted") throw new NoHaltedRunError(id);
-    const loaded = await loadConfig({
-      machine: run.machine.name,
-      repoRoot: this.projectFolder,
-      host: this.host,
-      runners: runnerTable({}),
-      versionControls: VERSION_CONTROLS,
-    });
-    if (!loaded.ok) throw new ConfigProblemsError(loaded.problems);
+    const config = await this.configFor(run.machine.name);
     const active = await this.engine.answer({
       id,
       answer,
-      runners: runnerTable(loaded.config.runners),
+      runners: runnerTable(config.runners),
       versionControls: VERSION_CONTROLS,
     });
     this.watch(active.finished);
@@ -105,6 +92,20 @@ export class Runs {
     await this.engine.end(id);
   }
 
+  /** Load the config for a state machine, or throw its problems. */
+  private async configFor(machine: string): Promise<LoadedConfig> {
+    const loaded = await loadConfig({
+      machine,
+      repoRoot: this.projectFolder,
+      host: this.host,
+      runners: runnerTable({}),
+      versionControls: VERSION_CONTROLS,
+    });
+    if (!loaded.ok) throw new ConfigProblemsError(loaded.problems);
+    return loaded.config;
+  }
+
+  /** Tell the main agent when the run breaks. A halt or an end is reported through the host's progress instead. */
   private watch(finished: Promise<unknown>): void {
     void finished.catch((error) => {
       void this.tell(`Run failed because its state could not be saved: ${messageOf(error)}`).catch(() => {});

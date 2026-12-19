@@ -1,5 +1,6 @@
 import type { Host } from "../host/host.ts";
-import type { DeniedCall, Runner, RunnerTable, StationReport } from "../runner/runner.ts";
+import { distinctCalls } from "../runner/runner.ts";
+import type { DeniedCall, Runner,RunnerTable, StationReport } from "../runner/runner.ts";
 import type { VersionControlTable } from "../vc/vc.ts";
 import { InputNameClashError } from "./errors/input-name-clash.ts";
 import { InvalidInputNameError } from "./errors/invalid-input-name.ts";
@@ -360,34 +361,17 @@ async function follow(run: RunSnapshot, report: StationReport, session: SessionR
     ...run,
     session,
     stations: { ...run.stations, [run.current]: report.result },
-    denied: mergeDenied(run.denied, run.current, report.denied),
+    denied: deniedAfter(run, report.denied),
   };
   if (report.result === "halt") return halt(reported, report.question ?? report.reason, wiring);
   if (report.result === "fail") return followFail(reported, report.reason, session, wiring);
   return validate(reported, session, wiring);
 }
 
-function mergeDenied(
-  existing: Readonly<Record<string, readonly DeniedCall[]>>,
-  station: string,
-  added: readonly DeniedCall[],
-): Readonly<Record<string, readonly DeniedCall[]>> {
-  if (added.length === 0) return existing;
-  const previous = existing[station] ?? [];
-  const seen = new Set(previous.map(deniedKey));
-  const combined = [...previous];
-  for (const call of added) {
-    const key = deniedKey(call);
-    if (!seen.has(key)) {
-      seen.add(key);
-      combined.push(call);
-    }
-  }
-  return { ...existing, [station]: combined };
-}
-
-function deniedKey(call: DeniedCall): string {
-  return JSON.stringify([call.tool, call.target]);
+/** The run's denied calls, with those of the current station's latest visit added under its name. */
+function deniedAfter(run: RunSnapshot, added: readonly DeniedCall[]): RunSnapshot["denied"] {
+  if (added.length === 0) return run.denied;
+  return { ...run.denied, [run.current]: distinctCalls([...(run.denied[run.current] ?? []), ...added]) };
 }
 
 /** Act on a fail the current station reported itself. With no fail transition, the run ends. */

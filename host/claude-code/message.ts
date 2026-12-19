@@ -1,4 +1,19 @@
+import type { EngineInterface } from "claude-code";
 import type { RunSnapshot } from "../../engine/snapshot.ts";
+import type { DeniedCall } from "../../runner/runner.ts";
+
+/**
+ * Send the main agent a message. Call it when something happened to a run that
+ * the user should hear about. It starts a turn once the chat is idle.
+ *
+ * @param $ The session's mod interface.
+ * @param text The message's text.
+ * @returns Resolves once Claude Code has taken the message.
+ */
+export async function tellMainAgent($: EngineInterface, text: string): Promise<void> {
+  await $.clock.sleep(0);
+  await $.prompt.submit({ text });
+}
 
 /**
  * Write what the main agent is told when a run halts or ends. A halt gives the
@@ -9,25 +24,26 @@ import type { RunSnapshot } from "../../engine/snapshot.ts";
  * @returns The message's text.
  */
 export function runMessage(run: RunSnapshot): string {
-  if (run.status === "halted") {
-    return [
-      `Run ${run.id} (${run.machine.name}) halted at station "${run.current}".`,
-      run.question ?? "No question was provided.",
-      `Ask the user, then call mcp__harness__answer with run "${run.id}" and their answer.`,
-    ].join("\n");
-  }
-  const outcome = run.outcome ?? "ended";
-  const lines = [`Run ${run.id} (${run.machine.name}) ended with outcome: ${outcome} (station "${run.current}").`];
-  if (run.question !== undefined) lines.push(run.question);
-  const deniedEntries = Object.entries(run.denied).filter(([, calls]) => calls.length > 0);
-  if (deniedEntries.length > 0) {
-    lines.push("Denied calls:");
-    for (const [station, calls] of deniedEntries) {
-      lines.push(`- ${station}:`);
-      for (const call of calls) {
-        lines.push(`  - ${call.target === undefined ? call.tool : `${call.tool}(${call.target})`}`);
-      }
-    }
-  }
-  return lines.join("\n");
+  return (run.status === "halted" ? haltLines(run) : endLines(run)).join("\n");
+}
+
+function haltLines(run: RunSnapshot): string[] {
+  return [
+    `Run ${run.id} (${run.machine.name}) halted at station "${run.current}".`,
+    run.question ?? "No question was provided.",
+    `Ask the user, then call mcp__harness__answer with run "${run.id}" and their answer.`,
+  ];
+}
+
+function endLines(run: RunSnapshot): string[] {
+  const denied = Object.entries(run.denied).flatMap(([station, calls]) => [`- ${station}:`, ...calls.map(deniedLine)]);
+  return [
+    `Run ${run.id} (${run.machine.name}) ended with outcome: ${run.outcome} (station "${run.current}").`,
+    ...(run.question === undefined ? [] : [run.question]),
+    ...(denied.length === 0 ? [] : ["Denied calls:", ...denied]),
+  ];
+}
+
+function deniedLine({ tool, target }: DeniedCall): string {
+  return `  - ${target === undefined ? tool : `${tool}(${target})`}`;
 }

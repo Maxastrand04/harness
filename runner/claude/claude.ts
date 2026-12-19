@@ -1,7 +1,7 @@
 import type { RunnerSettings } from "../../engine/config.ts";
 import type { Host } from "../../host/host.ts";
 import { SessionFailedError } from "../errors/session-failed.ts";
-import { REPORT_SCHEMA } from "../runner.ts";
+import { REPORT_SCHEMA, distinctCalls } from "../runner.ts";
 import type { DeniedCall, Runner, RunnerFactory, StationReport, StationRequest } from "../runner.ts";
 import { answerIn, finished, modelRejected, printedBy, readSession, refusedCalls } from "./output.ts";
 import type { SessionOutput } from "./output.ts";
@@ -142,6 +142,5 @@ function usableSession(output: SessionOutput, model: string, resumed: string | u
 
 /** Each distinct refused call that neither list settles, in the order first asked. */
 function deniedCalls(output: SessionOutput, permissions: Permissions, folders: Folders): DeniedCall[] {
-  const distinct = new Map(refusedCalls(output).map((call) => [JSON.stringify([call.tool, call.target]), call]));
-  return [...distinct.values()].filter((call) => !covered(call, permissions, folders));
+  return distinctCalls(refusedCalls(output)).filter((call) => !covered(call, permissions, folders));
 }

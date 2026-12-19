@@ -13,3 +13,15 @@ export async function currentRun($: EngineInterface): Promise<RunSnapshot | unde
   const entry = await $.state.get({ plugin: "harness", key: "run" });
   return entry.value as RunSnapshot | undefined;
 }
+
+/**
+ * Put a run into session state, where `currentRun` finds it. Call it at every
+ * transition. Whatever drew the run is drawn again.
+ *
+ * @param $ The session's mod interface.
+ * @param run The run's snapshot.
+ * @returns Resolves once session state holds the run.
+ */
+export async function showRun($: EngineInterface, run: RunSnapshot): Promise<void> {
+  await $.state.set({ plugin: "harness", key: "run" }, run);
+}
