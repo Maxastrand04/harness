@@ -206,8 +206,7 @@ function inputClashProblems(
   at: string,
   inputs: Readonly<Record<string, InputDeclaration>> | undefined,
 ): ConfigProblem[] {
-  if (inputs === undefined) return [];
-  return findInputClashes(Object.keys(inputs)).map(({ inputs: clashing, variable }) => ({
+  return findInputClashes(Object.keys(inputs ?? {})).map(({ inputs: clashing, variable }) => ({
     kind: "input-name-clash",
     file,
     pointer: at,

@@ -12,18 +12,14 @@ export interface InputClash {
   readonly inputs: readonly string[];
 }
 
-/**
- * The environment variable name for a declared input (ADR-0025).
- *
- * @param name The input's name, as declared in the machine.
- * @returns `HARNESS_INPUT_` followed by the name in capitals with dashes as underscores.
- */
-export function inputVariable(name: string): string {
+/** The environment variable name for a declared input (ADR-0025). */
+function inputVariable(name: string): string {
   return `HARNESS_INPUT_${name.toUpperCase().replaceAll("-", "_")}`;
 }
 
 /**
  * Find every group of input names that map to the same environment variable.
+ * Call it before a run starts, since such names cannot both be read.
  *
  * @param names The declared input names, in declaration order.
  * @returns One entry per variable claimed by more than one name.
@@ -44,13 +40,12 @@ export function findInputClashes(names: readonly string[]): InputClash[] {
 }
 
 /**
- * Build the process environment overlay for a run's inputs. Given inputs get
- * their value; declared optional inputs that were not given get `undefined` so
- * any surrounding value is removed.
+ * Build the environment that gives a run's processes its inputs. Call it when
+ * the run starts or continues, before any of its processes do.
  *
  * @param machine The run's state machine.
  * @param inputs The input values the run was started with.
- * @returns Environment entries keyed by `HARNESS_INPUT_*` variable name.
+ * @returns One variable per declared input, `undefined` for one the run was not given.
  */
 export function inputEnvironment(
   machine: StateMachine,

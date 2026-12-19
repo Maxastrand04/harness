@@ -1,4 +1,4 @@
-import type { Host, HostProcess } from "../host/host.ts";
+import type { Host, HostProcess, ProcessEnvironment } from "../host/host.ts";
 
 /** The exit code of a process ended by SIGTERM, which one refused after the stop reports too. */
 const STOPPED_EXIT_CODE = 143;
@@ -44,12 +44,14 @@ export class LiveRun {
 
   /**
    * Give the run its own view of the host. Build the run's runners and
-   * validators on it, so that `stop` reaches every process and wait of theirs.
+   * validators on it, so that `stop` reaches every process and wait of theirs,
+   * and every process gets the run's environment.
    *
    * @param host The host the run belongs to.
+   * @param runEnvironment The variables every process of the run starts with, such as its inputs (ADR-0025).
    * @returns A host that starts no process and waits for nothing once the run is stopped.
    */
-  viewOf(host: Host): Host {
+  viewOf(host: Host, runEnvironment: ProcessEnvironment): Host {
     return {
       saveSnapshot: (snapshot) => host.saveSnapshot(snapshot),
       loadSnapshot: (id) => host.loadSnapshot(id),
@@ -59,7 +61,9 @@ export class LiveRun {
       environmentVariable: (name) => host.environmentVariable(name),
       homeFolder: () => host.homeFolder(),
       startProcess: (command, args, environment) =>
-        this.stopRequested ? refusedProcess() : this.track(host.startProcess(command, args, environment)),
+        this.stopRequested
+          ? refusedProcess()
+          : this.track(host.startProcess(command, args, { ...runEnvironment, ...environment })),
       wait: (milliseconds) =>
         this.stopRequested ? Promise.resolve() : Promise.race([host.wait(milliseconds), this.stopSignal]),
     };
