@@ -2,6 +2,7 @@ import type { EngineInterface } from "claude-code";
 import { messageOf } from "../../engine/message.ts";
 import type { HostProcess, ProcessEnvironment } from "../host.ts";
 import { COULD_NOT_START, NO_SUCH_COMMAND, STOPPED } from "../process.ts";
+import { isNotFound } from "./not-found.ts";
 
 /**
  * Start a process for the engine through the mod's process API. The host calls
@@ -32,9 +33,8 @@ export function startProcess(
 
   async function* readLines(): AsyncGenerator<string> {
     if (stopped) return reportExit(STOPPED);
-    let exitCode: number;
     const unfinished = { stdout: "", stderr: "" };
-    let problem: string | undefined;
+    let ending: Ending;
     try {
       child = $.process.spawn({ argv, cwd: folder, env });
       let step = await child.next();
@@ -45,21 +45,15 @@ export function startProcess(
         yield* lines.map(withoutCarriageReturn);
         step = await child.next();
       }
-      exitCode = step.value?.code ?? STOPPED;
+      ending = { exitCode: step.value?.code ?? STOPPED, problem: [] };
     } catch (error) {
-      const reason = messageOf(error);
-      if (stopped) exitCode = STOPPED;
-      else if (reason.includes("ENOENT")) exitCode = NO_SUCH_COMMAND;
-      else {
-        exitCode = COULD_NOT_START;
-        problem = reason;
-      }
+      ending = stopped ? { exitCode: STOPPED, problem: [] } : endingAfter(error);
     }
     for (const line of [unfinished.stdout, unfinished.stderr]) {
       if (line !== "") yield withoutCarriageReturn(line);
     }
-    if (problem !== undefined) yield* problem.split("\n");
-    reportExit(exitCode);
+    yield* ending.problem;
+    reportExit(ending.exitCode);
   }
 
   return {
@@ -70,6 +64,17 @@ export function startProcess(
       void child?.return(undefined as never);
     },
   };
+}
+
+/** How a process ended, and the lines that say why when it could not start. */
+interface Ending {
+  readonly exitCode: number;
+  readonly problem: readonly string[];
+}
+
+function endingAfter(error: unknown): Ending {
+  if (isNotFound(error)) return { exitCode: NO_SUCH_COMMAND, problem: [] };
+  return { exitCode: COULD_NOT_START, problem: messageOf(error).split("\n") };
 }
 
 function variablesToSet(environment: ProcessEnvironment): Record<string, string> {

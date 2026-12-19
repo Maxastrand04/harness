@@ -1,6 +1,6 @@
 import type { EngineInterface } from "claude-code";
 import type { RunSnapshot } from "../../engine/snapshot.ts";
-/**  Gives session state the `harness.run` key. Types only, so nothing loads at run time. */
+/** Gives session state the `harness.run` key. Types only, so nothing loads at run time. */
 import type {} from "./contract.d.ts";
 
 /**

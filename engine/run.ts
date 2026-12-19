@@ -1,6 +1,6 @@
 import type { Host } from "../host/host.ts";
 import { distinctCalls } from "../runner/runner.ts";
-import type { DeniedCall, Runner,RunnerTable, StationReport } from "../runner/runner.ts";
+import type { DeniedCall, Runner, RunnerTable, StationReport } from "../runner/runner.ts";
 import type { VersionControlTable } from "../vc/vc.ts";
 import { InputNameClashError } from "./errors/input-name-clash.ts";
 import { InvalidInputNameError } from "./errors/invalid-input-name.ts";
