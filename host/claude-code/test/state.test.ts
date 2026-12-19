@@ -1,7 +1,7 @@
 import { describe, expect, test } from "claude-code/testing";
 import type { EngineInterface } from "claude-code";
-import type { RunSnapshot } from "../../engine/snapshot.ts";
-import { currentRun, showRun } from "./state.ts";
+import type { RunSnapshot } from "../../../engine/snapshot.ts";
+import { currentRun, showRun } from "../state.ts";
 
 function fakeState(initial: unknown = undefined): EngineInterface {
   let held = initial;

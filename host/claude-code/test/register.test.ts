@@ -1,7 +1,7 @@
 import { describe, expect, test } from "claude-code/testing";
 import type { Engine } from "claude-code/testing";
 import type { On } from "claude-code";
-import type { RunSnapshot } from "../../engine/snapshot.ts";
+import type { RunSnapshot } from "../../../engine/snapshot.ts";
 
 // ---------------------------------------------------------------------------
 // The world beneath the mod: files, storage, session state, the chat, and a
