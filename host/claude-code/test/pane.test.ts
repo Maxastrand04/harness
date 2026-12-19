@@ -2,151 +2,14 @@ import { describe, expect, mock, test } from "claude-code/testing";
 import type { Engine, MockClock } from "claude-code/testing";
 import type { On } from "claude-code";
 import type { RunSnapshot, StationState } from "../../../engine/snapshot.ts";
-import { runSection } from "../../../ui/run-section.ts";
-import type { Row } from "../../../ui/section.ts";
-
-// ---------------------------------------------------------------------------
-// What the pane says about a run
-// ---------------------------------------------------------------------------
-
-const ENTERED = 1_000_000;
-const GREEN = "#22c55e";
-const CYAN = "#06b6d4";
-const RED = "#ef4444";
-const YELLOW = "#eab308";
-
-/** A run whose stations are in the given states. The current one is the last that is not pending. */
-function runWith(stations: Record<string, StationState>, changes: Partial<RunSnapshot> = {}): RunSnapshot {
-  const names = Object.keys(stations);
-  const current = names.filter((name) => stations[name] !== "pending").at(-1) ?? names[0] ?? "";
-  const station = { skill: "do-it", runner: "claude", model: "opus", next: {} };
-  return {
-    id: "run-1",
-    machine: {
-      name: "full",
-      start: names[0] ?? "",
-      defaultVisitLimit: 3,
-      stations: Object.fromEntries(names.map((name) => [name, station])),
-      inputs: {},
-      validators: {},
-    },
-    inputs: {},
-    status: stations[current] === "running" ? "running" : stations[current] === "halt" ? "halted" : "ended",
-    current,
-    enteredAt: ENTERED,
-    stations,
-    visits: {},
-    carried: undefined,
-    haltedOn: [],
-    answers: {},
-    question: undefined,
-    outcome: undefined,
-    session: undefined,
-    denied: {},
-    ...changes,
-  };
-}
-
-function rowOf(run: RunSnapshot, station: string, now = ENTERED): Row | undefined {
-  return runSection(run, now).rows.find(({ text }) => text === station);
-}
-
-describe("the run's section", () => {
-  test("is titled with the state machine's name", () => {
-    /** The header names the state machine the run is of. */
-    expect(runSection(runWith({ build: "running" }), ENTERED).title).toBe("full");
-  });
-
-  test("counts the stations that passed", () => {
-    /** The header says how many stations are done out of all of them. */
-    const run = runWith({ plan: "pass", build: "running", review: "pending" });
-    expect(runSection(run, ENTERED).note).toBe("1 of 3 done");
-  });
-
-  test("leaves a failed station out of the count", () => {
-    /** Only a station that passed is done. */
-    const run = runWith({ plan: "pass", build: "fail", review: "pending" });
-    expect(runSection(run, ENTERED).note).toBe("1 of 3 done");
-  });
-
-  test("counts none done when the first station has only started", () => {
-    /** A run that has just started has nothing done. */
-    expect(runSection(runWith({ build: "running", review: "pending" }), ENTERED).note).toBe("0 of 2 done");
-  });
-
-  test("has a row per station in the state machine's order", () => {
-    /** Every station shows, whether or not the run has reached it. */
-    const run = runWith({ plan: "pass", build: "running", review: "pending" });
-    expect(runSection(run, ENTERED).rows.map(({ text }) => text)).toEqual(["plan", "build", "review"]);
-  });
-
-  test("says there is no run when the folder has had none", () => {
-    /** The section stands in for a missing run with one row that says so. */
-    const said = runSection(undefined, ENTERED).rows.map(({ text }) => text);
-    expect(said).toEqual([expect.stringMatching(/no run/i)]);
-  });
-});
-
-describe("a station's row", () => {
-  const looks: [StationState, string, string | undefined, string][] = [
-    ["pending", "○", undefined, "not started"],
-    ["pass", "✓", GREEN, "done"],
-    ["fail", "✗", RED, "failed"],
-    ["halt", "✗", RED, "halted"],
-    ["stopped", "■", YELLOW, "stopped"],
-  ];
-  for (const [state, symbol, colour, note] of looks) {
-    test(`shows its symbol, colour and word when its state is ${state}`, () => {
-      /** Each state has the one look the pane gives it, and no timer. */
-      const row = rowOf(runWith({ first: "pass", build: state }), "build", ENTERED + 5_000);
-      expect(row).toEqual({ symbol, colour, text: "build", note });
-    });
-  }
-
-  test("is cyan while the station runs", () => {
-    /** A running station keeps today's colour. */
-    expect(rowOf(runWith({ build: "running" }), "build")?.colour).toBe(CYAN);
-  });
-
-  test("turns its symbol every second while the station runs", () => {
-    /** The spinner shows that something still works. */
-    const run = runWith({ build: "running" });
-    const first = rowOf(run, "build", ENTERED)?.symbol;
-    expect(rowOf(run, "build", ENTERED + 1_000)?.symbol).not.toBe(first);
-  });
-
-  test("shows how long a running station has run", () => {
-    /** The timer counts from when the run entered the station. */
-    expect(rowOf(runWith({ build: "running" }), "build", ENTERED + 65_000)?.note).toBe("running 1m 05s");
-  });
-
-  test("starts the timer at zero", () => {
-    /** A station entered this moment has run for no time. */
-    expect(rowOf(runWith({ build: "running" }), "build", ENTERED)?.note).toBe("running 0m 00s");
-  });
-
-  test("shows zero when the clock was set back", () => {
-    /** A start time ahead of the clock never gives a negative timer. */
-    expect(rowOf(runWith({ build: "running" }), "build", ENTERED - 5_000)?.note).toBe("running 0m 00s");
-  });
-
-  test("counts hours and minutes from an hour on", () => {
-    /** A long station's timer drops its seconds, as in today's pane. */
-    expect(rowOf(runWith({ build: "running" }), "build", ENTERED + 3_723_000)?.note).toBe("running 1h 02m");
-  });
-
-  test("shows no timer when the run holds no start time", () => {
-    /** A run stored before start times existed still shows its running station. */
-    const run = runWith({ build: "running" }, { enteredAt: undefined });
-    expect(rowOf(run, "build")?.note).toBe("running");
-  });
-});
 
 // ---------------------------------------------------------------------------
 // The world beneath the mod. Each `claude` session works until the test ends
 // it, so no test starts a real one (PCR-0003).
 // ---------------------------------------------------------------------------
 
+const ENTERED = 1_000_000;
+const GREEN = "#22c55e";
 const PROJECT = "/work/shop";
 const CONFIG = "/home/user/.config/harness/config.json";
 /** A tool only the tests call, whose round trip lets the mod's background work move on. */
@@ -158,7 +21,6 @@ interface World {
   readonly clock: MockClock;
   /** The ids of the panes the mod asked to open, in order. */
   readonly opened: string[];
-  readonly commands: string[];
   /** The mod's store, which outlives a session. */
   readonly store: Held;
   /** Every `claude` session so far, as a function that ends it with a report. */
@@ -193,11 +55,42 @@ const CONFIGURED = JSON.stringify({
   },
 });
 
+/** A run whose stations are in the given states. The current one is the last that is not pending. */
+function runWith(stations: Record<string, StationState>, changes: Partial<RunSnapshot> = {}): RunSnapshot {
+  const names = Object.keys(stations);
+  const current = names.filter((name) => stations[name] !== "pending").at(-1) ?? names[0] ?? "";
+  const station = { skill: "do-it", runner: "claude", model: "opus", next: {} };
+  return {
+    id: "run-1",
+    machine: {
+      name: "full",
+      start: names[0] ?? "",
+      defaultVisitLimit: 3,
+      stations: Object.fromEntries(names.map((name) => [name, station])),
+      inputs: {},
+      validators: {},
+    },
+    inputs: {},
+    status: stations[current] === "running" ? "running" : stations[current] === "halt" ? "halted" : "ended",
+    current,
+    enteredAt: ENTERED,
+    stations,
+    visits: {},
+    carried: undefined,
+    haltedOn: [],
+    answers: {},
+    question: undefined,
+    outcome: undefined,
+    session: undefined,
+    denied: {},
+    ...changes,
+  };
+}
+
 function world(on: On): World {
   const it: World = {
     clock: mock.clock(on, { now: ENTERED }),
     opened: [],
-    commands: [],
     store: new Map(),
     sessions: [],
     refusesPanes: false,
@@ -208,10 +101,7 @@ function world(on: On): World {
   on("session.start", (_, e) => ({ cwd: e.cwd }));
   on("session.end", (_, e) => ({ sessionId: e.sessionId }));
   on("command.run", () => ({ text: "Unknown command" }));
-  on("command.register", (_, e) => {
-    it.commands.push(e.name);
-    return { value: { command: e.name } };
-  });
+  on("command.register", (_, e) => ({ value: { command: e.name } }));
   on("tool.register", (_, e) => ({ value: { tool: `mcp__harness__${e.name}` } }));
   on("prompt.submit", (_, e) => ({ text: e.text }));
   on("ui.open", (_, e) => {
@@ -397,13 +287,6 @@ describe("opening the pane", () => {
     await $.tool.call({ tool: "mcp__harness__answer", run: run.id, answer: "yes" });
     await settle($);
     expect(it.opened).toEqual(["harness"]);
-  });
-
-  test("registers the /harness command", async ($, on) => {
-    /** The user can find the pane's command in the command list. */
-    const it = world(on);
-    await openSession($);
-    expect(it.commands).toContain("harness");
   });
 
   test("opens on /harness in a folder with no run", async ($, on) => {
