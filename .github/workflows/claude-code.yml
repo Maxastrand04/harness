@@ -1,0 +1,22 @@
+name: Claude Code host
+
+# Never on pull requests (PCR-0005). A release pipeline calls it before it packages.
+on:
+  schedule:
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+      - run: npm install --global @anthropic-ai/claude-code@latest
+      - run: npm run check:claude-code

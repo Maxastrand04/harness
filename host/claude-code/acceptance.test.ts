@@ -1,0 +1,961 @@
+import { describe, expect, test } from "claude-code/testing";
+import type { Engine } from "claude-code/testing";
+import type { EngineInterface, On } from "claude-code";
+import type { RunSnapshot } from "../../engine/snapshot.ts";
+import { currentRun } from "./state.ts";
+
+// ---------------------------------------------------------------------------
+// The world beneath the mod: files, storage, session state, the chat, and a
+// scripted `claude` command, so no test starts a real session (PCR-0003).
+// ---------------------------------------------------------------------------
+
+const PROJECT = "/work/shop";
+const OTHER_PROJECT = "/work/blog";
+const HOME = "/home/user";
+const CONFIG = `${HOME}/.config/harness/config.json`;
+
+/** A tool only the tests call. Every call is a round trip that lets the mod's background work move on. */
+const PING = "mcp__test__ping";
+
+type Json = Record<string, unknown>;
+
+/** What one `claude` session prints, piece by piece, and its exit code. `works` keeps it running until it is stopped. */
+interface Script {
+  readonly pieces: readonly string[];
+  readonly exit: number;
+  readonly works?: boolean;
+}
+
+/** A `claude` session the mod started, as the child itself would see it. */
+interface Session {
+  readonly args: readonly string[];
+  readonly prompt: string;
+  readonly folder: string | undefined;
+  readonly variables: Readonly<Record<string, string>>;
+  stopped: boolean;
+}
+
+class World {
+  readonly files = new Map<string, string>();
+  readonly variables: Record<string, string> = { HOME };
+  /** What each `claude` session does, in the order they start. */
+  readonly scripts: Script[] = [];
+  readonly sessions: Session[] = [];
+  /** What the mod told the main agent, in order. */
+  readonly messages: string[] = [];
+  readonly commands: string[] = [];
+  readonly tools: string[] = [];
+  /** The mod's store, which outlives a session. */
+  readonly store = new Map<string, { value: unknown; version: number }>();
+  /** Session state, which a new session starts without. */
+  state = new Map<string, { value: unknown; version: number }>();
+  claudeInstalled = true;
+  /** When set, every write to the mod's store is refused with this reason. */
+  storeBroken: string | undefined = undefined;
+  /** Called as each `claude` session starts. */
+  onSession: () => void = () => {};
+
+  /** The run in session state, as the pane would read it. */
+  get run(): RunSnapshot | undefined {
+    return this.state.get("run")?.value as RunSnapshot | undefined;
+  }
+}
+
+/** Put a world beneath the mod. */
+function world(on: On, config: Json | string = globalConfig()): World {
+  const it = new World();
+  it.files.set(CONFIG, typeof config === "string" ? config : JSON.stringify(config));
+
+  // A timer that is due at once fires, and any other waits for as long as the test lasts.
+  on("clock.now", () => ({ value: 0 }));
+  on("clock.sleep", (_, e, next) => due(e.ms, next.signal));
+  on("clock.after", (_, e, next) => due(e.ms, next.signal));
+  on("clock.every", (_, e, next) => due(e.ms, next.signal));
+  on("tool.call", { tool: PING }, () => ({ result: {} }));
+
+  on("session.start", (_, e) => ({ cwd: e.cwd }));
+  on("command.register", (_, e) => {
+    it.commands.push(e.name);
+    return { value: { command: e.name } };
+  });
+  on("tool.register", (_, e) => {
+    it.tools.push(e.name);
+    return { value: { tool: `mcp__harness__${e.name}` } };
+  });
+  on("prompt.submit", (_, e) => {
+    it.messages.push(e.text);
+    return { text: e.text };
+  });
+
+  on("env.get", (_, e) => ({ value: it.variables[e.name] }));
+  on("fs.read", (_, e) => {
+    const text = it.files.get(e.path);
+    return text === undefined ? { deny: "ENOENT" } : { value: text };
+  });
+  on("fs.exists", (_, e) => ({ value: it.files.has(e.path) }));
+  on("fs.stat", (_, e) => {
+    const text = it.files.get(e.path);
+    if (text === undefined) return { deny: "ENOENT" };
+    return { value: { kind: "file", size: text.length, mtimeMs: 0, isLink: false, version: 1 } };
+  });
+
+  on("store.get", (_, e) => {
+    const { value, version } = it.store.get(e.key) ?? { value: undefined, version: 0 };
+    return { value: e.isVersioned === true ? { value, version } : value };
+  });
+  on("store.set", (_, e) => {
+    if (it.storeBroken !== undefined) return { deny: it.storeBroken };
+    const held = it.store.get(e.key)?.version ?? 0;
+    if (e.ifVersion !== undefined && e.ifVersion !== held) return { value: { isSet: false, version: held } };
+    it.store.set(e.key, { value: JSON.parse(JSON.stringify(e.value)), version: held + 1 });
+    return { value: e.ifVersion === undefined ? undefined : { isSet: true, version: held + 1 } };
+  });
+  on("store.delete", (_, e) => {
+    it.store.delete(e.key);
+    return { value: e.ifVersion === undefined ? undefined : { isDeleted: true, version: 0 } };
+  });
+  on("store.keys", () => ({ value: [...it.store.keys()] }));
+  on("state.get", (_, e) => ({ value: it.state.get(e.key) ?? { value: undefined, version: 0 } }));
+  on("state.set", (_, e) => {
+    const version = (it.state.get(e.key)?.version ?? 0) + 1;
+    it.state.set(e.key, { value: JSON.parse(JSON.stringify(e.value)), version });
+    return { value: { isSet: true, version } };
+  });
+
+  on("process.spawn", async function* (_, e, next) {
+    const child = unwrapped(e.argv, { ...it.variables, ...e.env });
+    if (child.command !== "claude" || !it.claudeInstalled) {
+      throw new Error(`failed to start: ENOENT: Executable not found in $PATH: "${child.command}"`);
+    }
+    if (child.args.includes("--version")) {
+      yield { stream: "stdout", text: "2.1.0 (Claude Code)\n" };
+      return { value: { code: 0, signal: null } };
+    }
+    const session: Session = {
+      args: child.args,
+      prompt: child.args.at(-1) ?? "",
+      folder: e.cwd,
+      variables: child.variables,
+      stopped: false,
+    };
+    it.sessions.push(session);
+    it.onSession();
+    const script = it.scripts.shift() ?? passes();
+    for (const text of script.pieces) yield { stream: "stdout", text };
+    if (script.works === true) {
+      await new Promise<void>((resolve) => {
+        next.signal.addEventListener("abort", () => {
+          session.stopped = true;
+          resolve();
+        });
+      });
+      return { value: { code: null, signal: "SIGTERM" } };
+    }
+    return { value: { code: script.exit, signal: null } };
+  });
+
+  return it;
+}
+
+/** Answer a timer that is due at once, and hold any other until it is cancelled. */
+async function due(ms: number, cancelled: AbortSignal): Promise<{ value: undefined }> {
+  if (ms > 0) await new Promise<void>((resolve) => cancelled.addEventListener("abort", () => resolve()));
+  return { value: undefined };
+}
+
+/** The command a child runs, with `env -u NAME`, `env NAME=value` and `env --` in front of it taken off. */
+function unwrapped(argv: readonly string[], inherited: Readonly<Record<string, string>>) {
+  const variables = { ...inherited };
+  const runsEnv = ["env", "/usr/bin/env"].includes(argv[0] ?? "");
+  const rest = argv.slice(runsEnv ? 1 : 0);
+  if (runsEnv) {
+    for (;;) {
+      if (rest[0] === "-u") delete variables[rest.splice(0, 2)[1] ?? ""];
+      else if (rest[0] === "--") rest.shift();
+      else if (rest[0]?.includes("=")) {
+        const [name = "", ...value] = (rest.shift() ?? "").split("=");
+        variables[name] = value.join("=");
+      } else break;
+    }
+  }
+  return { command: rest[0], args: rest.slice(1), variables };
+}
+
+// ---------------------------------------------------------------------------
+// What a `claude` session prints
+// ---------------------------------------------------------------------------
+
+function session(answer: Json, id: string, denied: readonly [tool: string, input: Json][] = []): Script {
+  const opening = { type: "system", subtype: "init", cwd: PROJECT, session_id: id };
+  const closing = {
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    api_error_status: null,
+    session_id: id,
+    result: JSON.stringify(answer),
+    structured_output: answer,
+    permission_denials: denied.map(([tool_name, tool_input], n) => ({ tool_name, tool_use_id: `t${n}`, tool_input })),
+  };
+  return { pieces: [`${JSON.stringify(opening)}\n`, `${JSON.stringify(closing)}\n`], exit: 0 };
+}
+
+const passes = (id = "s1", denied: [string, Json][] = []): Script =>
+  session({ result: "pass", reason: "all done", question: null }, id, denied);
+const fails = (id = "s1"): Script => session({ result: "fail", reason: "broken build", question: null }, id);
+const asks = (question: string, id = "s1", denied: [string, Json][] = []): Script =>
+  session({ result: "halt", reason: "needs input", question }, id, denied);
+const works = (): Script => ({ pieces: [], exit: 0, works: true });
+
+// ---------------------------------------------------------------------------
+// A config with made-up stations, and acting on the mod
+// ---------------------------------------------------------------------------
+
+function globalConfig(): Json {
+  return {
+    runners: { claude: {} },
+    stations: {
+      build: { skill: "build-it", runner: "claude", model: "opus" },
+      review: { skill: "review-it", runner: "claude", model: "sonnet" },
+    },
+    stateMachines: {
+      full: {
+        start: "build",
+        defaultVisitLimit: 3,
+        inputs: { ticket: { required: true }, note: { required: false } },
+        stations: { build: { next: { pass: "review" } }, review: {} },
+      },
+      quick: { start: "build", defaultVisitLimit: 3, stations: { build: {} } },
+      once: { start: "build", defaultVisitLimit: 1, stations: { build: {} } },
+    },
+  };
+}
+
+/** The config with one part changed. */
+function configWith(change: (config: any) => void): Json {
+  const config = globalConfig();
+  change(config);
+  return config;
+}
+
+/** Let the mod's background work go as far as it can. */
+async function settle($: Engine): Promise<void> {
+  for (let i = 0; i < 40; i += 1) await $.tool.call({ tool: PING });
+}
+
+function open($: Engine, cwd: string = PROJECT): Promise<unknown> {
+  return $.session.start({ cwd, surface: "terminal", isInteractive: true });
+}
+
+/** A new Claude Code session over the same store, which session state does not reach. */
+async function openAnew($: Engine, it: World, cwd: string = PROJECT): Promise<void> {
+  it.state = new Map();
+  await open($, cwd);
+  await settle($);
+}
+
+interface Reply {
+  readonly failed: boolean;
+  readonly text: string;
+}
+
+/** Call one of the mod's tools as the main agent does, and read what the agent reads. */
+async function call($: Engine, tool: string, input: Json): Promise<Reply> {
+  const answer = (await $.tool.call({ tool: `mcp__harness__${tool}`, ...input })) as Json;
+  await settle($);
+  const failed = answer["deny"] !== undefined || answer["isError"] === true;
+  return { failed, text: JSON.stringify(answer["deny"] ?? answer["content"] ?? answer["result"] ?? answer["text"] ?? "") };
+}
+
+/** Type `/run` as the user does, and read what it prints. */
+async function type($: Engine, args: string): Promise<string> {
+  const { text } = await $.command.run({
+    command: "run",
+    args,
+    origin: { kind: "composer" },
+    presentation: { isFullscreen: false, columns: 80 },
+  });
+  await settle($);
+  return text ?? "";
+}
+
+/** Start a run through the tool and give back its id. */
+async function started($: Engine, it: World, machine = "quick", inputs: Json = {}): Promise<string> {
+  const reply = await call($, "start", { machine, inputs });
+  expect(reply.failed, reply.text).toBe(false);
+  const id = it.run?.id;
+  if (id === undefined) throw new Error("no run is in session state");
+  return id;
+}
+
+/** The values a flag of a `claude` command line takes, up to the next flag. */
+function valuesOf(session: Session | undefined, flag: string): string[] {
+  const args = session?.args ?? [];
+  const from = args.indexOf(flag) + 1;
+  if (from === 0) return [];
+  const length = args.slice(from).findIndex((value) => value.startsWith("--"));
+  return args.slice(from, length === -1 ? undefined : from + length);
+}
+
+// ---------------------------------------------------------------------------
+
+describe("loading the mod", () => {
+  test("registers the /run command", async ($, on) => {
+    /** The user can type /run once the session has started. */
+    const it = world(on);
+    await open($);
+    expect(it.commands).toEqual(["run"]);
+  });
+
+  test("registers the start, answer and end tools", async ($, on) => {
+    /** The main agent can call all three tools once the session has started. */
+    const it = world(on);
+    await open($);
+    expect([...it.tools].sort()).toEqual(["answer", "end", "start"]);
+  });
+
+  test("puts the folder's stored run back into session state", async ($, on) => {
+    /** A new session finds the run an earlier one left, for the pane to show. */
+    const it = world(on);
+    it.scripts.push(asks("Keep it?"));
+    await open($);
+    const id = await started($, it);
+    await openAnew($, it);
+    expect(it.run?.id).toBe(id);
+  });
+
+  test("leaves another folder's run out of session state", async ($, on) => {
+    /** A session only ever shows the run of its own project folder. */
+    const it = world(on);
+    it.scripts.push(asks("Keep it?"));
+    await open($);
+    await started($, it);
+    await openAnew($, it, OTHER_PROJECT);
+    expect(it.run).toBeUndefined();
+  });
+});
+
+describe("starting a run with /run", () => {
+  test("starts the state machine's first station", async ($, on) => {
+    /** The slash command starts a run of the state machine it names. */
+    const it = world(on);
+    it.scripts.push(works());
+    await open($);
+    await type($, "quick");
+    expect(it.sessions[0]?.prompt).toContain("build-it");
+  });
+
+  test("gives the run its inputs", async ($, on) => {
+    /** An input=value pair reaches the station's session as that input. */
+    const it = world(on);
+    it.scripts.push(works());
+    await open($);
+    await type($, "full ticket=42");
+    expect(it.sessions[0]?.variables["HARNESS_INPUT_TICKET"]).toBe("42");
+  });
+
+  for (const quote of ['"', "'"]) {
+    test(`keeps a value in ${quote} quotes together`, async ($, on) => {
+      /** A quoted value may hold spaces, and the quotes are not part of it. */
+      const it = world(on);
+      it.scripts.push(works());
+      await open($);
+      await type($, `full ticket=42 note=${quote}two words${quote}`);
+      expect(it.sessions[0]?.variables["HARNESS_INPUT_NOTE"]).toBe("two words");
+    });
+  }
+
+  test("keeps an equals sign inside a value", async ($, on) => {
+    /** Only the first equals sign parts an input's name from its value. */
+    const it = world(on);
+    it.scripts.push(works());
+    await open($);
+    await type($, "full ticket=a=b");
+    expect(it.sessions[0]?.variables["HARNESS_INPUT_TICKET"]).toBe("a=b");
+  });
+
+  test("prints the run's id", async ($, on) => {
+    /** The user is told which run they started. */
+    const it = world(on);
+    it.scripts.push(works());
+    await open($);
+    const printed = await type($, "quick");
+    expect(printed).toContain(it.run?.id ?? "no run");
+  });
+
+  for (const [problem, typed, part] of [
+    ["a word that is no input=value pair", "full 42", "42"],
+    ["an input given twice", "full ticket=1 ticket=2", "ticket"],
+    ["a quote that is never closed", 'full ticket="42', "42"],
+  ] as const) {
+    test(`refuses ${problem}`, async ($, on) => {
+      /** A command that can't be read is refused, naming the part at fault. */
+      const it = world(on);
+      await open($);
+      expect(await type($, typed)).toContain(part);
+      expect(it.sessions).toHaveLength(0);
+    });
+  }
+
+  test("lists the state machines when none is named", async ($, on) => {
+    /** A bare /run tells the user what they can start. */
+    const it = world(on);
+    await open($);
+    expect(await type($, "")).toMatch(/full.*quick.*once/s);
+  });
+
+  test("prints why a run was refused", async ($, on) => {
+    /** A refusal from the engine reaches the user who typed the command. */
+    const it = world(on);
+    await open($);
+    expect(await type($, "full")).toContain("ticket");
+  });
+});
+
+describe("starting a run with the start tool", () => {
+  test("returns the run's id while its station still works", async ($, on) => {
+    /** The tool does not wait for the run, so the session stays usable. */
+    const it = world(on);
+    it.scripts.push(works());
+    await open($);
+    const reply = await call($, "start", { machine: "quick" });
+    expect(it.run?.status).toBe("running");
+    expect(reply.text).toContain(it.run?.id ?? "no run");
+  });
+
+  test("gives the run its inputs", async ($, on) => {
+    /** The tool's inputs reach the station's session by name. */
+    const it = world(on);
+    it.scripts.push(works());
+    await open($);
+    await started($, it, "full", { ticket: "42" });
+    expect(it.sessions[0]?.variables["HARNESS_INPUT_TICKET"]).toBe("42");
+  });
+
+  test("refuses a run without a required input", async ($, on) => {
+    /** A missing required input is named, and no station starts. */
+    const it = world(on);
+    await open($);
+    const reply = await call($, "start", { machine: "full", inputs: {} });
+    expect(reply).toEqual({ failed: true, text: expect.stringContaining("ticket") });
+    expect(it.sessions).toHaveLength(0);
+  });
+
+  test("refuses an input the state machine does not declare", async ($, on) => {
+    /** An undeclared input is named, and no station starts. */
+    const it = world(on);
+    await open($);
+    const reply = await call($, "start", { machine: "quick", inputs: { colour: "red" } });
+    expect(reply).toEqual({ failed: true, text: expect.stringContaining("colour") });
+    expect(it.sessions).toHaveLength(0);
+  });
+
+  test("refuses a second run while one works", async ($, on) => {
+    /** A folder has at most one unfinished run, and the refusal names it. */
+    const it = world(on);
+    it.scripts.push(works());
+    await open($);
+    const id = await started($, it);
+    const reply = await call($, "start", { machine: "quick" });
+    expect(reply).toEqual({ failed: true, text: expect.stringContaining(id) });
+    expect(it.sessions).toHaveLength(1);
+  });
+
+  test("refuses a second run while one is halted", async ($, on) => {
+    /** A run waiting for an answer is unfinished too. */
+    const it = world(on);
+    it.scripts.push(asks("Keep it?"));
+    await open($);
+    const id = await started($, it);
+    const reply = await call($, "start", { machine: "quick" });
+    expect(reply).toEqual({ failed: true, text: expect.stringContaining(id) });
+  });
+
+  test("refuses a run when an earlier session left one unfinished", async ($, on) => {
+    /** The stored run outlives the session that started it. */
+    const it = world(on);
+    it.scripts.push(asks("Keep it?"));
+    await open($);
+    const id = await started($, it);
+    await openAnew($, it);
+    const reply = await call($, "start", { machine: "quick" });
+    expect(reply).toEqual({ failed: true, text: expect.stringContaining(id) });
+  });
+
+  test("starts a run when another folder has one unfinished", async ($, on) => {
+    /** Each project folder has its own run. */
+    const it = world(on);
+    it.scripts.push(asks("Keep it?"), works());
+    await open($);
+    await started($, it);
+    await openAnew($, it, OTHER_PROJECT);
+    await started($, it);
+    expect(it.run?.status).toBe("running");
+  });
+
+  test("starts a new run once the last one ended", async ($, on) => {
+    /** An ended run does not hold the folder. */
+    const it = world(on);
+    it.scripts.push(passes(), works());
+    await open($);
+    const first = await started($, it);
+    const second = await started($, it);
+    expect(second).not.toBe(first);
+  });
+});
+
+describe("a config with problems", () => {
+  test("returns every problem to whoever started the run", async ($, on) => {
+    /** All problems come back at once, and no station starts. */
+    const broken = configWith((config) => {
+      config.stations.build.runner = "robot";
+      config.stateMachines.full.stations.build.next.pass = "nowhere";
+    });
+    const it = world(on, broken);
+    await open($);
+    const reply = await call($, "start", { machine: "full", inputs: { ticket: "42" } });
+    expect(reply).toEqual({ failed: true, text: expect.stringMatching(/robot.*nowhere|nowhere.*robot/s) });
+    expect(it.sessions).toHaveLength(0);
+  });
+
+  test("names the file a problem is in", async ($, on) => {
+    /** The user is told which config file to fix. */
+    const it = world(on, "{ not json");
+    await open($);
+    const reply = await call($, "start", { machine: "quick" });
+    expect(reply).toEqual({ failed: true, text: expect.stringContaining(CONFIG) });
+  });
+
+  test("says where it looked for a missing config", async ($, on) => {
+    /** Without a config file, the answer names the path to create. */
+    const it = world(on);
+    it.files.clear();
+    await open($);
+    const reply = await call($, "start", { machine: "quick" });
+    expect(reply).toEqual({ failed: true, text: expect.stringContaining(CONFIG) });
+  });
+
+  test("lists the state machines when the name does not exist", async ($, on) => {
+    /** A wrong name gets back every name that would have worked. */
+    const it = world(on);
+    await open($);
+    const reply = await call($, "start", { machine: "huge" });
+    expect(reply).toEqual({ failed: true, text: expect.stringMatching(/full.*quick.*once/s) });
+  });
+
+  test("refuses a station whose runner is not installed", async ($, on) => {
+    /** A missing claude command is found before the run starts. */
+    const it = world(on);
+    it.claudeInstalled = false;
+    await open($);
+    const reply = await call($, "start", { machine: "quick" });
+    expect(reply).toEqual({ failed: true, text: expect.stringContaining("not installed") });
+  });
+
+  test("refuses a version control module the harness lacks, naming the ones it has", async ($, on) => {
+    /** The mod offers every module in the version control table. */
+    const broken = configWith((config) => {
+      config.stateMachines.quick.validators = { checks: { ci: "gitlab" } };
+    });
+    const it = world(on, broken);
+    await open($);
+    const reply = await call($, "start", { machine: "quick" });
+    expect(reply).toEqual({ failed: true, text: expect.stringMatching(/gitlab.*github/s) });
+  });
+
+  test("reads the config HARNESS_CONFIG names", async ($, on) => {
+    /** The variable overrides the default path. */
+    const it = world(on, "{ not json");
+    it.files.set("/etc/harness.json", JSON.stringify(globalConfig()));
+    it.variables["HARNESS_CONFIG"] = "/etc/harness.json";
+    it.scripts.push(works());
+    await open($);
+    await started($, it);
+    expect(it.run?.machine.name).toBe("quick");
+  });
+
+  test("reads the repo config in the project folder", async ($, on) => {
+    /** The project folder's own validators are part of the run. */
+    const it = world(on);
+    const validators = { tests: { command: "npm test" } };
+    it.files.set(`${PROJECT}/.harness/config.json`, JSON.stringify({ validators }));
+    it.scripts.push(works());
+    await open($);
+    await started($, it);
+    expect(it.run?.machine.validators).toEqual(validators);
+  });
+});
+
+describe("running stations", () => {
+  test("runs each station's session in the project folder", async ($, on) => {
+    /** A station works on the folder the session started in. */
+    const it = world(on);
+    it.scripts.push(works());
+    await open($);
+    await started($, it);
+    expect(it.sessions[0]?.folder).toBe(PROJECT);
+  });
+
+  test("gives a session the runner's settings from the config", async ($, on) => {
+    /** The user's own allow rules reach the claude command line. */
+    const config = configWith((c) => {
+      c.runners.claude.allow = ["Bash(make test)"];
+    });
+    const it = world(on, config);
+    it.scripts.push(works());
+    await open($);
+    await started($, it);
+    expect(valuesOf(it.sessions[0], "--allowedTools")).toContain("Bash(make test)");
+  });
+
+  test("goes on to the next station without being asked", async ($, on) => {
+    /** A pass moves the run on while the chat does something else. */
+    const it = world(on);
+    it.scripts.push(passes(), works());
+    await open($);
+    await started($, it, "full", { ticket: "42" });
+    expect(it.sessions[1]?.prompt).toContain("review-it");
+  });
+
+  test("reads a report that arrives in broken pieces", async ($, on) => {
+    /** A line of output may be split anywhere, or share a piece with another. */
+    const it = world(on);
+    const whole = passes().pieces.join("");
+    it.scripts.push({ pieces: [whole.slice(0, 30), whole.slice(30, 200), whole.slice(200)], exit: 0 });
+    await open($);
+    await started($, it);
+    expect(it.run?.outcome).toBe("pass");
+  });
+
+  test("reads a report whose last line has no line break", async ($, on) => {
+    /** The last line counts even when nothing ends it. */
+    const it = world(on);
+    it.scripts.push({ pieces: [passes().pieces.join("").trimEnd()], exit: 0 });
+    await open($);
+    await started($, it);
+    expect(it.run?.outcome).toBe("pass");
+  });
+
+  test("hides a variable of the user's that names an input the run was not given", async ($, on) => {
+    /** A child never mistakes an inherited variable for the run's input. */
+    const it = world(on);
+    it.variables["HARNESS_INPUT_NOTE"] = "from the user's shell";
+    it.scripts.push(works());
+    await open($);
+    await started($, it, "full", { ticket: "42" });
+    expect(it.sessions[0]?.variables["HARNESS_INPUT_NOTE"]).toBeUndefined();
+  });
+
+  test("keeps session state at the station the run is in", async ($, on) => {
+    /** The pane sees every transition as it happens. */
+    const it = world(on);
+    it.scripts.push(passes(), works());
+    await open($);
+    await started($, it, "full", { ticket: "42" });
+    expect(it.run?.stations).toEqual({ build: "pass", review: "running" });
+  });
+
+  test("stores every transition for a later session", async ($, on) => {
+    /** A new session finds the run where it stood, not where it started. */
+    const it = world(on);
+    it.scripts.push(passes(), asks("Keep it?", "s2"));
+    await open($);
+    await started($, it, "full", { ticket: "42" });
+    await openAnew($, it);
+    expect(it.run?.stations).toEqual({ build: "pass", review: "halt" });
+  });
+
+  test("sends the main agent nothing while the run moves", async ($, on) => {
+    /** Only a halt or an end is worth a turn. */
+    const it = world(on);
+    it.scripts.push(passes(), works());
+    await open($);
+    await started($, it, "full", { ticket: "42" });
+    expect(it.messages).toHaveLength(0);
+  });
+});
+
+describe("a run that halts", () => {
+  test("tells the main agent the station and the question", async ($, on) => {
+    /** The agent can put the station's question to the user. */
+    const it = world(on);
+    it.scripts.push(asks("Keep the old endpoint?"));
+    await open($);
+    await started($, it);
+    expect(it.messages).toEqual([expect.stringMatching(/build.*Keep the old endpoint\?/s)]);
+  });
+
+  test("tells the main agent how to answer", async ($, on) => {
+    /** The message names the answer tool and the run to answer. */
+    const it = world(on);
+    it.scripts.push(asks("Keep it?"));
+    await open($);
+    const id = await started($, it);
+    expect(it.messages[0]).toContain("mcp__harness__answer");
+    expect(it.messages[0]).toContain(id);
+  });
+});
+
+describe("answering a halted run", () => {
+  test("sends the answer into the session that asked", async ($, on) => {
+    /** The station goes on with what it already knew. */
+    const it = world(on);
+    it.scripts.push(asks("Keep it?", "s7"), works());
+    await open($);
+    const id = await started($, it);
+    await call($, "answer", { run: id, answer: "Yes, keep it" });
+    expect(valuesOf(it.sessions[1], "--resume")).toEqual(["s7"]);
+    expect(it.sessions[1]?.prompt).toContain("Yes, keep it");
+  });
+
+  test("returns while the station works again", async ($, on) => {
+    /** The answer tool does not wait for the run either. */
+    const it = world(on);
+    it.scripts.push(asks("Keep it?"), works());
+    await open($);
+    const id = await started($, it);
+    const reply = await call($, "answer", { run: id, answer: "Yes" });
+    expect(reply.failed).toBe(false);
+    expect(it.run?.status).toBe("running");
+  });
+
+  test("answers a run an earlier session left halted", async ($, on) => {
+    /** A halt survives the session it happened in. */
+    const it = world(on);
+    it.scripts.push(asks("Keep it?", "s7"), works());
+    await open($);
+    const id = await started($, it);
+    await openAnew($, it);
+    await call($, "answer", { run: id, answer: "Yes" });
+    expect(valuesOf(it.sessions[1], "--resume")).toEqual(["s7"]);
+  });
+
+  test("uses a rule added to the config while the run was halted", async ($, on) => {
+    /** Runner settings are read again at every answer (ADR-0027). */
+    const it = world(on);
+    it.scripts.push(asks("Keep it?"), works());
+    await open($);
+    const id = await started($, it);
+    const changed = configWith((config) => {
+      config.runners.claude.allow = ["Bash(make deploy)"];
+    });
+    it.files.set(CONFIG, JSON.stringify(changed));
+    await call($, "answer", { run: id, answer: "Yes" });
+    expect(valuesOf(it.sessions[1], "--allowedTools")).toContain("Bash(make deploy)");
+  });
+
+  test("returns the problems of a config that broke meanwhile", async ($, on) => {
+    /** A broken config refuses the answer and starts no session. */
+    const it = world(on);
+    it.scripts.push(asks("Keep it?"));
+    await open($);
+    const id = await started($, it);
+    it.files.set(CONFIG, "{ not json");
+    const reply = await call($, "answer", { run: id, answer: "Yes" });
+    expect(reply).toEqual({ failed: true, text: expect.stringContaining(CONFIG) });
+    expect(it.sessions).toHaveLength(1);
+  });
+
+  test("keeps the run halted when the config broke meanwhile", async ($, on) => {
+    /** The user can fix the config and answer again. */
+    const it = world(on);
+    it.scripts.push(asks("Keep it?"));
+    await open($);
+    const id = await started($, it);
+    it.files.set(CONFIG, "{ not json");
+    await call($, "answer", { run: id, answer: "Yes" });
+    expect(it.run?.status).toBe("halted");
+  });
+
+  test("refuses an answer to a run that does not exist", async ($, on) => {
+    /** An unknown id is named back. */
+    const it = world(on);
+    await open($);
+    const reply = await call($, "answer", { run: "no-such-run", answer: "Yes" });
+    expect(reply).toEqual({ failed: true, text: expect.stringContaining("no-such-run") });
+  });
+
+  test("refuses an answer to a run that is working", async ($, on) => {
+    /** A run that asked nothing takes no answer. */
+    const it = world(on);
+    it.scripts.push(works());
+    await open($);
+    const id = await started($, it);
+    const reply = await call($, "answer", { run: id, answer: "Yes" });
+    expect(reply).toEqual({ failed: true, text: expect.stringContaining(id) });
+  });
+
+  test("tells the main agent when the run halts again", async ($, on) => {
+    /** Every halt gets its own message. */
+    const it = world(on);
+    it.scripts.push(asks("Keep it?"), asks("And the tests?"));
+    await open($);
+    const id = await started($, it);
+    await call($, "answer", { run: id, answer: "Yes" });
+    expect(it.messages).toEqual([expect.stringContaining("Keep it?"), expect.stringContaining("And the tests?")]);
+  });
+});
+
+describe("a run that ends", () => {
+  test("tells the main agent it passed", async ($, on) => {
+    /** A run that ends on its own is reported once, with its outcome. */
+    const it = world(on);
+    it.scripts.push(passes());
+    await open($);
+    await started($, it);
+    expect(it.messages).toEqual([expect.stringContaining("pass")]);
+  });
+
+  test("tells the main agent it failed", async ($, on) => {
+    /** A station's fail with nowhere to go ends the run as a fail. */
+    const it = world(on);
+    it.scripts.push(fails());
+    await open($);
+    await started($, it);
+    expect(it.messages).toEqual([expect.stringContaining("fail")]);
+  });
+
+  test("lists every denied call under its station", async ($, on) => {
+    /** The user learns which rules to add, and for which station. */
+    const it = world(on);
+    it.scripts.push(
+      passes("s1", [["Bash", { command: "npm publish" }]]),
+      passes("s2", [["WebFetch", { url: "https://example.com/docs" }]]),
+    );
+    await open($);
+    await started($, it, "full", { ticket: "42" });
+    expect(it.messages.at(-1)).toMatch(/build.*npm publish.*review.*https:\/\/example\.com\/docs/s);
+  });
+
+  test("keeps the denied calls of a station's earlier visits", async ($, on) => {
+    /** A call refused before a halt is still in the last message. */
+    const it = world(on);
+    it.scripts.push(asks("Keep it?", "s1", [["Bash", { command: "npm publish" }]]), passes("s1"));
+    await open($);
+    const id = await started($, it);
+    await call($, "answer", { run: id, answer: "Yes" });
+    expect(it.messages.at(-1)).toContain("npm publish");
+  });
+
+  test("lists a call denied on two visits once", async ($, on) => {
+    /** One rule to add is one line to read. */
+    const it = world(on);
+    const denied: [string, Json][] = [["Bash", { command: "npm publish" }]];
+    it.scripts.push(asks("Keep it?", "s1", denied), passes("s1", denied));
+    await open($);
+    const id = await started($, it);
+    await call($, "answer", { run: id, answer: "Yes" });
+    expect(it.run?.denied).toEqual({ build: [{ tool: "Bash", target: "npm publish" }] });
+  });
+
+  test("offers no answer to a run its visit limit ended", async ($, on) => {
+    /** A run over its visit limit is over, whatever its outcome is called. */
+    const it = world(on);
+    it.scripts.push(asks("Keep it?"));
+    await open($);
+    const id = await started($, it, "once");
+    await call($, "answer", { run: id, answer: "Yes" });
+    expect(it.messages.at(-1)).toContain("visit limit");
+    expect(it.messages.at(-1)).not.toContain("mcp__harness__answer");
+  });
+
+  test("tells the main agent when the run broke because it could not be saved", async ($, on) => {
+    /** A run that dies for lack of storage does not die in silence. */
+    const it = world(on);
+    it.scripts.push(asks("Keep it?"), passes());
+    await open($);
+    const id = await started($, it);
+    it.onSession = () => {
+      it.storeBroken = "the disk is full";
+    };
+    await call($, "answer", { run: id, answer: "Yes" });
+    expect(it.messages.at(-1)).toContain("the disk is full");
+  });
+});
+
+describe("ending a run with the end tool", () => {
+  test("stops the station's session", async ($, on) => {
+    /** Nothing of the run goes on working after it was ended. */
+    const it = world(on);
+    it.scripts.push(works());
+    await open($);
+    const id = await started($, it);
+    const reply = await call($, "end", { run: id });
+    expect(reply.failed).toBe(false);
+    expect(it.sessions[0]?.stopped).toBe(true);
+  });
+
+  test("tells the main agent a working run was stopped", async ($, on) => {
+    /** The one message every end gets comes here too, once. */
+    const it = world(on);
+    it.scripts.push(works());
+    await open($);
+    const id = await started($, it);
+    await call($, "end", { run: id });
+    expect(it.messages).toEqual([expect.stringContaining("stopped")]);
+  });
+
+  test("tells the main agent a halted run was stopped", async ($, on) => {
+    /** Ending a halted run is reported after its halt was. */
+    const it = world(on);
+    it.scripts.push(asks("Keep it?"));
+    await open($);
+    const id = await started($, it);
+    await call($, "end", { run: id });
+    expect(it.messages).toEqual([expect.stringContaining("Keep it?"), expect.stringContaining("stopped")]);
+  });
+
+  test("lists the denied calls of a stopped run", async ($, on) => {
+    /** A run the user ended reports its denied calls like any other. */
+    const it = world(on);
+    it.scripts.push(asks("Keep it?", "s1", [["Bash", { command: "npm publish" }]]));
+    await open($);
+    const id = await started($, it);
+    await call($, "end", { run: id });
+    expect(it.messages.at(-1)).toContain("npm publish");
+  });
+
+  test("frees the folder for a new run", async ($, on) => {
+    /** A stopped run no longer counts as unfinished. */
+    const it = world(on);
+    it.scripts.push(works(), works());
+    await open($);
+    const first = await started($, it);
+    await call($, "end", { run: first });
+    expect(await started($, it)).not.toBe(first);
+  });
+
+  test("refuses a run that does not exist", async ($, on) => {
+    /** An unknown id is named back. */
+    const it = world(on);
+    await open($);
+    const reply = await call($, "end", { run: "no-such-run" });
+    expect(reply).toEqual({ failed: true, text: expect.stringContaining("no-such-run") });
+  });
+
+  test("refuses a run that has already ended", async ($, on) => {
+    /** A run ends once, and the second try sends no message. */
+    const it = world(on);
+    it.scripts.push(passes());
+    await open($);
+    const id = await started($, it);
+    const reply = await call($, "end", { run: id });
+    expect(reply).toEqual({ failed: true, text: expect.stringContaining(id) });
+    expect(it.messages).toHaveLength(1);
+  });
+});
+
+describe("reading the current run", () => {
+  const holding = (value: unknown): EngineInterface =>
+    ({ state: { get: async () => ({ value, version: value === undefined ? 0 : 1 }) } }) as unknown as EngineInterface;
+
+  test("gives the run in session state", async () => {
+    /** The pane reads the same snapshot the engine saved. */
+    expect(await currentRun(holding({ id: "run-1", status: "halted" }))).toEqual({ id: "run-1", status: "halted" });
+  });
+
+  test("gives nothing for a folder without a run", async () => {
+    /** The pane can tell that there is nothing to show. */
+    expect(await currentRun(holding(undefined))).toBeUndefined();
+  });
+});

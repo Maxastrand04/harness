@@ -229,6 +229,7 @@ function firstVisit(id: string, { machine, inputs }: Pick<StartRequest, "machine
     question: undefined,
     outcome: undefined,
     session: undefined,
+    denied: {},
   };
   return { run, station: machine.start, resume: undefined };
 }
