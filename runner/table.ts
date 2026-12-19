@@ -1,5 +1,8 @@
 import type { RunnerSettings } from "../engine/config.ts";
+import { claudeRunner } from "./claude/claude.ts";
 import type { RunnerTable } from "./runner.ts";
+
+const EMPTY_SETTINGS: RunnerSettings = { allow: [], deny: [], extraFolders: [], budget: undefined };
 
 /**
  * Build the table of every runner the harness has. A host calls it with no
@@ -10,5 +13,6 @@ import type { RunnerTable } from "./runner.ts";
  * @returns The table, keyed by the name a station gives in `runner`.
  */
 export function runnerTable(settings: Readonly<Record<string, RunnerSettings>>): RunnerTable {
-  throw new Error("not implemented");
+  const claude = Object.hasOwn(settings, "claude") ? settings["claude"]! : EMPTY_SETTINGS;
+  return { claude: claudeRunner(claude) };
 }

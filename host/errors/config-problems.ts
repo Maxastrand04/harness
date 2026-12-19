@@ -12,7 +12,13 @@ export class ConfigProblemsError extends Error {
    * @param problems Every problem the loader found, at least one.
    */
   constructor(problems: readonly ConfigProblem[]) {
-    super();
-    throw new Error("not implemented");
+    super(problems.map(formatProblem).join("\n"));
+    this.name = "ConfigProblemsError";
+    this.problems = problems;
   }
+}
+
+function formatProblem({ file, pointer, message }: ConfigProblem): string {
+  const place = pointer === "" ? file : `${file} (${pointer})`;
+  return `${place}: ${message}`;
 }

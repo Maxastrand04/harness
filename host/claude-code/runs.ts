@@ -1,3 +1,10 @@
+import { loadConfig } from "../../engine/config.ts";
+import { NoHaltedRunError } from "../../engine/errors/no-halted-run.ts";
+import { messageOf } from "../../engine/message.ts";
+import { Engine } from "../../engine/run.ts";
+import { runnerTable } from "../../runner/table.ts";
+import { VERSION_CONTROLS } from "../../vc/table.ts";
+import { ConfigProblemsError } from "../errors/config-problems.ts";
 import type { Host } from "../host.ts";
 
 /**
@@ -6,6 +13,11 @@ import type { Host } from "../host.ts";
  * the session's one engine (ADR-0024).
  */
 export class Runs {
+  private readonly host: Host;
+  private readonly projectFolder: string;
+  private readonly tell: (text: string) => Promise<void>;
+  private readonly engine: Engine;
+
   /**
    * Build the way in for a session. Call it once, when the session starts.
    *
@@ -14,7 +26,10 @@ export class Runs {
    * @param tell Sends the main agent a message, once the chat is idle.
    */
   constructor(host: Host, projectFolder: string, tell: (text: string) => Promise<void>) {
-    throw new Error("not implemented");
+    this.host = host;
+    this.projectFolder = projectFolder;
+    this.tell = tell;
+    this.engine = new Engine(host);
   }
 
   /**
@@ -31,7 +46,22 @@ export class Runs {
    * @throws {UnknownInputError} The state machine does not declare one of the inputs.
    */
   async start(machine: string, inputs: Readonly<Record<string, string>>): Promise<string> {
-    throw new Error("not implemented");
+    const loaded = await loadConfig({
+      machine,
+      repoRoot: this.projectFolder,
+      host: this.host,
+      runners: runnerTable({}),
+      versionControls: VERSION_CONTROLS,
+    });
+    if (!loaded.ok) throw new ConfigProblemsError(loaded.problems);
+    const active = await this.engine.start({
+      machine: loaded.config.machine,
+      inputs,
+      runners: runnerTable(loaded.config.runners),
+      versionControls: VERSION_CONTROLS,
+    });
+    this.watch(active.finished);
+    return active.id;
   }
 
   /**
@@ -45,7 +75,23 @@ export class Runs {
    * @throws {ConfigProblemsError} The config has problems, or no longer defines the run's state machine.
    */
   async answer(id: string, answer: string): Promise<void> {
-    throw new Error("not implemented");
+    const run = await this.host.loadSnapshot(id);
+    if (run?.status !== "halted") throw new NoHaltedRunError(id);
+    const loaded = await loadConfig({
+      machine: run.machine.name,
+      repoRoot: this.projectFolder,
+      host: this.host,
+      runners: runnerTable({}),
+      versionControls: VERSION_CONTROLS,
+    });
+    if (!loaded.ok) throw new ConfigProblemsError(loaded.problems);
+    const active = await this.engine.answer({
+      id,
+      answer,
+      runners: runnerTable(loaded.config.runners),
+      versionControls: VERSION_CONTROLS,
+    });
+    this.watch(active.finished);
   }
 
   /**
@@ -56,6 +102,12 @@ export class Runs {
    * @throws {NoUnfinishedRunError} No run has this id, or it has already ended.
    */
   async end(id: string): Promise<void> {
-    throw new Error("not implemented");
+    await this.engine.end(id);
+  }
+
+  private watch(finished: Promise<unknown>): void {
+    void finished.catch((error) => {
+      void this.tell(`Run failed because its state could not be saved: ${messageOf(error)}`).catch(() => {});
+    });
   }
 }

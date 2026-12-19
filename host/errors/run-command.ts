@@ -10,7 +10,8 @@ export class RunCommandError extends Error {
    * @param problem What is wrong with it, in words for the user.
    */
   constructor(part: string, problem: string) {
-    super();
-    throw new Error("not implemented");
+    super(`${problem}: ${part}`);
+    this.name = "RunCommandError";
+    this.part = part;
   }
 }

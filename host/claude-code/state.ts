@@ -10,5 +10,6 @@ import type { RunSnapshot } from "../../engine/snapshot.ts";
  * @returns The run's snapshot, or `undefined` when the folder has had none.
  */
 export async function currentRun($: EngineInterface): Promise<RunSnapshot | undefined> {
-  throw new Error("not implemented");
+  const entry = await $.state.get({ plugin: "harness", key: "run" });
+  return entry.value as RunSnapshot | undefined;
 }
