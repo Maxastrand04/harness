@@ -759,3 +759,58 @@ describe("the user's station rules", () => {
     assert.deepEqual(pointers(result), ["/stationRules"]);
   });
 });
+
+/** The global config with these optional inputs declared on `medium` and `review`. */
+function configWithInputs(medium: readonly string[], review: readonly string[] = []): Json {
+  const declare = (names: readonly string[]): Json =>
+    Object.fromEntries(names.map((name) => [name, { required: false }]));
+  const config = globalConfig();
+  config["stateMachines"].medium.inputs = declare(medium);
+  config["stateMachines"].review.inputs = declare(review);
+  return config;
+}
+
+describe("a state machine's input names", () => {
+  const INVALID_NAMES = ["", "test command", "test.command", "test=command", "tést", "$check", "line\nbreak"];
+  const CLASHES: readonly (readonly [first: string, second: string])[] = [
+    ["test-command", "test_command"],
+    ["ticket", "Ticket"],
+  ];
+
+  for (const name of INVALID_NAMES) {
+    test(`reports ${JSON.stringify(name)} as a schema problem`, async () => {
+      assert.deepEqual(kinds(await load({ global: configWithInputs([name]) })), ["schema"]);
+    });
+  }
+
+  test("points at the input with the invalid name", async () => {
+    const result = await load({ global: configWithInputs(["ticket", "test command"]) });
+    assert.deepEqual(pointers(result), ["/stateMachines/medium/inputs/test command"]);
+  });
+
+  for (const [first, second] of CLASHES) {
+    test(`reports ${first} and ${second} as an input name clash`, async () => {
+      assert.deepEqual(kinds(await load({ global: configWithInputs([first, second]) })), ["input-name-clash"]);
+    });
+  }
+
+  test("names both clashing inputs in the message", async () => {
+    const message = problems(await load({ global: configWithInputs(["test-command", "test_command"]) }))[0]?.message ?? "";
+    assert.match(message, /test-command.*test_command/s);
+  });
+
+  test("points into the inputs of the machine that declares the clash", async () => {
+    const pointer = problems(await load({ global: configWithInputs(["test-command", "test_command"]) }))[0]?.pointer ?? "";
+    assert.match(pointer, /^\/stateMachines\/medium\/inputs/);
+  });
+
+  test("gives the global config as the file of a clash", async () => {
+    const result = await load({ global: configWithInputs(["test-command", "test_command"]) });
+    assert.equal(problems(result)[0]?.file, DEFAULT_PATH);
+  });
+
+  test("reports a clash in a machine the run does not use", async () => {
+    const result = await load({ global: configWithInputs(["ticket"], ["test-command", "test_command"]) });
+    assert.deepEqual(kinds(result), ["input-name-clash"]);
+  });
+});
