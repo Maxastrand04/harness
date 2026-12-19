@@ -7,9 +7,10 @@
     "node": ">=26"
   },
   "scripts": {
-    "test": "node --test --test-isolation=none \"**/*.test.ts\"",
+    "test": "node --test --test-isolation=none \"**/*.test.mts\"",
     "typecheck": "tsc --noEmit",
-    "check": "npm run typecheck && npm test"
+    "check": "npm run typecheck && npm test",
+    "check:claude-code": "claude plugin validate --strict . && claude plugin test ."
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

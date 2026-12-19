@@ -129,7 +129,10 @@ export async function loadConfig(options: LoadConfigOptions): Promise<LoadResult
   ];
   const machine = ownValue(config.stateMachines, machineName);
   if (machine === undefined) {
-    return { ok: false, problems: [unknownMachine(globalPath, machineName), ...globalProblems] };
+    return {
+      ok: false,
+      problems: [unknownMachine(globalPath, machineName, Object.keys(config.stateMachines)), ...globalProblems],
+    };
   }
 
   const validators = { ...machine.validators, ...repoConfig.validators };
@@ -340,8 +343,12 @@ function validatorProblems(
   });
 }
 
-function unknownMachine(file: string, name: string): ConfigProblem {
-  const message = `The config defines no state machine named "${name}"`;
+function unknownMachine(file: string, name: string, available: readonly string[]): ConfigProblem {
+  const list = available.length > 0 ? `. Available state machines: ${available.join(", ")}` : "";
+  const message =
+    name === ""
+      ? `No state machine name was given${list}`
+      : `The config defines no state machine named "${name}"${list}`;
   return { kind: "unknown-machine", file, pointer: machinePointer(name), message };
 }
 

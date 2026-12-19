@@ -1,0 +1,8 @@
+{
+  "name": "harness",
+  "version": "0.0.0",
+  "description": "Runs coding agents through a state machine of stations, inside Claude Code",
+  "author": { "name": "Max Åstrand" },
+  "hooks": "./host/claude-code/hooks.json",
+  "types": "./host/claude-code/contract.d.ts"
+}

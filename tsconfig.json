@@ -12,6 +12,6 @@
     "noUncheckedIndexedAccess": true,
     "skipLibCheck": true
   },
-  "include": ["**/*.ts"],
-  "exclude": ["node_modules"]
+  "include": ["**/*.ts", "**/*.mts"],
+  "exclude": ["node_modules", ".claude-plugin", "host/claude-code"]
 }

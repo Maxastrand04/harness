@@ -1,3 +1,4 @@
+import type { DeniedCall } from "../runner/runner.ts";
 import type { Outcome, StateMachine } from "./machine.ts";
 import type { ValidatorFailure } from "./validator.ts";
 
@@ -60,6 +61,12 @@ export interface RunSnapshot {
   readonly outcome: RunOutcome | undefined;
   /** The runner session of the current station, once the runner has reported one. */
   readonly session: SessionRef | undefined;
+  /**
+   * Each distinct call a station's sessions were refused that no allow or deny
+   * rule covers, over all its visits, keyed by station name. A station that was
+   * refused none has no entry.
+   */
+  readonly denied: Readonly<Record<string, readonly DeniedCall[]>>;
 }
 
 /** A runner session and what it runs on, so a resume goes to the runner that owns it. */

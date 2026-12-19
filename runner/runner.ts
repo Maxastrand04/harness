@@ -28,6 +28,17 @@ export interface DeniedCall {
 }
 
 /**
+ * Drop every repeat of a denied call, so that one rule to add is listed once.
+ * Call it wherever calls from more than one request or visit come together.
+ *
+ * @param calls The calls, in the order asked.
+ * @returns Each distinct call, in the order first asked.
+ */
+export function distinctCalls(calls: readonly DeniedCall[]): DeniedCall[] {
+  return [...new Map(calls.map((call) => [JSON.stringify([call.tool, call.target]), call])).values()];
+}
+
+/**
  * The JSON Schema of the final message a session's model writes, for a runner
  * whose CLI enforces one. It is the part of `StationReport` only the model
  * knows. The runner fills in `sessionId` and `denied` from what its CLI
