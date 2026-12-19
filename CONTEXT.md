@@ -33,7 +33,7 @@ The harness's code for one version control service, such as GitHub, which a CI v
 _Avoid_: Provider, git integration
 
 **Input**:
-A named value a state machine declares and a run is started with, such as a ticket or an acceptance command, passed to every station's prompt.
+A named value a state machine declares and a run is started with, such as a ticket or an acceptance command, put in every station's prompt and readable as an environment variable by its session and its validator commands.
 _Avoid_: Argument, parameter
 
 **Global config**:

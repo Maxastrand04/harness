@@ -53,7 +53,8 @@ export type ConfigProblemKind =
   | "runner-not-installed"
   | "unknown-validator"
   | "unknown-version-control"
-  | "reserved-station-name";
+  | "reserved-station-name"
+  | "input-name-clash";
 
 /** One thing wrong with the config, and where it is. */
 export interface ConfigProblem {

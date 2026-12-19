@@ -82,8 +82,9 @@
         "start": { "type": "string", "minLength": 1, "description": "The station a run enters first, a key in `stations`." },
         "defaultVisitLimit": { "type": "integer", "minimum": 1, "description": "The visit limit of every station that sets none." },
         "inputs": {
-          "description": "Every input a run takes, keyed by its name (ADR-0012).",
+          "description": "Every input a run takes, keyed by its name (ADR-0012). A validator command reads the input `acceptance-command` from the environment variable `HARNESS_INPUT_ACCEPTANCE_COMMAND`, so no two names may differ only in case or in `-` and `_` (ADR-0025).",
           "type": "object",
+          "propertyNames": { "pattern": "^[A-Za-z0-9_-]+$" },
           "additionalProperties": {
             "type": "object",
             "additionalProperties": false,

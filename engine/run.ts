@@ -32,7 +32,10 @@ export interface RunEnd {
 export interface StartRequest {
   /** The state machine to run. The snapshot keeps a copy of it. */
   readonly machine: StateMachine;
-  /** Named values put into every station's prompt, such as the ticket number. */
+  /**
+   * Named values for the run, such as the ticket number. They go into every
+   * station's prompt, and into the environment of every process the run starts (ADR-0025).
+   */
   readonly inputs: Readonly<Record<string, string>>;
   /** Every runner a station may name. */
   readonly runners: RunnerTable;
@@ -90,6 +93,8 @@ export class Engine {
    * @throws {RunInProgressError} The project folder has a run that has not ended. It holds that run's id.
    * @throws {MissingInputError} A required input the machine declares has no value.
    * @throws {UnknownInputError} An input has a value but the machine does not declare it.
+   * @throws {InvalidInputNameError} The machine declares an input whose name cannot be an environment variable.
+   * @throws {InputNameClashError} The machine declares two inputs that give the same environment variable.
    * @throws {UnknownStationError} The machine's `start` or a station's `next` names a station it does not define.
    * @throws {UnknownValidatorError} A station names a validator the machine does not define.
    * @throws {UnknownVersionControlError} A CI validator of the machine names a module the version control table lacks.
