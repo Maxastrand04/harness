@@ -6,6 +6,7 @@ import type { Host, HostProcess, ProcessEnvironment } from "../host/host.ts";
 import type { StateMachine, StationDefinition } from "../engine/machine.ts";
 import type { RunSnapshot } from "../engine/snapshot.ts";
 import type {
+  DeniedCall,
   ResumeRequest,
   RunnerTable,
   StationReport,
@@ -206,12 +207,20 @@ interface Call {
   readonly sessionId: string | undefined;
 }
 
-type Reply = Omit<StationReport, "sessionId" | "denied"> & { readonly sessionId?: string };
+type Reply = Omit<StationReport, "sessionId" | "denied"> & {
+  readonly sessionId?: string;
+  readonly denied?: readonly DeniedCall[];
+};
 type Step = Reply | Error | ((request: StationRequest | ResumeRequest, host: Host) => Reply | Promise<Reply>);
 
-const pass = (): Reply => ({ result: "pass", reason: "done", question: undefined });
+const pass = (denied?: readonly DeniedCall[]): Reply => ({ result: "pass", reason: "done", question: undefined, denied });
 const fail = (reason: string): Reply => ({ result: "fail", reason, question: undefined });
-const halt = (question: string): Reply => ({ result: "halt", reason: "needs input", question });
+const halt = (question: string, denied?: readonly DeniedCall[]): Reply => ({
+  result: "halt",
+  reason: "needs input",
+  question,
+  denied,
+});
 
 /** A station whose agent works until its process is stopped, and then does `after`. */
 const working = (after: Step = halt("the session ended early")): Step => async (request, host) => {
@@ -243,12 +252,12 @@ function fakeRunners(script: Record<string, Step[]>): { runners: RunnerTable; ca
         sessions += 1;
         const sessionId = `${name}-${sessions}`;
         const reply = await next(request, host);
-        return { ...reply, denied: [], sessionId: reply.sessionId ?? sessionId };
+        return { ...reply, denied: reply.denied ?? [], sessionId: reply.sessionId ?? sessionId };
       },
       async resume(request) {
         calls.push({ runner: name, kind: "resume", ...request });
         const reply = await next(request, host);
-        return { ...reply, denied: [], sessionId: reply.sessionId ?? request.sessionId };
+        return { ...reply, denied: reply.denied ?? [], sessionId: reply.sessionId ?? request.sessionId };
       },
       async installed() {
         return true;
@@ -2240,5 +2249,39 @@ describe("a station session's environment", () => {
     const { id } = await runToStop(inputMachine(["check"], 2), host, runners, { check: "npm test" });
     await answerToStop(id, "That one", host, runners);
     assert.deepEqual(processEnvironments(host, "sh"), [{ HARNESS_INPUT_CHECK: "npm test" }]);
+  });
+});
+
+describe("recording denied calls on the snapshot", () => {
+  const publish: DeniedCall = { tool: "Bash", target: "npm publish" };
+  const fetchDocs: DeniedCall = { tool: "WebFetch", target: "https://example.com" };
+
+  test("omits a station that had no denied calls", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [pass()] });
+    const { id } = await runToStop(machine(ONE_STATION), host, runners);
+    assert.deepEqual(stored(host, id).denied, {});
+  });
+
+  test("stores a station's denied calls under its name", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [pass([publish])] });
+    const { id } = await runToStop(machine(ONE_STATION), host, runners);
+    assert.deepEqual(stored(host, id).denied, { plan: [publish] });
+  });
+
+  test("combines and deduplicates a station's denied calls across visits", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [halt("Go on?", [publish]), pass([publish, fetchDocs])] });
+    const { id } = await runToStop(machine(ONE_STATION), host, runners);
+    await answerToStop(id, "Yes", host, runners);
+    assert.deepEqual(stored(host, id).denied, { plan: [publish, fetchDocs] });
+  });
+
+  test("keeps each station's denied calls under its own name", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [pass([publish]), pass([fetchDocs])] });
+    const { id } = await runToStop(machine(TWO_STATIONS), host, runners);
+    assert.deepEqual(stored(host, id).denied, { plan: [publish], build: [fetchDocs] });
   });
 });

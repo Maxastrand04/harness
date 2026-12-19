@@ -1,8 +1,7 @@
 import { describe, expect, test } from "claude-code/testing";
 import type { Engine } from "claude-code/testing";
-import type { EngineInterface, On } from "claude-code";
+import type { On } from "claude-code";
 import type { RunSnapshot } from "../../engine/snapshot.ts";
-import { currentRun } from "./state.ts";
 
 // ---------------------------------------------------------------------------
 // The world beneath the mod: files, storage, session state, the chat, and a
@@ -37,6 +36,7 @@ interface Session {
 
 class World {
   readonly files = new Map<string, string>();
+  readonly readErrors = new Map<string, string>();
   readonly variables: Record<string, string> = { HOME };
   /** What each `claude` session does, in the order they start. */
   readonly scripts: Script[] = [];
@@ -89,6 +89,8 @@ function world(on: On, config: Json | string = globalConfig()): World {
 
   on("env.get", (_, e) => ({ value: it.variables[e.name] }));
   on("fs.read", (_, e) => {
+    const error = it.readErrors.get(e.path);
+    if (error !== undefined) return { deny: error };
     const text = it.files.get(e.path);
     return text === undefined ? { deny: "ENOENT" } : { value: text };
   });
@@ -282,7 +284,7 @@ async function type($: Engine, args: string): Promise<string> {
 /** Start a run through the tool and give back its id. */
 async function started($: Engine, it: World, machine = "quick", inputs: Json = {}): Promise<string> {
   const reply = await call($, "start", { machine, inputs });
-  expect(reply.failed, reply.text).toBe(false);
+  if (reply.failed) throw new Error(`start failed: ${reply.text}`);
   const id = it.run?.id;
   if (id === undefined) throw new Error("no run is in session state");
   return id;
@@ -333,6 +335,17 @@ describe("loading the mod", () => {
     await openAnew($, it, OTHER_PROJECT);
     expect(it.run).toBeUndefined();
   });
+
+  test("refuses /run before the session has started", async ($, on) => {
+    world(on);
+    expect(await type($, "quick")).toContain("not started");
+  });
+
+  test("refuses a tool call before the session has started", async ($, on) => {
+    world(on);
+    const reply = await call($, "start", { machine: "quick" });
+    expect(reply).toEqual({ failed: true, text: expect.stringContaining("not started") });
+  });
 });
 
 describe("starting a run with /run", () => {
@@ -374,6 +387,14 @@ describe("starting a run with /run", () => {
     expect(it.sessions[0]?.variables["HARNESS_INPUT_TICKET"]).toBe("a=b");
   });
 
+  test("accepts an empty value for an input", async ($, on) => {
+    const it = world(on);
+    it.scripts.push(works());
+    await open($);
+    await type($, "full ticket=42 note=");
+    expect(it.sessions[0]?.variables["HARNESS_INPUT_NOTE"]).toBe("");
+  });
+
   test("prints the run's id", async ($, on) => {
     /** The user is told which run they started. */
     const it = world(on);
@@ -385,42 +406,57 @@ describe("starting a run with /run", () => {
 
   for (const [problem, typed, part] of [
     ["a word that is no input=value pair", "full 42", "42"],
+    ["a pair with no input name", "full =42", "=42"],
     ["an input given twice", "full ticket=1 ticket=2", "ticket"],
     ["a quote that is never closed", 'full ticket="42', "42"],
+    ["a single quote that is never closed", "full ticket='42", "42"],
   ] as const) {
     test(`refuses ${problem}`, async ($, on) => {
       /** A command that can't be read is refused, naming the part at fault. */
-      const it = world(on);
+      world(on);
       await open($);
       expect(await type($, typed)).toContain(part);
+    });
+
+    test(`starts no session for ${problem}`, async ($, on) => {
+      const it = world(on);
+      await open($);
+      await type($, typed);
       expect(it.sessions).toHaveLength(0);
     });
   }
 
   test("lists the state machines when none is named", async ($, on) => {
     /** A bare /run tells the user what they can start. */
-    const it = world(on);
+    world(on);
     await open($);
     expect(await type($, "")).toMatch(/full.*quick.*once/s);
   });
 
   test("prints why a run was refused", async ($, on) => {
     /** A refusal from the engine reaches the user who typed the command. */
-    const it = world(on);
+    world(on);
     await open($);
     expect(await type($, "full")).toContain("ticket");
   });
 });
 
 describe("starting a run with the start tool", () => {
-  test("returns the run's id while its station still works", async ($, on) => {
-    /** The tool does not wait for the run, so the session stays usable. */
+  test("returns the run's id", async ($, on) => {
     const it = world(on);
     it.scripts.push(works());
     await open($);
     const reply = await call($, "start", { machine: "quick" });
-    expect(it.run?.status).toBe("running");
     expect(reply.text).toContain(it.run?.id ?? "no run");
+  });
+
+  test("returns while its station still works", async ($, on) => {
+    /** The tool does not wait for the run, so the session stays usable. */
+    const it = world(on);
+    it.scripts.push(works());
+    await open($);
+    await call($, "start", { machine: "quick" });
+    expect(it.run?.status).toBe("running");
   });
 
   test("gives the run its inputs", async ($, on) => {
@@ -433,20 +469,32 @@ describe("starting a run with the start tool", () => {
   });
 
   test("refuses a run without a required input", async ($, on) => {
-    /** A missing required input is named, and no station starts. */
-    const it = world(on);
+    /** A missing required input is named. */
+    world(on);
     await open($);
     const reply = await call($, "start", { machine: "full", inputs: {} });
     expect(reply).toEqual({ failed: true, text: expect.stringContaining("ticket") });
+  });
+
+  test("starts no station when a required input is missing", async ($, on) => {
+    const it = world(on);
+    await open($);
+    await call($, "start", { machine: "full", inputs: {} });
     expect(it.sessions).toHaveLength(0);
   });
 
   test("refuses an input the state machine does not declare", async ($, on) => {
-    /** An undeclared input is named, and no station starts. */
-    const it = world(on);
+    /** An undeclared input is named. */
+    world(on);
     await open($);
     const reply = await call($, "start", { machine: "quick", inputs: { colour: "red" } });
     expect(reply).toEqual({ failed: true, text: expect.stringContaining("colour") });
+  });
+
+  test("starts no station for an undeclared input", async ($, on) => {
+    const it = world(on);
+    await open($);
+    await call($, "start", { machine: "quick", inputs: { colour: "red" } });
     expect(it.sessions).toHaveLength(0);
   });
 
@@ -458,6 +506,14 @@ describe("starting a run with the start tool", () => {
     const id = await started($, it);
     const reply = await call($, "start", { machine: "quick" });
     expect(reply).toEqual({ failed: true, text: expect.stringContaining(id) });
+  });
+
+  test("starts no second session while a run works", async ($, on) => {
+    const it = world(on);
+    it.scripts.push(works());
+    await open($);
+    await started($, it);
+    await call($, "start", { machine: "quick" });
     expect(it.sessions).toHaveLength(1);
   });
 
@@ -506,21 +562,31 @@ describe("starting a run with the start tool", () => {
 
 describe("a config with problems", () => {
   test("returns every problem to whoever started the run", async ($, on) => {
-    /** All problems come back at once, and no station starts. */
+    /** All problems come back at once. */
+    const broken = configWith((config) => {
+      config.stations.build.runner = "robot";
+      config.stateMachines.full.stations.build.next.pass = "nowhere";
+    });
+    world(on, broken);
+    await open($);
+    const reply = await call($, "start", { machine: "full", inputs: { ticket: "42" } });
+    expect(reply).toEqual({ failed: true, text: expect.stringMatching(/robot.*nowhere|nowhere.*robot/s) });
+  });
+
+  test("starts no station when the config has problems", async ($, on) => {
     const broken = configWith((config) => {
       config.stations.build.runner = "robot";
       config.stateMachines.full.stations.build.next.pass = "nowhere";
     });
     const it = world(on, broken);
     await open($);
-    const reply = await call($, "start", { machine: "full", inputs: { ticket: "42" } });
-    expect(reply).toEqual({ failed: true, text: expect.stringMatching(/robot.*nowhere|nowhere.*robot/s) });
+    await call($, "start", { machine: "full", inputs: { ticket: "42" } });
     expect(it.sessions).toHaveLength(0);
   });
 
   test("names the file a problem is in", async ($, on) => {
     /** The user is told which config file to fix. */
-    const it = world(on, "{ not json");
+    world(on, "{ not json");
     await open($);
     const reply = await call($, "start", { machine: "quick" });
     expect(reply).toEqual({ failed: true, text: expect.stringContaining(CONFIG) });
@@ -535,9 +601,25 @@ describe("a config with problems", () => {
     expect(reply).toEqual({ failed: true, text: expect.stringContaining(CONFIG) });
   });
 
+  test("reports a non-ENOENT error when reading the config fails", async ($, on) => {
+    const it = world(on);
+    it.readErrors.set(CONFIG, "EACCES: permission denied");
+    await open($);
+    const reply = await call($, "start", { machine: "quick" });
+    expect(reply).toEqual({ failed: true, text: expect.stringContaining("EACCES") });
+  });
+
+  test("refuses to start when HOME is not set and HARNESS_CONFIG is unset", async ($, on) => {
+    const it = world(on);
+    delete it.variables["HOME"];
+    await open($);
+    const reply = await call($, "start", { machine: "quick" });
+    expect(reply).toEqual({ failed: true, text: expect.stringContaining("HOME") });
+  });
+
   test("lists the state machines when the name does not exist", async ($, on) => {
     /** A wrong name gets back every name that would have worked. */
-    const it = world(on);
+    world(on);
     await open($);
     const reply = await call($, "start", { machine: "huge" });
     expect(reply).toEqual({ failed: true, text: expect.stringMatching(/full.*quick.*once/s) });
@@ -557,7 +639,7 @@ describe("a config with problems", () => {
     const broken = configWith((config) => {
       config.stateMachines.quick.validators = { checks: { ci: "gitlab" } };
     });
-    const it = world(on, broken);
+    world(on, broken);
     await open($);
     const reply = await call($, "start", { machine: "quick" });
     expect(reply).toEqual({ failed: true, text: expect.stringMatching(/gitlab.*github/s) });
@@ -685,19 +767,25 @@ describe("a run that halts", () => {
     expect(it.messages).toEqual([expect.stringMatching(/build.*Keep the old endpoint\?/s)]);
   });
 
-  test("tells the main agent how to answer", async ($, on) => {
-    /** The message names the answer tool and the run to answer. */
+  test("names the answer tool when a run halts", async ($, on) => {
+    const it = world(on);
+    it.scripts.push(asks("Keep it?"));
+    await open($);
+    await started($, it);
+    expect(it.messages[0]).toContain("mcp__harness__answer");
+  });
+
+  test("names the run id when a run halts", async ($, on) => {
     const it = world(on);
     it.scripts.push(asks("Keep it?"));
     await open($);
     const id = await started($, it);
-    expect(it.messages[0]).toContain("mcp__harness__answer");
     expect(it.messages[0]).toContain(id);
   });
 });
 
 describe("answering a halted run", () => {
-  test("sends the answer into the session that asked", async ($, on) => {
+  test("resumes the session that asked", async ($, on) => {
     /** The station goes on with what it already knew. */
     const it = world(on);
     it.scripts.push(asks("Keep it?", "s7"), works());
@@ -705,7 +793,24 @@ describe("answering a halted run", () => {
     const id = await started($, it);
     await call($, "answer", { run: id, answer: "Yes, keep it" });
     expect(valuesOf(it.sessions[1], "--resume")).toEqual(["s7"]);
+  });
+
+  test("passes the user's answer into the resumed session", async ($, on) => {
+    const it = world(on);
+    it.scripts.push(asks("Keep it?", "s7"), works());
+    await open($);
+    const id = await started($, it);
+    await call($, "answer", { run: id, answer: "Yes, keep it" });
     expect(it.sessions[1]?.prompt).toContain("Yes, keep it");
+  });
+
+  test("accepts the answer to a halted run", async ($, on) => {
+    const it = world(on);
+    it.scripts.push(asks("Keep it?"), works());
+    await open($);
+    const id = await started($, it);
+    const reply = await call($, "answer", { run: id, answer: "Yes" });
+    expect(reply.failed).toBe(false);
   });
 
   test("returns while the station works again", async ($, on) => {
@@ -714,8 +819,7 @@ describe("answering a halted run", () => {
     it.scripts.push(asks("Keep it?"), works());
     await open($);
     const id = await started($, it);
-    const reply = await call($, "answer", { run: id, answer: "Yes" });
-    expect(reply.failed).toBe(false);
+    await call($, "answer", { run: id, answer: "Yes" });
     expect(it.run?.status).toBe("running");
   });
 
@@ -745,7 +849,7 @@ describe("answering a halted run", () => {
   });
 
   test("returns the problems of a config that broke meanwhile", async ($, on) => {
-    /** A broken config refuses the answer and starts no session. */
+    /** A broken config refuses the answer. */
     const it = world(on);
     it.scripts.push(asks("Keep it?"));
     await open($);
@@ -753,6 +857,15 @@ describe("answering a halted run", () => {
     it.files.set(CONFIG, "{ not json");
     const reply = await call($, "answer", { run: id, answer: "Yes" });
     expect(reply).toEqual({ failed: true, text: expect.stringContaining(CONFIG) });
+  });
+
+  test("starts no session when the config broke meanwhile", async ($, on) => {
+    const it = world(on);
+    it.scripts.push(asks("Keep it?"));
+    await open($);
+    const id = await started($, it);
+    it.files.set(CONFIG, "{ not json");
+    await call($, "answer", { run: id, answer: "Yes" });
     expect(it.sessions).toHaveLength(1);
   });
 
@@ -769,7 +882,7 @@ describe("answering a halted run", () => {
 
   test("refuses an answer to a run that does not exist", async ($, on) => {
     /** An unknown id is named back. */
-    const it = world(on);
+    world(on);
     await open($);
     const reply = await call($, "answer", { run: "no-such-run", answer: "Yes" });
     expect(reply).toEqual({ failed: true, text: expect.stringContaining("no-such-run") });
@@ -827,6 +940,14 @@ describe("a run that ends", () => {
     expect(it.messages.at(-1)).toMatch(/build.*npm publish.*review.*https:\/\/example\.com\/docs/s);
   });
 
+  test("formats a denied call without a target as the tool name alone", async ($, on) => {
+    const it = world(on);
+    it.scripts.push(passes("s1", [["WebSearch", {}]]));
+    await open($);
+    await started($, it);
+    expect(it.messages.at(-1)).toMatch(/- WebSearch(?:\n|$)/);
+  });
+
   test("keeps the denied calls of a station's earlier visits", async ($, on) => {
     /** A call refused before a halt is still in the last message. */
     const it = world(on);
@@ -848,6 +969,15 @@ describe("a run that ends", () => {
     expect(it.run?.denied).toEqual({ build: [{ tool: "Bash", target: "npm publish" }] });
   });
 
+  test("says when the visit limit ended a run", async ($, on) => {
+    const it = world(on);
+    it.scripts.push(asks("Keep it?"));
+    await open($);
+    const id = await started($, it, "once");
+    await call($, "answer", { run: id, answer: "Yes" });
+    expect(it.messages.at(-1)).toContain("visit limit");
+  });
+
   test("offers no answer to a run its visit limit ended", async ($, on) => {
     /** A run over its visit limit is over, whatever its outcome is called. */
     const it = world(on);
@@ -855,7 +985,6 @@ describe("a run that ends", () => {
     await open($);
     const id = await started($, it, "once");
     await call($, "answer", { run: id, answer: "Yes" });
-    expect(it.messages.at(-1)).toContain("visit limit");
     expect(it.messages.at(-1)).not.toContain("mcp__harness__answer");
   });
 
@@ -874,14 +1003,22 @@ describe("a run that ends", () => {
 });
 
 describe("ending a run with the end tool", () => {
-  test("stops the station's session", async ($, on) => {
-    /** Nothing of the run goes on working after it was ended. */
+  test("accepts ending a working run", async ($, on) => {
     const it = world(on);
     it.scripts.push(works());
     await open($);
     const id = await started($, it);
     const reply = await call($, "end", { run: id });
     expect(reply.failed).toBe(false);
+  });
+
+  test("stops the station's session", async ($, on) => {
+    /** Nothing of the run goes on working after it was ended. */
+    const it = world(on);
+    it.scripts.push(works());
+    await open($);
+    const id = await started($, it);
+    await call($, "end", { run: id });
     expect(it.sessions[0]?.stopped).toBe(true);
   });
 
@@ -927,35 +1064,28 @@ describe("ending a run with the end tool", () => {
 
   test("refuses a run that does not exist", async ($, on) => {
     /** An unknown id is named back. */
-    const it = world(on);
+    world(on);
     await open($);
     const reply = await call($, "end", { run: "no-such-run" });
     expect(reply).toEqual({ failed: true, text: expect.stringContaining("no-such-run") });
   });
 
   test("refuses a run that has already ended", async ($, on) => {
-    /** A run ends once, and the second try sends no message. */
+    /** A run ends once. */
     const it = world(on);
     it.scripts.push(passes());
     await open($);
     const id = await started($, it);
     const reply = await call($, "end", { run: id });
     expect(reply).toEqual({ failed: true, text: expect.stringContaining(id) });
+  });
+
+  test("sends no second message when ending a run that has already ended", async ($, on) => {
+    const it = world(on);
+    it.scripts.push(passes());
+    await open($);
+    const id = await started($, it);
+    await call($, "end", { run: id });
     expect(it.messages).toHaveLength(1);
-  });
-});
-
-describe("reading the current run", () => {
-  const holding = (value: unknown): EngineInterface =>
-    ({ state: { get: async () => ({ value, version: value === undefined ? 0 : 1 }) } }) as unknown as EngineInterface;
-
-  test("gives the run in session state", async () => {
-    /** The pane reads the same snapshot the engine saved. */
-    expect(await currentRun(holding({ id: "run-1", status: "halted" }))).toEqual({ id: "run-1", status: "halted" });
-  });
-
-  test("gives nothing for a folder without a run", async () => {
-    /** The pane can tell that there is nothing to show. */
-    expect(await currentRun(holding(undefined))).toBeUndefined();
   });
 });
