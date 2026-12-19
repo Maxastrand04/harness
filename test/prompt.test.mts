@@ -37,6 +37,7 @@ function entered(m: StateMachine, station: string, changes: Partial<RunSnapshot>
     question: undefined,
     outcome: undefined,
     session: undefined,
+    denied: {},
     ...changes,
   };
 }

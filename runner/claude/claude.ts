@@ -1,7 +1,8 @@
 import type { RunnerSettings } from "../../engine/config.ts";
 import type { Host } from "../../host/host.ts";
+import { NO_SUCH_COMMAND } from "../../host/process.ts";
 import { SessionFailedError } from "../errors/session-failed.ts";
-import { REPORT_SCHEMA } from "../runner.ts";
+import { REPORT_SCHEMA, distinctCalls } from "../runner.ts";
 import type { DeniedCall, Runner, RunnerFactory, StationReport, StationRequest } from "../runner.ts";
 import { answerIn, finished, modelRejected, printedBy, readSession, refusedCalls } from "./output.ts";
 import type { SessionOutput } from "./output.ts";
@@ -9,8 +10,6 @@ import { BASE_PERMISSIONS, commandsIn, covered, homePath, parseRule } from "./pe
 import type { Folders, Permissions } from "./permissions.ts";
 
 const COMMAND = "claude";
-/** The exit code a host gives for a command that does not exist. */
-const NO_SUCH_COMMAND = 127;
 
 /**
  * Make the runner that runs stations in headless Claude Code sessions. Call it
@@ -142,6 +141,5 @@ function usableSession(output: SessionOutput, model: string, resumed: string | u
 
 /** Each distinct refused call that neither list settles, in the order first asked. */
 function deniedCalls(output: SessionOutput, permissions: Permissions, folders: Folders): DeniedCall[] {
-  const distinct = new Map(refusedCalls(output).map((call) => [JSON.stringify([call.tool, call.target]), call]));
-  return [...distinct.values()].filter((call) => !covered(call, permissions, folders));
+  return distinctCalls(refusedCalls(output)).filter((call) => !covered(call, permissions, folders));
 }

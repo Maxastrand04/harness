@@ -4,8 +4,8 @@
 
 **Reason:** The alternative was teaching the engine tdd-ticket's inputs, such as the level and the acceptance command, as fixed fields. It lost because the bug, prototype and UI state machines need different inputs, and an engine with tdd fields built in would need changing for each new state machine.
 
-**Consequence:** `harness_start` and `/run` take inputs as names and values, and every station's prompt gets them. A check that depends on an input, such as running the acceptance command, is a validator of that state machine, which reads the input itself.
+**Consequence:** The start tool and `/run` take inputs as names and values, and every station's prompt gets them. A check that depends on an input, such as running the acceptance command, is a validator of that state machine, which reads the input itself.
 
 **Scope:** `engine/`
 
-**Date:** 2026-12-13
+**Date:** 2026-12-19

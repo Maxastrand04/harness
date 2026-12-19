@@ -1,7 +1,5 @@
 import type { Host, HostProcess, ProcessEnvironment } from "../host/host.ts";
-
-/** The exit code of a process ended by SIGTERM, which one refused after the stop reports too. */
-const STOPPED_EXIT_CODE = 143;
+import { STOPPED } from "../host/process.ts";
 
 /** A run with a station or its validators working, and every process it has going (ADR-0024). */
 export class LiveRun {
@@ -80,7 +78,7 @@ export class LiveRun {
 function refusedProcess(): HostProcess {
   return {
     output: (async function* () {})(),
-    exited: Promise.resolve(STOPPED_EXIT_CODE),
+    exited: Promise.resolve(STOPPED),
     stop() {},
   };
 }

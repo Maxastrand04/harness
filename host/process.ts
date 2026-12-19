@@ -1,5 +1,12 @@
 import type { HostProcess } from "./host.ts";
 
+/** The exit code of a command that exists but could not be run, such as one without permission. */
+export const COULD_NOT_START = 126;
+/** The exit code of a command that does not exist. */
+export const NO_SUCH_COMMAND = 127;
+/** The exit code of a process ended by SIGTERM, which one stopped before it started reports too. */
+export const STOPPED = 143;
+
 /** What a process printed and how it ended. */
 export interface FinishedProcess {
   /** Everything it wrote to stdout and stderr, its lines joined by newlines. */

@@ -16,6 +16,10 @@ _Avoid_: Harness, agent, provider
 The program the engine runs inside, which gives it processes, storage and a place to show progress; the Claude Code mod is the first.
 _Avoid_: Front-end, client, pane (the pane is one part of a host)
 
+**Main agent**:
+The agent the user chats with in the host, which can start, answer and end runs and is told when one halts or ends.
+_Avoid_: Orchestrator, chat agent, station (a station is a session the engine started)
+
 **Run**:
 One pass of a state machine in one project folder, from its start station until it ends.
 _Avoid_: Job, execution, session (a session belongs to a runner)
@@ -78,7 +82,7 @@ _Avoid_: Retry count, max loops
 - A **State machine** has one or more **Stations**; a **Station** can appear in many **State machines**
 - A `pass` or `fail` **Outcome** of a **Station** maps to at most one next **Station** in a given **State machine**, and `fail` may map to `resume`, which continues the same session; a station's own question maps to none, since the answer resumes the same **Station**
 - A **Validator halt** follows the **Station**'s `fail` transition once the user has answered
-- A **Station** reports zero or more **Denied calls** beside its **Outcome**, and they never change it
+- A **Station** reports zero or more **Denied calls** beside its **Outcome**, and they never change it; a **Run** keeps each distinct one under its **Station**, over all that station's visits
 - A **Host** runs many **Runs** over its life; a **Run** belongs to one **Host** and one **State machine**
 - A **Run** starts one **Runner** session per **Station** visit, except a visit that answers a station's own question or follows `resume`, which continues the earlier session
 - A **Validator** is named in a station definition and defined by the **State machine** or by the **Repo config** of the repo the run is in; the **Repo config**'s wins on a name clash
@@ -88,7 +92,8 @@ _Avoid_: Retry count, max loops
 - A **Host** serves one project folder
 - A **Run** has one id, made when it starts, which names it wherever it is stored, answered, ended or reported
 - A **State machine** declares zero or more **Inputs**; a **Run** gets a value for every required one and for none the **State machine** does not declare
-- A **Run** reads one **Global config** and the **Repo config** of the repo it runs in
+- A **Run** reads one **Global config** and the **Repo config** of the repo it runs in; its **State machine** stays as it was at the start, while the **Runner** settings are read again at every answer
+- A **Host** tells the **Main agent** when a **Run** halts or ends
 
 ## Example dialogue
 

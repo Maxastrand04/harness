@@ -510,6 +510,23 @@ describe("a state machine that names what does not exist", () => {
     assert.deepEqual(kinds(await load({ machine: "huge" })), ["unknown-machine"]);
   });
 
+  test("an unknown machine's problem lists the available state machines", async () => {
+    assert.match(problems(await load({ machine: "huge" }))[0]?.message ?? "", /Available state machines: medium, review/);
+  });
+
+  test("an empty machine name's problem says no name was given and lists the available state machines", async () => {
+    assert.match(
+      problems(await load({ machine: "" }))[0]?.message ?? "",
+      /No state machine name was given\. Available state machines: medium, review/,
+    );
+  });
+
+  test("an unknown machine's problem omits the available list when the config defines none", async () => {
+    const config = globalConfig();
+    config["stateMachines"] = {};
+    assert.doesNotMatch(problems(await load({ global: config, machine: "huge" }))[0]?.message ?? "", /Available state machines/);
+  });
+
   test("a requested machine named like an inherited object property is refused", async () => {
     assert.deepEqual(kinds(await load({ machine: "constructor" })), ["unknown-machine"]);
   });
