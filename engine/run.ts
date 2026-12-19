@@ -1,6 +1,8 @@
-import type { Host } from "../host/host.ts";
+import type { Host, ProcessEnvironment } from "../host/host.ts";
 import type { Runner, RunnerTable, StationReport } from "../runner/runner.ts";
 import type { VersionControlTable } from "../vc/vc.ts";
+import { InputNameClashError } from "./errors/input-name-clash.ts";
+import { InvalidInputNameError } from "./errors/invalid-input-name.ts";
 import { MissingInputError } from "./errors/missing-input.ts";
 import { NoHaltedRunError } from "./errors/no-halted-run.ts";
 import { NoUnfinishedRunError } from "./errors/no-unfinished-run.ts";
@@ -9,6 +11,7 @@ import { UnknownInputError } from "./errors/unknown-input.ts";
 import { UnknownRunnerError } from "./errors/unknown-runner.ts";
 import { UnknownStationError } from "./errors/unknown-station.ts";
 import { UnknownValidatorError } from "./errors/unknown-validator.ts";
+import { INPUT_NAME_PATTERN, findInputClashes, inputEnvironment } from "./inputs.ts";
 import { LiveRun } from "./live.ts";
 import { messageOf } from "./message.ts";
 import { RESUME, stationNamed } from "./machine.ts";
@@ -155,7 +158,8 @@ export class Engine {
   private async launch(visit: Visit, { runners, versionControls }: Tables): Promise<ActiveRun> {
     const { id } = visit.run;
     const live = new LiveRun();
-    const wiring: Wiring = { host: live.viewOf(this.host), runners, versionControls, live };
+    const env = inputEnvironment(visit.run.machine, visit.run.inputs);
+    const wiring: Wiring = { host: live.viewOf(withEnvironment(this.host, env)), runners, versionControls, live };
     if (atVisitLimit(visit)) return { id, finished: Promise.resolve(await endAtVisitLimit(visit, wiring)) };
 
     const entered = enter(visit);
@@ -507,7 +511,28 @@ function requireValidators(machine: StateMachine): void {
   }
 }
 
+function withEnvironment(host: Host, environment: ProcessEnvironment): Host {
+  return {
+    saveSnapshot: (snapshot) => host.saveSnapshot(snapshot),
+    loadSnapshot: (id) => host.loadSnapshot(id),
+    loadUnfinished: () => host.loadUnfinished(),
+    sendProgress: (snapshot) => host.sendProgress(snapshot),
+    readTextFile: (path) => host.readTextFile(path),
+    environmentVariable: (name) => host.environmentVariable(name),
+    homeFolder: () => host.homeFolder(),
+    startProcess: (command, args, extra) =>
+      host.startProcess(command, args, extra === undefined ? environment : { ...environment, ...extra }),
+    wait: (milliseconds) => host.wait(milliseconds),
+  };
+}
+
 function requireInputs(machine: StateMachine, inputs: Readonly<Record<string, string>>): void {
+  const declared = Object.keys(machine.inputs);
+  for (const name of declared) {
+    if (!INPUT_NAME_PATTERN.test(name)) throw new InvalidInputNameError(name);
+  }
+  const [clash] = findInputClashes(declared);
+  if (clash !== undefined) throw new InputNameClashError(clash.inputs, clash.variable);
   for (const [name, declaration] of Object.entries(machine.inputs)) {
     if (declaration.required && !Object.hasOwn(inputs, name)) throw new MissingInputError(name);
   }

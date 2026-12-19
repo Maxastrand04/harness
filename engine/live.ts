@@ -58,8 +58,8 @@ export class LiveRun {
       readTextFile: (path) => host.readTextFile(path),
       environmentVariable: (name) => host.environmentVariable(name),
       homeFolder: () => host.homeFolder(),
-      startProcess: (command, args) =>
-        this.stopRequested ? refusedProcess() : this.track(host.startProcess(command, args)),
+      startProcess: (command, args, environment) =>
+        this.stopRequested ? refusedProcess() : this.track(host.startProcess(command, args, environment)),
       wait: (milliseconds) =>
         this.stopRequested ? Promise.resolve() : Promise.race([host.wait(milliseconds), this.stopSignal]),
     };

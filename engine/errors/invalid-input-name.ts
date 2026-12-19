@@ -9,7 +9,8 @@ export class InvalidInputNameError extends Error {
    * @param input The input's name, as the machine declares it.
    */
   constructor(input: string) {
-    super();
-    throw new Error("not implemented");
+    super(`The input name "${input}" cannot be an environment variable; use only letters, digits, dashes and underscores`);
+    this.name = "InvalidInputNameError";
+    this.input = input;
   }
 }

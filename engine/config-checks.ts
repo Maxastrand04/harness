@@ -1,3 +1,4 @@
+import { INPUT_NAME_PATTERN } from "./inputs.ts";
 import type { InputDeclaration, StationDefinition, ValidatorDefinition, ValidatorFailAction } from "./machine.ts";
 
 /** One runner's entry in the global config, before its missing lists are filled in. */
@@ -93,6 +94,8 @@ interface ObjectShape {
   readonly props?: Readonly<Record<string, Check>>;
   /** The check for every other key, or `false` when no other key is allowed. */
   readonly extra: Check | false;
+  /** An optional check on every key name. */
+  readonly key?: (key: string, at: string) => Finding[];
   /** The fewest keys the object must hold. */
   readonly minKeys?: number;
 }
@@ -109,6 +112,7 @@ function object(shape: ObjectShape): Check {
     }
     for (const [key, item] of Object.entries(value)) {
       const itemAt = `${at}/${escapePointer(key)}`;
+      if (shape.key !== undefined) findings.push(...shape.key(key, itemAt));
       const known = shape.props !== undefined && Object.hasOwn(shape.props, key) ? shape.props[key] : undefined;
       if (known !== undefined) findings.push(...known(item, itemAt));
       else if (shape.extra === false) findings.push(...wrong(itemAt, "is not a key this file accepts"));
@@ -158,12 +162,15 @@ const transitions = object({
 
 const input = object({ required: ["required"], props: { required: trueOrFalse }, extra: false });
 
+const inputName = (key: string, at: string): Finding[] =>
+  INPUT_NAME_PATTERN.test(key) ? [] : wrong(at, "must use only letters, digits, dashes and underscores");
+
 const stateMachine = object({
   required: ["start", "defaultVisitLimit", "stations"],
   props: {
     start: nonEmptyText,
     defaultVisitLimit: visitLimit,
-    inputs: object({ extra: input }),
+    inputs: object({ key: inputName, extra: input }),
     validators: object({ extra: validator }),
     stations: object({ minKeys: 1, extra: transitions }),
   },

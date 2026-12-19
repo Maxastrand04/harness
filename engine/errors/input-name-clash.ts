@@ -12,7 +12,10 @@ export class InputNameClashError extends Error {
    * @param variable The environment variable they all give.
    */
   constructor(inputs: readonly string[], variable: string) {
-    super();
-    throw new Error("not implemented");
+    const quoted = inputs.map((name) => `"${name}"`).join(", ");
+    super(`The inputs ${quoted} all give the environment variable "${variable}"`);
+    this.name = "InputNameClashError";
+    this.inputs = [...inputs];
+    this.variable = variable;
   }
 }
