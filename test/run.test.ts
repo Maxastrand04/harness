@@ -35,6 +35,8 @@ import type { VersionControlTable } from "../vc/vc.ts";
 
 /** What every failing command prints, which no prompt may hold. */
 const PRINTED = "AssertionError: 41 is not 42";
+/** What a host that cannot save says. */
+const SAVE_ERROR = "disk full";
 
 /** A promise a test resolves by hand. */
 interface Gate {
@@ -89,8 +91,11 @@ class FakeHost implements Host {
   /** When true, `wait` never resolves on its own. */
   waitHangs = false;
   progressFails = false;
+  /** Which snapshots the host fails to save. */
+  saveFails: (snapshot: RunSnapshot) => boolean = () => false;
 
   async saveSnapshot(snapshot: RunSnapshot): Promise<void> {
+    if (this.saveFails(snapshot)) throw new Error(SAVE_ERROR);
     this.snapshots.set(snapshot.id, structuredClone(snapshot));
     this.saves.push(structuredClone(snapshot));
   }
@@ -983,6 +988,123 @@ describe("refusing to end a run", () => {
     await workingRun(engine, host, fakeRunners({ fake: [working()] }).runners);
     await engine.end("ghost").catch(() => {});
     assert.equal(host.processes[0]?.stopped, false);
+  });
+});
+
+describe("an answer and an end at the same moment", () => {
+  test("refuses the answer when the end came first", async () => {
+    /** A run the user ended is not brought back by an answer that overlaps the end. */
+    const engine = new Engine(new FakeHost());
+    const { runners } = fakeRunners({ fake: [halt("which db?"), pass()] });
+    const id = await haltedRun(engine, runners);
+    const [, answered] = await Promise.allSettled([engine.end(id), answer(engine, id, "postgres", runners)]);
+    assert.ok(answered.status === "rejected" && answered.reason instanceof NoHaltedRunError);
+  });
+
+  test("does not resume the session when the end came first", async () => {
+    /** The agent of an ended run does not go back to work. */
+    const engine = new Engine(new FakeHost());
+    const { runners, calls } = fakeRunners({ fake: [halt("which db?"), pass()] });
+    const id = await haltedRun(engine, runners);
+    await Promise.allSettled([engine.end(id), answer(engine, id, "postgres", runners)]);
+    await settle();
+    assert.deepEqual(calls.map(({ kind }) => kind), ["run"]);
+  });
+
+  test("leaves the run stopped when the answer came first", async () => {
+    /** An end that overlaps an answer stops the run the answer continued. */
+    const host = new FakeHost();
+    const engine = new Engine(host);
+    const { runners } = fakeRunners({ fake: [halt("which db?"), working()] });
+    const id = await haltedRun(engine, runners);
+    await Promise.allSettled([answer(engine, id, "postgres", runners), engine.end(id)]);
+    await settle();
+    assert.equal(stored(host, id).outcome, "stopped");
+  });
+
+  test("leaves no process behind when the answer came first", async () => {
+    /** The session the answer resumed does not outlive the end. */
+    const host = new FakeHost();
+    const engine = new Engine(host);
+    const { runners } = fakeRunners({ fake: [halt("which db?"), working()] });
+    const id = await haltedRun(engine, runners);
+    await Promise.allSettled([answer(engine, id, "postgres", runners), engine.end(id)]);
+    await settle();
+    assert.equal(host.processes.filter(({ alive }) => alive).length, 0);
+  });
+});
+
+describe("a snapshot the host cannot save", () => {
+  test("does not hold the folder when it is a new run's first", async () => {
+    /** Once saving works again, a new run can start. */
+    const host = new FakeHost();
+    const engine = new Engine(host);
+    const { runners } = fakeRunners({ fake: [pass()] });
+    host.saveFails = () => true;
+    await start(engine, machine(ONE_STATION), runners).catch(() => {});
+    host.saveFails = () => false;
+    const run = await start(engine, machine(ONE_STATION), runners);
+    assert.equal((await run.finished).outcome, "pass");
+  });
+
+  test("leaves the run waiting when it is an answer's first", async () => {
+    /** Once saving works again, the same question can be answered. */
+    const host = new FakeHost();
+    const engine = new Engine(host);
+    const { runners } = fakeRunners({ fake: [halt("which db?"), pass()] });
+    const id = await haltedRun(engine, runners);
+    host.saveFails = () => true;
+    await answer(engine, id, "postgres", runners).catch(() => {});
+    host.saveFails = () => false;
+    const run = await answer(engine, id, "postgres", runners);
+    assert.equal((await run.finished).outcome, "pass");
+  });
+
+  test("fails the promise of where the run stops when it is a later one", async () => {
+    /** Whoever started the run hears that it broke off, and why. */
+    const host = new FakeHost();
+    host.saveFails = ({ status }) => status === "ended";
+    const { runners } = fakeRunners({ fake: [pass()] });
+    const run = await start(new Engine(host), machine(ONE_STATION), runners);
+    const ending = await Promise.race([run.finished.catch((error: unknown) => error), settle()]);
+    assert.ok(ending instanceof Error && ending.message === SAVE_ERROR);
+  });
+
+  test("leaves the run to be ended by its id when it is a later one", async () => {
+    /** The stored run still says running, and ending it frees the folder. */
+    const host = new FakeHost();
+    host.saveFails = ({ status }) => status === "ended";
+    const engine = new Engine(host);
+    const { runners } = fakeRunners({ fake: [pass(), pass()] });
+    const { id } = await start(engine, machine(ONE_STATION), runners);
+    await settle();
+    host.saveFails = () => false;
+    await engine.end(id);
+    const run = await start(engine, machine(ONE_STATION), runners);
+    assert.equal((await run.finished).outcome, "pass");
+  });
+
+  test("lets the user end the run again when it is the end's own", async () => {
+    /** An end that could not be saved is not the last chance to free the folder. */
+    const host = new FakeHost();
+    const engine = new Engine(host);
+    const { id } = await workingRun(engine, host, fakeRunners({ fake: [working()] }).runners);
+    host.saveFails = () => true;
+    await engine.end(id).catch(() => {});
+    host.saveFails = () => false;
+    await engine.end(id);
+    assert.equal(stored(host, id).outcome, "stopped");
+  });
+
+  test("still tells whoever started the run it was stopped when it is the end's own", async () => {
+    /** The station is stopped even though the host could not write that down. */
+    const host = new FakeHost();
+    const engine = new Engine(host);
+    const run = await workingRun(engine, host, fakeRunners({ fake: [working()] }).runners);
+    host.saveFails = () => true;
+    await engine.end(run.id).catch(() => {});
+    const ending = await Promise.race([run.finished, settle()]);
+    assert.equal(ending?.outcome, "stopped");
   });
 });
 

@@ -15,10 +15,10 @@ export class LiveRun {
   /**
    * Track a run from here on. Call it right before the run's station starts working.
    *
-   * @param entered The run's snapshot, with the station that is about to work as `current`.
+   * @param run The run's snapshot as it is now.
    */
-  constructor(entered: RunSnapshot) {
-    this.latest = entered;
+  constructor(run: RunSnapshot) {
+    this.latest = run;
     this.stopSignal = new Promise((resolve) => {
       this.sendStopSignal = resolve;
     });

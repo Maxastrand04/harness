@@ -56,7 +56,7 @@ export interface AnswerRequest {
 export interface ActiveRun {
   /** The run's id, which names it wherever it is stored, answered, ended or reported. */
   readonly id: string;
-  /** Resolves once the run ends, halts or is stopped. */
+  /** Resolves once the run ends, halts or is stopped. Rejects when the host could not save a transition. */
   readonly finished: Promise<RunEnd>;
 }
 
@@ -67,7 +67,8 @@ export interface ActiveRun {
 export class Engine {
   private readonly host: Host;
   private readonly working = new Map<string, WorkingRun>();
-  private readonly answeringIds = new Set<string>();
+  /** Settles once the latest `answer` or `end` is done. */
+  private lastTurn: Promise<unknown> = Promise.resolve();
   private startingId: string | undefined = undefined;
 
   /**
@@ -123,14 +124,10 @@ export class Engine {
    */
   async answer(request: AnswerRequest): Promise<ActiveRun> {
     const { id, answer } = request;
-    if (this.answeringIds.has(id) || this.working.has(id)) throw new NoHaltedRunError(id);
-
-    this.answeringIds.add(id);
-    try {
-      return await this.launch(await visitAfterAnswer(id, answer, this.host, request), request);
-    } finally {
-      this.answeringIds.delete(id);
-    }
+    return this.inTurn(async () => {
+      if (this.working.has(id)) throw new NoHaltedRunError(id);
+      return this.launch(await visitAfterAnswer(id, answer, this.host, request), request);
+    });
   }
 
   /**
@@ -143,94 +140,85 @@ export class Engine {
    * @throws {NoUnfinishedRunError} No run has this id, or it has already ended.
    */
   async end(id: string): Promise<void> {
-    const working = this.working.get(id);
-    if (working === undefined) {
+    return this.inTurn(async () => {
+      const working = this.working.get(id);
+      if (working !== undefined) return this.stopWorking(id, working);
       const run = await this.host.loadSnapshot(id);
       if (run === undefined || run.status === "ended") throw new NoUnfinishedRunError(id);
       await record(stoppedSnapshot(run), this.host);
-      return;
-    }
+    });
+  }
 
-    const { live, finish } = working;
-    if (live.stopped) throw new NoUnfinishedRunError(id);
+  /** Let one `answer` or `end` through at a time, so each one sees what the one before it did to the run. */
+  private inTurn<T>(work: () => Promise<T>): Promise<T> {
+    const turn = this.lastTurn.then(work);
+    this.lastTurn = turn.catch(() => {});
+    return turn;
+  }
+
+  /** Stop a working run and save it as stopped. It no longer works afterwards, even when the save fails. */
+  private async stopWorking(id: string, { live, finish }: WorkingRun): Promise<void> {
     await live.stop();
     const stopped = stoppedSnapshot(live.current);
-    await record(stopped, this.host);
-    this.working.delete(id);
-    finish(stoppedEnd(stopped));
+    try {
+      await record(stopped, this.host);
+    } finally {
+      this.working.delete(id);
+      finish(stoppedEnd(stopped));
+    }
   }
 
   /** Save the visit's first snapshot, then leave its station working in the background. */
   private async launch(visit: Visit, { runners, versionControls }: Tables): Promise<ActiveRun> {
     const { id } = visit.run;
-    if (atVisitLimit(visit)) {
-      const wiring: Wiring = { host: this.host, runners, versionControls, live: undefined };
-      return { id, finished: Promise.resolve(await endAtVisitLimit(visit, wiring)) };
-    }
-    const entered = enter(visit);
-    const live = new LiveRun(entered);
-    const finished = new Promise<RunEnd>((finish) => {
-      this.working.set(id, { live, finish });
-    });
+    const live = new LiveRun(visit.run);
     const wiring: Wiring = { host: live.viewOf(this.host), runners, versionControls, live };
-    await moveTo(entered, wiring);
+    if (atVisitLimit(visit)) return { id, finished: Promise.resolve(await endAtVisitLimit(visit, wiring)) };
+
+    const entered = enter(visit);
+    const finished = new Promise<RunEnd>((finish, breakOff) => {
+      this.working.set(id, { live, finish, breakOff });
+    });
+    // Whoever holds `finished` still gets the error. This keeps one nobody waits for from ending the host's process.
+    finished.catch(() => {});
+    try {
+      await moveTo(entered, wiring);
+    } catch (error) {
+      this.working.delete(id);
+      throw error;
+    }
     void this.finishAfter(work(entered, visit, wiring), id);
     return { id, finished };
   }
 
-  /** Report where a working run stopped by itself. `end` reports a run the user stopped. */
+  /** Report where a working run stopped by itself, or why it broke off. `end` reports a run the user stopped. */
   private async finishAfter(stopping: Promise<RunEnd>, id: string): Promise<void> {
     const working = this.working.get(id);
-    const result = await stopping;
-    if (working === undefined || working.live.stopped) return;
-    this.working.delete(id);
-    working.finish(result);
+    if (working === undefined) return;
+    try {
+      const end = await stopping;
+      if (!working.live.stopped) working.finish(end);
+    } catch (error) {
+      if (!working.live.stopped) working.breakOff(error);
+    }
+    if (!working.live.stopped) this.working.delete(id);
   }
 }
 
-/** What `startRun` needs to start a run. */
-export interface StartRunOptions {
-  /** The state machine to run. The snapshot keeps a copy of it. */
-  readonly machine: StateMachine;
-  /** The branch the run works on. Its snapshot is stored under this name. */
-  readonly branch: string;
-  /** Named values put into every station's prompt, such as the ticket number. */
-  readonly inputs: Readonly<Record<string, string>>;
-  /** The host the run saves and reports progress through. */
-  readonly host: Host;
-  /** Every runner a station may name. */
-  readonly runners: RunnerTable;
-  /** Every version control module a CI validator may name. */
-  readonly versionControls: VersionControlTable;
-}
-
-/** What `answerRun` needs to continue a halted run. */
-export interface AnswerRunOptions {
-  /** The branch whose halted run to continue. */
-  readonly branch: string;
-  /** The user's answer to the halted station's question. */
-  readonly answer: string;
-  /** The host the run was saved through. */
-  readonly host: Host;
-  /** Every runner a station may name. */
-  readonly runners: RunnerTable;
-  /** Every version control module a CI validator may name. */
-  readonly versionControls: VersionControlTable;
-}
-
-/** A run with a station working, and what tells whoever started it where it stopped. */
+/** A run with a station working, and what tells whoever started it where it stopped or why it broke off. */
 interface WorkingRun {
   readonly live: LiveRun;
   readonly finish: (end: RunEnd) => void;
+  readonly breakOff: (error: unknown) => void;
 }
 
 /** The runners and version control modules a run may use. */
 type Tables = Pick<StartRequest, "runners" | "versionControls">;
 
-/** What a run is driven through. `live` is `undefined` when no engine tracks the run. */
+/** What a run is driven through. */
 interface Wiring extends Tables {
   readonly host: Host;
-  readonly live: LiveRun | undefined;
+  readonly live: LiveRun;
 }
 
 /** A station the run is about to enter. */
@@ -250,47 +238,6 @@ interface Resume {
 
 /** What went wrong in the current station, before it is carried on under the station's name. */
 type StationFailure = Omit<CarriedFailure, "station">;
-
-/**
- * Start a run of a state machine on a branch, and drive it station by station
- * until it ends or halts. Saves a snapshot and sends a progress update at
- * every transition.
- *
- * @deprecated `Engine.start` replaces it (ADR-0024). Remove it once its tests call the engine.
- * @param options The machine, branch, inputs, host, runner table and version control table.
- * @returns Where the run stopped, and the question if it halted.
- * @throws {UnknownRunnerError} A station's runner or rerun runner is not in the runner table.
- * @throws {RunInProgressError} The branch already has a run that has not ended.
- * @throws {MissingInputError} A required input the machine declares has no value.
- * @throws {UnknownInputError} An input has a value but the machine does not declare it.
- * @throws {UnknownStationError} The machine's `start` or a station's `next` names a station it does not define.
- * @throws {UnknownValidatorError} A station names a validator the machine does not define.
- * @throws {UnknownVersionControlError} A CI validator of the machine names a module the version control table lacks.
- */
-export async function startRun(options: StartRunOptions): Promise<RunEnd> {
-  const { branch, host, runners, versionControls } = options;
-  requireStartable(options);
-  const earlier = await host.loadSnapshot(branch);
-  if (earlier !== undefined && earlier.status !== "ended") throw new RunInProgressError(branch);
-  return visitStation(firstVisit(branch, options), { host, runners, versionControls, live: undefined });
-}
-
-/**
- * Give a halted run the user's answer and drive it on until it ends or halts
- * again. Saves a snapshot and sends a progress update at every transition.
- *
- * @deprecated `Engine.answer` replaces it (ADR-0024). Remove it once its tests call the engine.
- * @param options The branch, the answer, the host, runner table and version control table.
- * @returns Where the run stopped, and the question if it halted.
- * @throws {NoHaltedRunError} The branch has no run, or its run is not waiting for an answer.
- * @throws {UnknownRunnerError} A station's runner or rerun runner is not in the runner table.
- * @throws {UnknownVersionControlError} A CI validator of the machine names a module the version control table lacks.
- */
-export async function answerRun(options: AnswerRunOptions): Promise<RunEnd> {
-  const { branch, answer, host, runners, versionControls } = options;
-  const visit = await visitAfterAnswer(branch, answer, host, options);
-  return visitStation(visit, { host, runners, versionControls, live: undefined });
-}
 
 /** The visit that starts a new run: its machine's start station, with every station still pending. */
 function firstVisit(id: string, { machine, inputs }: Pick<StartRequest, "machine" | "inputs">): Visit {
@@ -370,7 +317,7 @@ function stoppedEnd(run: RunSnapshot): RunEnd {
 
 /** Enter a station, and drive the run on from there until it ends, halts or is stopped. */
 async function visitStation(visit: Visit, wiring: Wiring): Promise<RunEnd> {
-  if (wiring.live?.stopped) return stoppedEnd(visit.run);
+  if (wiring.live.stopped) return stoppedEnd(visit.run);
   if (atVisitLimit(visit)) return endAtVisitLimit(visit, wiring);
   const entered = enter(visit);
   await moveTo(entered, wiring);
@@ -379,7 +326,7 @@ async function visitStation(visit: Visit, wiring: Wiring): Promise<RunEnd> {
 
 /** Let the station the run has entered do its work, and drive the run on from there. */
 async function work(entered: RunSnapshot, { run, station, resume }: Visit, wiring: Wiring): Promise<RunEnd> {
-  if (wiring.live?.stopped) return stoppedEnd(entered);
+  if (wiring.live.stopped) return stoppedEnd(entered);
   if (resume !== undefined) return continueSession(entered, resume, wiring);
   return startSession(entered, run.stations[station] === "fail", wiring);
 }
@@ -432,7 +379,7 @@ async function startSession(run: RunSnapshot, rerun: boolean, wiring: Wiring): P
 
 /** Take the current station's report to the next station, a halt, or the end of the run. */
 async function follow(run: RunSnapshot, report: StationReport, session: SessionRef, wiring: Wiring): Promise<RunEnd> {
-  if (wiring.live?.stopped) return stoppedEnd(run);
+  if (wiring.live.stopped) return stoppedEnd(run);
   const reported: RunSnapshot = {
     ...run,
     session,
@@ -533,8 +480,8 @@ async function end(run: RunSnapshot, outcome: Outcome, question: string | undefi
 
 /** Record a transition the run makes itself. A run the user stopped makes none. */
 async function moveTo(run: RunSnapshot, { host, live }: Wiring): Promise<void> {
-  if (live?.stopped) return;
-  live?.moveTo(run);
+  if (live.stopped) return;
+  live.moveTo(run);
   await record(run, host);
 }
 
