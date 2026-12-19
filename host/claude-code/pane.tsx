@@ -1,4 +1,5 @@
 import type { EngineInterface, RenderElement, RenderInput } from "claude-code";
+import type { RunSnapshot } from "../../engine/snapshot.ts";
 import { runSection } from "../../ui/run-section.ts";
 import type { Row } from "../../ui/section.ts";
 import { currentRun } from "./state.ts";
@@ -31,13 +32,8 @@ export async function openPane($: EngineInterface): Promise<void> {
 export async function drawPane($: EngineInterface, e: RenderInput<"Pane">): Promise<RenderElement> {
   const { Box, Text } = await $.ui.resolve(e);
   const run = await currentRun($);
-  const now = await $.clock.now();
-  const section = runSection(run, now);
-  if (run !== undefined && Object.values(run.stations).includes("running")) {
-    await $.clock.after(1_000, async () => {
-      await $.ui.invalidate("ui.render");
-    });
-  }
+  const section = runSection(run, await $.clock.now());
+  if (hasRunningStation(run)) await redrawAfterOneSecond($);
   return (
     <Box flexDirection="column">
       <Box gap={1}>
@@ -51,9 +47,22 @@ export async function drawPane($: EngineInterface, e: RenderInput<"Pane">): Prom
   );
 }
 
+function hasRunningStation(run: RunSnapshot | undefined): boolean {
+  return run !== undefined && Object.values(run.stations).includes("running");
+}
+
+async function redrawAfterOneSecond($: EngineInterface): Promise<void> {
+  await $.clock.after(1_000, async () => {
+    await $.ui.invalidate("ui.render");
+  });
+}
+
+/** The elements Claude Code gives a drawing hook to build with. */
+type Elements = Awaited<ReturnType<EngineInterface["ui"]["resolve"]>>;
+
 interface RowLineProps {
-  readonly Box: Awaited<ReturnType<EngineInterface["ui"]["resolve"]>>["Box"];
-  readonly Text: Awaited<ReturnType<EngineInterface["ui"]["resolve"]>>["Text"];
+  readonly Box: Elements["Box"];
+  readonly Text: Elements["Text"];
   readonly row: Row;
 }
 

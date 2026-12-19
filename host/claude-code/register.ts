@@ -1,4 +1,4 @@
-import type { Register } from "claude-code";
+import type { EngineInterface, Register } from "claude-code";
 import { messageOf } from "../../engine/message.ts";
 import { claudeCodeHost, restoreRun } from "./host.ts";
 import { tellMainAgent } from "./message.ts";
@@ -46,9 +46,7 @@ export const register: Register = (on) => {
     if (runs === undefined) return { text: NOT_STARTED };
     try {
       const { machine, inputs } = parseRunCommand(e.args ?? "");
-      const id = await runs.start(machine, inputs);
-      await openPane($);
-      return { text: `Started run ${id}` };
+      return { text: `Started run ${await startInPane($, runs, machine, inputs)}` };
     } catch (error) {
       return { text: messageOf(error) };
     }
@@ -57,9 +55,7 @@ export const register: Register = (on) => {
   on("tool.call", { tool: "mcp__harness__start" }, ($, e) =>
     toolResult(runs, async (started) => {
       const { machine, inputs = {} } = e as unknown as { machine: string; inputs?: Readonly<Record<string, string>> };
-      const id = await started.start(machine, inputs);
-      await openPane($);
-      return { id };
+      return { id: await startInPane($, started, machine, inputs) };
     }),
   );
 
@@ -79,6 +75,18 @@ export const register: Register = (on) => {
     }),
   );
 };
+
+/** Start a run and open the pane on it. A refused start opens nothing. */
+async function startInPane(
+  $: EngineInterface,
+  runs: Runs,
+  machine: string,
+  inputs: Readonly<Record<string, string>>,
+): Promise<string> {
+  const id = await runs.start(machine, inputs);
+  await openPane($);
+  return id;
+}
 
 /** What a tool call gives the main agent: what the work returned, or why it was refused. */
 async function toolResult<T>(

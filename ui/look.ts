@@ -13,16 +13,19 @@ export interface StationLook {
   readonly word: string;
 }
 
+const CYAN: Hex = "#06b6d4";
+const GREEN: Hex = "#22c55e";
+const RED: Hex = "#ef4444";
+const YELLOW: Hex = "#eab308";
+
+const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
 /** How the pane shows a station, for each state it can be in. */
 export const STATION_LOOKS: Readonly<Record<StationState, StationLook>> = {
   pending: { symbols: ["○"], colour: undefined, word: "not started" },
-  running: {
-    symbols: ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"],
-    colour: "#06b6d4", // cyan
-    word: "running",
-  },
-  pass: { symbols: ["✓"], colour: "#22c55e", word: "done" }, // green
-  fail: { symbols: ["✗"], colour: "#ef4444", word: "failed" }, // red
-  halt: { symbols: ["✗"], colour: "#ef4444", word: "halted" }, // red
-  stopped: { symbols: ["■"], colour: "#eab308", word: "stopped" }, // yellow
+  running: { symbols: SPINNER, colour: CYAN, word: "running" },
+  pass: { symbols: ["✓"], colour: GREEN, word: "done" },
+  fail: { symbols: ["✗"], colour: RED, word: "failed" },
+  halt: { symbols: ["✗"], colour: RED, word: "halted" },
+  stopped: { symbols: ["■"], colour: YELLOW, word: "stopped" },
 };

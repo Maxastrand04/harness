@@ -32,27 +32,23 @@ export function runSection(run: RunSnapshot | undefined, now: number): Section {
 
 function stationRow(name: string, state: StationState, enteredAt: number | undefined, now: number): Row {
   const look = STATION_LOOKS[state];
-  const symbol = pickSymbol(look.symbols, now);
+  const symbol = look.symbols[wholeSeconds(now) % look.symbols.length];
   const note = state === "running" && enteredAt !== undefined ? `${look.word} ${formatElapsed(now - enteredAt)}` : look.word;
   return { symbol, colour: look.colour, text: name, note };
 }
 
-function pickSymbol(symbols: readonly string[], now: number): string | undefined {
-  if (symbols.length === 0) return undefined;
-  if (symbols.length === 1) return symbols[0];
-  const tick = Math.floor(now / 1_000);
-  const index = ((tick % symbols.length) + symbols.length) % symbols.length;
-  return symbols[index];
+/** A time as a station's timer shows it, such as `1m 05s` or `1h 02m`. A negative one counts as zero. */
+function formatElapsed(milliseconds: number): string {
+  const seconds = wholeSeconds(Math.max(0, milliseconds));
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m ${twoDigits(seconds % 60)}s`;
+  return `${Math.floor(minutes / 60)}h ${twoDigits(minutes % 60)}m`;
 }
 
-function formatElapsed(milliseconds: number): string {
-  const totalSeconds = Math.floor(Math.max(0, milliseconds) / 1_000);
-  if (totalSeconds < 3_600) {
-    const minutes = Math.floor(totalSeconds / 60);
-    const seconds = totalSeconds % 60;
-    return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
-  }
-  const hours = Math.floor(totalSeconds / 3_600);
-  const minutes = Math.floor((totalSeconds % 3_600) / 60);
-  return `${hours}h ${String(minutes).padStart(2, "0")}m`;
+function wholeSeconds(milliseconds: number): number {
+  return Math.floor(milliseconds / 1_000);
+}
+
+function twoDigits(value: number): string {
+  return String(value).padStart(2, "0");
 }
