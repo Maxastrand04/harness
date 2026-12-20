@@ -4,6 +4,6 @@
 
 **Reason:** The alternative was testing each runner against its real CLI in the normal suite and in CI. It lost because a real agent session takes seconds to minutes and costs money, which makes every run of the suite slow, while the engine's logic needs only the runner interface. Real runner behaviour still has to be checked, since CLIs change flags between versions, so it gets its own suite rather than none.
 
-**Consequence:** Every runner in `runner/<name>/` needs tests in the runner suite as well as passing the shared fake-based tests. A CLI change that breaks a runner shows up at the next scheduled or manual run, not on the pull request that happened to land alongside it. The scheduled job needs credentials for every runner it checks.
+**Consequence:** Every runner in `runner/<name>/` needs tests in the runner suite as well as passing the shared fake-based tests. A CLI change that breaks a runner shows up at the next scheduled or manual run, not on the pull request that happened to land alongside it. A runner test plays the model with scripted replies where the CLI allows it, so the job needs credentials only for a runner whose CLI does not.
 
-**Date:** 2026-12-12
+**Date:** 2026-12-20
