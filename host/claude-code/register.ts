@@ -2,7 +2,7 @@ import type { EngineInterface, Register } from "claude-code";
 import { messageOf } from "../../engine/message.ts";
 import { claudeCodeHost, restoreRun } from "./host.ts";
 import { tellMainAgent } from "./message.ts";
-import { drawPane, openPane } from "./pane.tsx";
+import { drawPane, keepTimerTicking, openPane } from "./pane.tsx";
 import { parseRunCommand } from "./run-command.ts";
 import { Runs } from "./runs.ts";
 import { ANSWER_TOOL, END_TOOL, PANE_COMMAND, RUN_COMMAND, START_TOOL } from "./tools.ts";
@@ -26,6 +26,7 @@ export const register: Register = (on) => {
     const projectFolder = result.cwd;
     runs = new Runs(claudeCodeHost($, projectFolder), projectFolder, (text) => tellMainAgent($, text));
     await restoreRun($, projectFolder);
+    keepTimerTicking($);
 
     await $.command.register(RUN_COMMAND);
     await $.command.register(PANE_COMMAND);
