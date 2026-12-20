@@ -13,6 +13,9 @@ import { currentRun } from "./state.ts";
 /** The pane's id, which Claude Code opens it under and asks for its drawing by. */
 export const PANE_ID = "harness";
 
+/** What the pane is opened with. */
+const PANE = { id: PANE_ID, title: "Harness", placement: "widget" } as const;
+
 /**
  * Open the pane beside the chat. Call it when a run starts and when the user
  * types `/harness`. An open pane stays as it is.
@@ -22,7 +25,7 @@ export const PANE_ID = "harness";
  */
 export async function openPane($: EngineInterface): Promise<void> {
   try {
-    await $.ui.open({ id: PANE_ID, title: "Harness", placement: "widget" });
+    await $.ui.open(PANE);
   } catch {}
 }
 
@@ -34,13 +37,9 @@ export async function openPane($: EngineInterface): Promise<void> {
  * @returns Resolves once Claude Code has taken the request.
  */
 export async function togglePane($: EngineInterface): Promise<void> {
-  const panes = await $.ui.panes();
-  const pane = panes.find(({ id }) => id === PANE_ID);
-  if (pane !== undefined && pane.isPlaced) {
-    await $.ui.close({ id: PANE_ID });
-    return;
-  }
-  await openPane($);
+  const pane = await harnessPane($);
+  if (pane?.isPlaced) await $.ui.close({ id: PANE_ID });
+  else await openPane($);
 }
 
 /**
@@ -56,17 +55,17 @@ export async function focusPane($: EngineInterface): Promise<void> {
   const { text } = await $.prompt.read();
   if (text !== "") await $.prompt.fill({ text: "", mode: "replace" });
   try {
-    try {
-      await $.ui.open({ id: PANE_ID, title: "Harness", placement: "widget", focus: true });
-    } catch {}
-  } finally {
-    if (text !== "") await $.prompt.fill({ text, mode: "replace" });
-  }
+    await $.ui.open({ ...PANE, focus: true });
+  } catch {}
+  if (text !== "") await $.prompt.fill({ text, mode: "replace" });
+  const pane = await harnessPane($);
+  if (!pane?.isFocused) $.ui.toast("Could not focus the Harness pane");
+}
+
+/** The harness pane as Claude Code has it now, or `undefined` while it is closed. */
+async function harnessPane($: EngineInterface) {
   const panes = await $.ui.panes();
-  const pane = panes.find(({ id }) => id === PANE_ID);
-  if (!pane?.isFocused) {
-    $.ui.toast("Could not focus the Harness pane");
-  }
+  return panes.find(({ id }) => id === PANE_ID);
 }
 
 /**
@@ -104,6 +103,8 @@ export class PaneControl {
   chords: ResolvedKeybindings["chords"] = {};
   /** The key of the pane control that has focus, or `undefined` when none does. */
   focused: string | undefined;
+  /** Every warning already shown about a chord Claude Code binds, so none is shown twice. */
+  readonly shownWarnings = new Set<string>();
   /** Whether a start or answer request from the pane is currently in flight. */
   busy = false;
 
@@ -211,9 +212,17 @@ function Progress({ elements, run, now }: { elements: Elements; run: RunSnapshot
   );
 }
 
+/** The key that presses an in-pane action's button, or `undefined` while the action is off. */
 function hotkeyOf(control: PaneControl, action: Action): string | undefined {
   const chord = control.chords[action];
-  return chord !== undefined && chord.length === 1 ? chord[0].key : undefined;
+  return chord?.length === 1 ? chord[0].key : undefined;
+}
+
+/** What a control does when it gets focus: the pane remembers its key. */
+function rememberFocus(control: PaneControl, key: string): () => void {
+  return () => {
+    control.focused = key;
+  };
 }
 
 /** The button that leads from an ended run to the list of state machines. */
@@ -224,9 +233,7 @@ function NewRun({ elements, control, redraw }: PartProps): RenderElement {
       label={PANE_LABELS.newRun}
       hotkey={hotkeyOf(control, "pane.newRun")}
       autoFocus
-      onFocus={() => {
-        control.focused = "new-run";
-      }}
+      onFocus={rememberFocus(control, "new-run")}
       onPress={() => {
         control.screen = { kind: "list" };
         redraw();
@@ -281,9 +288,7 @@ function MachineList({
         <Button
           key={`machine:${choice.name}`}
           autoFocus={index === 0 ? true : undefined}
-          onFocus={() => {
-            control.focused = `machine:${choice.name}`;
-          }}
+          onFocus={rememberFocus(control, `machine:${choice.name}`)}
           onPress={() => {
             control.screen = { kind: "form", machine: choice.name };
             control.values = {};
@@ -314,9 +319,7 @@ function StartForm({ machine, ...part }: PartProps & { machine: MachineSummary }
           label={field.label}
           autoFocus={index === 0 ? true : undefined}
           value={control.values[field.name] ?? ""}
-          onFocus={() => {
-            control.focused = `input:${field.name}`;
-          }}
+          onFocus={rememberFocus(control, `input:${field.name}`)}
           onInput={(value) => {
             control.values[field.name] = value;
           }}
@@ -333,18 +336,14 @@ function StartForm({ machine, ...part }: PartProps & { machine: MachineSummary }
           label={PANE_LABELS.start}
           hotkey={hotkeyOf(control, "pane.start")}
           autoFocus={fields.length === 0 ? true : undefined}
-          onFocus={() => {
-            control.focused = "start";
-          }}
+          onFocus={rememberFocus(control, "start")}
           onPress={() => void start()}
         />
         <Button
           key="back"
           label={PANE_LABELS.back}
           hotkey={hotkeyOf(control, "pane.back")}
-          onFocus={() => {
-            control.focused = "back";
-          }}
+          onFocus={rememberFocus(control, "back")}
           onPress={() => {
             control.screen = { kind: "list" };
             control.values = {};
@@ -372,9 +371,7 @@ function HaltForm({ run, ...part }: PartProps & { run: RunSnapshot }): RenderEle
         label={PANE_LABELS.answer}
         autoFocus
         value={control.answer}
-        onFocus={() => {
-          control.focused = "answer";
-        }}
+        onFocus={rememberFocus(control, "answer")}
         onInput={(value) => {
           control.answer = value;
         }}
@@ -388,9 +385,7 @@ function HaltForm({ run, ...part }: PartProps & { run: RunSnapshot }): RenderEle
         key="send-answer"
         label={PANE_LABELS.sendAnswer}
         hotkey={hotkeyOf(control, "pane.sendAnswer")}
-        onFocus={() => {
-          control.focused = "send-answer";
-        }}
+        onFocus={rememberFocus(control, "send-answer")}
         onPress={() => void send()}
       />
     </Box>

@@ -11,17 +11,10 @@ export interface KeyPress {
 /** What the user presses to run an action: one key press, or several in a row for a sequence. */
 export type Chord = readonly [KeyPress, ...KeyPress[]];
 
-/**
- * Read a chord as the global config spells it, such as `ctrl+h` or
- * `ctrl+x h` (ADR-0031). A host calls it for its own defaults and for what the
- * user set.
- *
- * @param text The chord as written.
- * @returns The key presses in order, or `undefined` when the text is not a chord.
- */
-const MODIFIERS = new Set(["ctrl", "alt", "shift", "cmd"]);
+/** Every modifier's name, in the order a chord is written out. */
+const MODIFIERS = ["ctrl", "alt", "shift", "cmd"] as const;
 
-const NAMED_KEYS = new Set([
+const NAMED_KEYS: ReadonlySet<string> = new Set([
   "enter",
   "escape",
   "tab",
@@ -38,59 +31,54 @@ const NAMED_KEYS = new Set([
   "end",
 ]);
 
-function isValidKey(key: string): boolean {
-  if (NAMED_KEYS.has(key)) return true;
-  if (key.length !== 1) return false;
-  const code = key.charCodeAt(0);
-  if (code < 0x21 || code > 0x7e) return false;
-  if (code >= 0x41 && code <= 0x5a) return false; // uppercase A-Z
-  return key !== "+";
-}
+/** One printable ASCII character, other than a space, a capital letter or `+`. */
+const CHARACTER_KEY = /^(?![A-Z+])[!-~]$/;
 
-function parsePress(part: string): KeyPress | undefined {
-  if (part === "") return undefined;
-  const tokens = part.split("+");
-  if (tokens.some((token) => token === "")) return undefined;
-  const key = tokens[tokens.length - 1]!;
-  if (!isValidKey(key)) return undefined;
-
-  let ctrl = false;
-  let alt = false;
-  let shift = false;
-  let cmd = false;
-
-  for (let i = 0; i < tokens.length - 1; i += 1) {
-    const mod = tokens[i]!;
-    if (!MODIFIERS.has(mod)) return undefined;
-    if (mod === "ctrl") {
-      if (ctrl) return undefined;
-      ctrl = true;
-    } else if (mod === "alt") {
-      if (alt) return undefined;
-      alt = true;
-    } else if (mod === "shift") {
-      if (shift) return undefined;
-      shift = true;
-    } else if (mod === "cmd") {
-      if (cmd) return undefined;
-      cmd = true;
-    }
-  }
-
-  return { key, ctrl, alt, shift, cmd };
-}
-
+/**
+ * Read a chord as the global config spells it, such as `ctrl+h` or
+ * `ctrl+x h` (ADR-0031). A host calls it for its own defaults and for what the
+ * user set.
+ *
+ * @param text The chord as written.
+ * @returns The key presses in order, or `undefined` when the text is not a chord.
+ */
 export function parseChord(text: string): Chord | undefined {
-  if (text === "") return undefined;
-  const parts = text.split(" ");
   const presses: KeyPress[] = [];
-  for (const part of parts) {
+  for (const part of text.split(" ")) {
     const press = parsePress(part);
     if (press === undefined) return undefined;
     presses.push(press);
   }
   const [first, ...rest] = presses;
   return first === undefined ? undefined : [first, ...rest];
+}
+
+function parsePress(text: string): KeyPress | undefined {
+  const held = text.split("+");
+  const key = held.pop() ?? "";
+  if (!NAMED_KEYS.has(key) && !CHARACTER_KEY.test(key)) return undefined;
+  const isEachKnown = held.every((name) => MODIFIERS.some((modifier) => modifier === name));
+  if (!isEachKnown || new Set(held).size < held.length) return undefined;
+  return {
+    key,
+    ctrl: held.includes("ctrl"),
+    alt: held.includes("alt"),
+    shift: held.includes("shift"),
+    cmd: held.includes("cmd"),
+  };
+}
+
+/**
+ * Write a chord in the global config's spelling (ADR-0031), such as to name it
+ * to the user.
+ *
+ * @param chord The chord to write.
+ * @returns The chord's text, the same for equal chords however the user ordered their modifiers.
+ */
+export function formatChord(chord: Chord): string {
+  return chord
+    .map((press) => [...MODIFIERS.filter((modifier) => press[modifier]), press.key].join("+"))
+    .join(" ");
 }
 
 /** Every action the user can bind, the same names in every host (ADR-0015). The order is the order problems are reported in. */
@@ -135,6 +123,13 @@ export interface ResolvedKeybindings {
   readonly problems: readonly KeybindingProblem[];
 }
 
+/** An action and the chord it asks for, before actions on the same chord are settled. */
+interface Binding {
+  readonly action: Action;
+  readonly chord: Chord;
+  readonly isUserSet: boolean;
+}
+
 /**
  * Settle which chord runs each action, from what the user set and the host's
  * defaults. A host calls it once, when it loads, and shows the user every
@@ -143,95 +138,60 @@ export interface ResolvedKeybindings {
  * @param options What the user set, the host's defaults and what the host can't bind.
  * @returns The chord of every action that is on, and every problem found.
  */
-const ACTION_SET = new Set<string>(ACTIONS);
-
-function formatPress(press: KeyPress): string {
-  const parts: string[] = [];
-  if (press.ctrl) parts.push("ctrl");
-  if (press.alt) parts.push("alt");
-  if (press.shift) parts.push("shift");
-  if (press.cmd) parts.push("cmd");
-  parts.push(press.key);
-  return parts.join("+");
-}
-
-function formatChord(chord: Chord): string {
-  return chord.map(formatPress).join(" ");
-}
-
-interface Candidate {
-  readonly action: Action;
-  readonly chord: Chord;
-  readonly raw: string;
-  readonly source: "user" | "default";
-  readonly signature: string;
-}
-
 export function resolveKeybindings(options: ResolveKeybindingsOptions): ResolvedKeybindings {
-  const { keybindings, defaults, refusal } = options;
-  const problems: KeybindingProblem[] = [];
-
-  for (const name of Object.keys(keybindings)) {
-    if (!ACTION_SET.has(name)) {
-      problems.push({ kind: "unknown-action", message: `Unknown keybinding action "${name}"` });
-    }
-  }
-
-  const candidates: Candidate[] = [];
+  const problems = unknownActions(options.keybindings);
+  const byChord = new Map<string, Binding[]>();
   for (const action of ACTIONS) {
-    const isUser = Object.hasOwn(keybindings, action);
-    const raw = isUser ? keybindings[action]! : defaults[action];
-    const chord = parseChord(raw);
-    if (chord === undefined) {
-      problems.push({ kind: "invalid-chord", message: `Invalid chord "${raw}" for ${action}` });
+    const binding = bindingOf(action, options);
+    if ("kind" in binding) {
+      problems.push(binding);
       continue;
     }
-    const reason = refusal(action, chord);
-    if (reason !== undefined) {
-      problems.push({ kind: "refused-chord", message: reason });
-      continue;
-    }
-    candidates.push({
-      action,
-      chord,
-      raw,
-      source: isUser ? "user" : "default",
-      signature: formatChord(chord),
-    });
-  }
-
-  const bySignature = new Map<string, Candidate[]>();
-  for (const candidate of candidates) {
-    const group = bySignature.get(candidate.signature);
-    if (group === undefined) bySignature.set(candidate.signature, [candidate]);
-    else group.push(candidate);
+    const text = formatChord(binding.chord);
+    byChord.set(text, [...(byChord.get(text) ?? []), binding]);
   }
 
   const chords: Partial<Record<Action, Chord>> = {};
-  for (const [signature, group] of bySignature) {
-    if (group.length === 1) {
-      const only = group[0]!;
-      chords[only.action] = only.chord;
-      continue;
-    }
-    const userGroup = group.filter((entry) => entry.source === "user");
-    const defaultGroup = group.filter((entry) => entry.source === "default");
-    if (userGroup.length === 1 && defaultGroup.length >= 1) {
-      const winner = userGroup[0]!;
-      chords[winner.action] = winner.chord;
-      const displaced = defaultGroup.map((entry) => entry.action).join(", ");
-      problems.push({
-        kind: "shared-chord",
-        message: `${winner.action} takes "${signature}" from ${displaced}`,
-      });
-    } else {
-      const names = group.map((entry) => entry.action).join(", ");
-      problems.push({
-        kind: "shared-chord",
-        message: `${names} share the chord "${signature}"`,
-      });
-    }
+  for (const [text, bindings] of byChord) {
+    const winner = winnerOf(bindings);
+    if (winner !== undefined) chords[winner.action] = winner.chord;
+    if (bindings.length > 1) problems.push(sharedChord(text, bindings, winner));
   }
-
   return { chords, problems };
+}
+
+function unknownActions(keybindings: ResolveKeybindingsOptions["keybindings"]): KeybindingProblem[] {
+  return Object.keys(keybindings)
+    .filter((name) => !ACTIONS.some((action) => action === name))
+    .map((name) => ({ kind: "unknown-action", message: `Unknown keybinding action "${name}"` }));
+}
+
+/** The chord one action asks for, or why it can't have it. */
+function bindingOf(
+  action: Action,
+  { keybindings, defaults, refusal }: ResolveKeybindingsOptions,
+): Binding | KeybindingProblem {
+  const userText = Object.hasOwn(keybindings, action) ? keybindings[action] : undefined;
+  const text = userText ?? defaults[action];
+  const chord = parseChord(text);
+  if (chord === undefined) return { kind: "invalid-chord", message: `Invalid chord "${text}" for ${action}` };
+  const reason = refusal(action, chord);
+  if (reason !== undefined) return { kind: "refused-chord", message: reason };
+  return { action, chord, isUserSet: userText !== undefined };
+}
+
+/** The one action that gets a chord: the only one asking for it, or the only one the user set. */
+function winnerOf(bindings: readonly Binding[]): Binding | undefined {
+  const claims = bindings.length === 1 ? bindings : bindings.filter(({ isUserSet }) => isUserSet);
+  return claims.length === 1 ? claims[0] : undefined;
+}
+
+function sharedChord(text: string, bindings: readonly Binding[], winner: Binding | undefined): KeybindingProblem {
+  const losers = bindings
+    .filter((binding) => binding !== winner)
+    .map(({ action }) => action)
+    .join(", ");
+  const message =
+    winner === undefined ? `${losers} share the chord "${text}"` : `${winner.action} takes "${text}" from ${losers}`;
+  return { kind: "shared-chord", message };
 }

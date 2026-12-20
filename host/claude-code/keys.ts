@@ -1,42 +1,8 @@
 import type { EngineInterface, UiKeyInput, UiKeyResult } from "claude-code";
-import type { Chord, KeyPress } from "../keybindings.ts";
+import { formatChord } from "../keybindings.ts";
+import type { Chord } from "../keybindings.ts";
 import { focusPane, togglePane } from "./pane.tsx";
 import type { PaneControl } from "./pane.tsx";
-
-const warnedTaken = new WeakMap<PaneControl, Set<string>>();
-
-function formatPress(press: KeyPress): string {
-  const parts: string[] = [];
-  if (press.ctrl) parts.push("ctrl");
-  if (press.alt) parts.push("alt");
-  if (press.shift) parts.push("shift");
-  if (press.cmd) parts.push("cmd");
-  parts.push(press.key);
-  return parts.join("+");
-}
-
-function formatChord(chord: Chord): string {
-  return chord.map(formatPress).join(" ");
-}
-
-function matchesChord(e: UiKeyInput, chord: Chord): boolean {
-  if (chord.length > 1) {
-    return e.key === formatChord(chord) && !e.ctrl && !e.meta && !e.shift;
-  }
-  const [press] = chord;
-  const key = e.key === "return" ? "enter" : e.key;
-  return (
-    key === press.key &&
-    Boolean(e.ctrl) === press.ctrl &&
-    Boolean(e.meta) === press.alt &&
-    Boolean(e.shift) === press.shift &&
-    !press.cmd
-  );
-}
-
-function hasModifiers(e: UiKeyInput): boolean {
-  return Boolean(e.ctrl || e.meta || e.shift);
-}
 
 /**
  * Act on a key the user pressed in the prompt or the pane, before Claude Code
@@ -60,17 +26,7 @@ export async function handleKey(
     const chord = control.chords[action];
     if (chord === undefined || !matchesChord(e, chord)) continue;
     if (e.action !== undefined) {
-      let seen = warnedTaken.get(control);
-      if (seen === undefined) {
-        seen = new Set<string>();
-        warnedTaken.set(control, seen);
-      }
-      const label = formatChord(chord);
-      const key = `${label}\0${e.action}`;
-      if (!seen.has(key)) {
-        seen.add(key);
-        $.ui.toast(`${label} is already bound to ${e.action} in Claude Code`);
-      }
+      warnTaken($, control, chord, e.action);
       return next(e);
     }
     if (action === "pane.toggle") await togglePane($);
@@ -78,22 +34,43 @@ export async function handleKey(
     return {};
   }
 
-  if (e.component === "Pane" && !hasModifiers(e)) {
-    if (e.key === "down") return next({ ...e, action: "abovePrompt:next" });
-    if (e.key === "up") return next({ ...e, action: "abovePrompt:previous" });
-    if (e.key === "escape") {
-      if (control.focused === "answer") {
-        await $.ui.focus({ key: "send-answer" });
-        control.focused = "send-answer";
-        return {};
-      }
-      if (control.focused?.startsWith("input:")) {
-        await $.ui.focus({ key: "start" });
-        control.focused = "start";
-        return {};
-      }
-    }
-  }
+  if (e.component !== "Pane" || hasModifiers(e)) return next(e);
+  if (e.key === "down") return next({ ...e, action: "abovePrompt:next" });
+  if (e.key === "up") return next({ ...e, action: "abovePrompt:previous" });
+  const button = e.key === "escape" ? buttonAfterField(control.focused) : undefined;
+  if (button === undefined) return next(e);
+  await $.ui.focus({ key: button });
+  control.focused = button;
+  return {};
+}
 
-  return next(e);
+function matchesChord(e: UiKeyInput, chord: Chord): boolean {
+  if (chord.length > 1) return e.key === formatChord(chord) && !hasModifiers(e);
+  const [press] = chord;
+  const key = e.key === "return" ? "enter" : e.key;
+  return (
+    key === press.key &&
+    Boolean(e.ctrl) === press.ctrl &&
+    Boolean(e.meta) === press.alt &&
+    Boolean(e.shift) === press.shift &&
+    !press.cmd
+  );
+}
+
+function hasModifiers(e: UiKeyInput): boolean {
+  return Boolean(e.ctrl || e.meta || e.shift);
+}
+
+/** Tell the user which Claude Code action owns a chord, once per chord and action. */
+function warnTaken($: EngineInterface, control: PaneControl, chord: Chord, owner: string): void {
+  const warning = `${formatChord(chord)} is already bound to ${owner} in Claude Code`;
+  if (control.shownWarnings.has(warning)) return;
+  control.shownWarnings.add(warning);
+  $.ui.toast(warning);
+}
+
+/** The key of the button that follows a text field, or `undefined` when the control is not a text field. */
+function buttonAfterField(control: string | undefined): string | undefined {
+  if (control === "answer") return "send-answer";
+  return control?.startsWith("input:") ? "start" : undefined;
 }

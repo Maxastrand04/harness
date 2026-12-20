@@ -177,16 +177,9 @@ export type ListResult =
  * @returns Every state machine, or the problems found reading the file.
  */
 export async function listMachines(host: Host): Promise<ListResult> {
-  let path: string;
-  try {
-    path = await globalConfigPath(host);
-  } catch (error) {
-    return { ok: false, problems: [wholeFileProblem("missing-file", "", messageOf(error))] };
-  }
-  const file = await readJson(host, path, "required");
-  const problems = [...file.problems, ...schemaProblems(path, file.value, checkGlobal)];
+  const { value, problems } = await readGlobalConfig(host, "required");
   if (problems.length > 0) return { ok: false, problems };
-  const { stateMachines } = file.value as GlobalConfig;
+  const { stateMachines } = value as GlobalConfig;
   return {
     ok: true,
     machines: Object.entries(stateMachines).map(([name, source]) => ({
@@ -210,16 +203,9 @@ export type KeybindingsResult =
  * @returns Action names mapped to chords, their spelling unchecked, empty when the user has set none. Or the problems found reading the file.
  */
 export async function readKeybindings(host: Host): Promise<KeybindingsResult> {
-  let path: string;
-  try {
-    path = await globalConfigPath(host);
-  } catch (error) {
-    return { ok: false, problems: [wholeFileProblem("missing-file", "", messageOf(error))] };
-  }
-  const file = await readJson(host, path, "optional");
-  const problems = [...file.problems, ...schemaProblems(path, file.value, checkGlobal)];
+  const { value, problems } = await readGlobalConfig(host, "optional");
   if (problems.length > 0) return { ok: false, problems };
-  const config = file.value as GlobalConfig | undefined;
+  const config = value as GlobalConfig | undefined;
   return { ok: true, keybindings: { ...config?.keybindings } };
 }
 
@@ -243,8 +229,22 @@ interface JsonFile {
   readonly problems: readonly ConfigProblem[];
 }
 
+type Presence = "required" | "optional";
+
+/** Read the global config on its own and check it against the schema. A path that can't be worked out is a problem too. */
+async function readGlobalConfig(host: Host, presence: Presence): Promise<JsonFile> {
+  let path: string;
+  try {
+    path = await globalConfigPath(host);
+  } catch (error) {
+    return { value: undefined, problems: [wholeFileProblem("missing-file", "", messageOf(error))] };
+  }
+  const { value, problems } = await readJson(host, path, presence);
+  return { value, problems: [...problems, ...schemaProblems(path, value, checkGlobal)] };
+}
+
 /** Read and parse one config file. A missing file is a problem only when it is required. */
-async function readJson(host: Host, path: string, presence: "required" | "optional"): Promise<JsonFile> {
+async function readJson(host: Host, path: string, presence: Presence): Promise<JsonFile> {
   let text: string;
   try {
     text = await host.readTextFile(path);

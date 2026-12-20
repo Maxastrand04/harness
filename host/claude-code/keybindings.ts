@@ -1,6 +1,6 @@
 import { readKeybindings } from "../../engine/config.ts";
 import type { Host } from "../host.ts";
-import { resolveKeybindings } from "../keybindings.ts";
+import { formatChord, resolveKeybindings } from "../keybindings.ts";
 import type { Action, Chord, KeyPress, ResolvedKeybindings } from "../keybindings.ts";
 
 /** Claude Code's default chord for every action (ADR-0032). Change one here to change it everywhere. */
@@ -13,58 +13,11 @@ export const DEFAULT_CHORDS: Readonly<Record<Action, string>> = {
   "pane.sendAnswer": "a",
 };
 
-const PROMPT_ACTIONS = new Set<Action>(["pane.toggle", "pane.focus"]);
-const UNREACHABLE_CTRL = new Set(["c", "d", "z"]);
+/** The actions the user runs from the prompt. The others run only inside the pane. */
+const PROMPT_ACTIONS: ReadonlySet<Action> = new Set<Action>(["pane.toggle", "pane.focus"]);
 
-function formatPress(press: KeyPress): string {
-  const parts: string[] = [];
-  if (press.ctrl) parts.push("ctrl");
-  if (press.alt) parts.push("alt");
-  if (press.shift) parts.push("shift");
-  if (press.cmd) parts.push("cmd");
-  parts.push(press.key);
-  return parts.join("+");
-}
-
-function formatChord(chord: Chord): string {
-  return chord.map(formatPress).join(" ");
-}
-
-function isPlainLetter(press: KeyPress): boolean {
-  return !press.ctrl && !press.alt && !press.shift && !press.cmd && press.key.length === 1 && press.key >= "a" && press.key <= "z";
-}
-
-function isUnmodifiedSingleKey(press: KeyPress): boolean {
-  return !press.ctrl && !press.alt && !press.shift && !press.cmd && press.key.length === 1;
-}
-
-function claudeCodeRefusal(action: Action, chord: Chord): string | undefined {
-  const label = formatChord(chord);
-  if (chord.some((press) => press.cmd)) {
-    return `${action} cannot use "${label}" in Claude Code because mods never hear cmd`;
-  }
-  if (chord.some((press) => press.ctrl && !press.alt && !press.shift && !press.cmd && UNREACHABLE_CTRL.has(press.key))) {
-    return `${action} cannot use "${label}" in Claude Code because mods never hear that chord`;
-  }
-  if (PROMPT_ACTIONS.has(action)) {
-    if (chord.length > 1) {
-      const last = chord[chord.length - 1]!;
-      if (!isPlainLetter(last)) {
-        return `${action} cannot use "${label}" in Claude Code because a sequence must end in a letter`;
-      }
-      return undefined;
-    }
-    const [press] = chord;
-    if (!press.ctrl && !press.alt && press.key.length === 1) {
-      return `${action} cannot use "${label}" in Claude Code because it would block typing`;
-    }
-    return undefined;
-  }
-  if (chord.length > 1 || !isUnmodifiedSingleKey(chord[0])) {
-    return `${action} cannot use "${label}" in Claude Code because an in-pane action needs a single key`;
-  }
-  return undefined;
-}
+/** The keys that, pressed with ctrl alone, Claude Code never passes to a mod (ADR-0033). */
+const UNHEARD_WITH_CTRL: ReadonlySet<string> = new Set(["c", "d", "z"]);
 
 /**
  * Work out which chord runs each action in Claude Code. Call it once, when the
@@ -77,15 +30,44 @@ function claudeCodeRefusal(action: Action, chord: Chord): string | undefined {
  */
 export async function loadKeybindings(host: Host, tell: (text: string) => void): Promise<ResolvedKeybindings["chords"]> {
   const read = await readKeybindings(host);
-  if (!read.ok) {
-    for (const problem of read.problems) tell(problem.message);
-    return resolveKeybindings({ keybindings: {}, defaults: DEFAULT_CHORDS, refusal: claudeCodeRefusal }).chords;
-  }
   const resolved = resolveKeybindings({
-    keybindings: read.keybindings,
+    keybindings: read.ok ? read.keybindings : {},
     defaults: DEFAULT_CHORDS,
-    refusal: claudeCodeRefusal,
+    refusal,
   });
-  for (const problem of resolved.problems) tell(problem.message);
+  const { problems } = read.ok ? resolved : read;
+  for (const { message } of problems) tell(message);
   return resolved.chords;
+}
+
+/** Why Claude Code can't run an action on a chord, in words for the user, or `undefined` when it can. */
+function refusal(action: Action, chord: Chord): string | undefined {
+  const reason = unheardReason(chord) ?? (PROMPT_ACTIONS.has(action) ? promptReason(chord) : inPaneReason(chord));
+  return reason && `${action} cannot use "${formatChord(chord)}" in Claude Code because ${reason}`;
+}
+
+function unheardReason(chord: Chord): string | undefined {
+  if (chord.some(({ cmd }) => cmd)) return "mods never hear cmd";
+  const isUnheard = chord.some(({ key, ctrl, alt, shift }) => ctrl && !alt && !shift && UNHEARD_WITH_CTRL.has(key));
+  return isUnheard ? "mods never hear that chord" : undefined;
+}
+
+function promptReason(chord: Chord): string | undefined {
+  const [first] = chord;
+  const last = chord.at(-1) ?? first;
+  if (chord.length > 1) {
+    return isPlainCharacter(last) && /[a-z]/.test(last.key) ? undefined : "a sequence must end in a letter";
+  }
+  const isTyped = !first.ctrl && !first.alt && first.key.length === 1;
+  return isTyped ? "it would block typing" : undefined;
+}
+
+function inPaneReason(chord: Chord): string | undefined {
+  const isSingleKey = chord.length === 1 && isPlainCharacter(chord[0]);
+  return isSingleKey ? undefined : "an in-pane action needs a single key";
+}
+
+/** Whether a key press is one character with no modifier held. */
+function isPlainCharacter({ key, ctrl, alt, shift, cmd }: KeyPress): boolean {
+  return key.length === 1 && !ctrl && !alt && !shift && !cmd;
 }
