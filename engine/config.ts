@@ -210,7 +210,17 @@ export type KeybindingsResult =
  * @returns Action names mapped to chords, their spelling unchecked, empty when the user has set none. Or the problems found reading the file.
  */
 export async function readKeybindings(host: Host): Promise<KeybindingsResult> {
-  throw new Error("Not implemented");
+  let path: string;
+  try {
+    path = await globalConfigPath(host);
+  } catch (error) {
+    return { ok: false, problems: [wholeFileProblem("missing-file", "", messageOf(error))] };
+  }
+  const file = await readJson(host, path, "optional");
+  const problems = [...file.problems, ...schemaProblems(path, file.value, checkGlobal)];
+  if (problems.length > 0) return { ok: false, problems };
+  const config = file.value as GlobalConfig | undefined;
+  return { ok: true, keybindings: { ...config?.keybindings } };
 }
 
 // ---------------------------------------------------------------------------

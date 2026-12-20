@@ -6,7 +6,7 @@ import { PROBLEM_COLOUR, STATION_LOOKS } from "../../ui/look.ts";
 import { runSection } from "../../ui/run-section.ts";
 import type { Row } from "../../ui/section.ts";
 import { PANE_LABELS, formFields, haltView, machineChoices } from "../../ui/start-section.ts";
-import type { ResolvedKeybindings } from "../keybindings.ts";
+import type { Action, ResolvedKeybindings } from "../keybindings.ts";
 import type { Runs } from "./runs.ts";
 import { currentRun } from "./state.ts";
 
@@ -34,7 +34,13 @@ export async function openPane($: EngineInterface): Promise<void> {
  * @returns Resolves once Claude Code has taken the request.
  */
 export async function togglePane($: EngineInterface): Promise<void> {
-  throw new Error("Not implemented");
+  const panes = await $.ui.panes();
+  const pane = panes.find(({ id }) => id === PANE_ID);
+  if (pane !== undefined && pane.isPlaced) {
+    await $.ui.close({ id: PANE_ID });
+    return;
+  }
+  await openPane($);
 }
 
 /**
@@ -47,7 +53,20 @@ export async function togglePane($: EngineInterface): Promise<void> {
  * @returns Resolves once the pane has the keyboard, or the user knows it does not.
  */
 export async function focusPane($: EngineInterface): Promise<void> {
-  throw new Error("Not implemented");
+  const { text } = await $.prompt.read();
+  if (text !== "") await $.prompt.fill({ text: "", mode: "replace" });
+  try {
+    try {
+      await $.ui.open({ id: PANE_ID, title: "Harness", placement: "widget", focus: true });
+    } catch {}
+  } finally {
+    if (text !== "") await $.prompt.fill({ text, mode: "replace" });
+  }
+  const panes = await $.ui.panes();
+  const pane = panes.find(({ id }) => id === PANE_ID);
+  if (!pane?.isFocused) {
+    $.ui.toast("Could not focus the Harness pane");
+  }
 }
 
 /**
@@ -192,12 +211,22 @@ function Progress({ elements, run, now }: { elements: Elements; run: RunSnapshot
   );
 }
 
+function hotkeyOf(control: PaneControl, action: Action): string | undefined {
+  const chord = control.chords[action];
+  return chord !== undefined && chord.length === 1 ? chord[0].key : undefined;
+}
+
 /** The button that leads from an ended run to the list of state machines. */
 function NewRun({ elements, control, redraw }: PartProps): RenderElement {
   return (
     <elements.Button
       key="new-run"
       label={PANE_LABELS.newRun}
+      hotkey={hotkeyOf(control, "pane.newRun")}
+      autoFocus
+      onFocus={() => {
+        control.focused = "new-run";
+      }}
       onPress={() => {
         control.screen = { kind: "list" };
         redraw();
@@ -248,9 +277,13 @@ function MachineList({
   return (
     <Box flexDirection="column">
       <Refusal elements={elements} control={control} />
-      {machineChoices(machines).map((choice) => (
+      {machineChoices(machines).map((choice, index) => (
         <Button
           key={`machine:${choice.name}`}
+          autoFocus={index === 0 ? true : undefined}
+          onFocus={() => {
+            control.focused = `machine:${choice.name}`;
+          }}
           onPress={() => {
             control.screen = { kind: "form", machine: choice.name };
             control.values = {};
@@ -270,15 +303,20 @@ function MachineList({
 function StartForm({ machine, ...part }: PartProps & { machine: MachineSummary }): RenderElement {
   const { elements, control, redraw } = part;
   const { Box, Text, Button, Input } = elements;
+  const fields = formFields(machine);
   const start = (): Promise<void> => attempt(part, () => control.runs?.start(machine.name, filled(control.values)));
   return (
     <Box flexDirection="column">
       <Text bold>{machine.name}</Text>
-      {formFields(machine).map((field) => (
+      {fields.map((field, index) => (
         <Input
           key={`input:${field.name}`}
           label={field.label}
+          autoFocus={index === 0 ? true : undefined}
           value={control.values[field.name] ?? ""}
+          onFocus={() => {
+            control.focused = `input:${field.name}`;
+          }}
           onInput={(value) => {
             control.values[field.name] = value;
           }}
@@ -290,10 +328,23 @@ function StartForm({ machine, ...part }: PartProps & { machine: MachineSummary }
       ))}
       <Refusal elements={elements} control={control} />
       <Box gap={1}>
-        <Button key="start" label={PANE_LABELS.start} onPress={() => void start()} />
+        <Button
+          key="start"
+          label={PANE_LABELS.start}
+          hotkey={hotkeyOf(control, "pane.start")}
+          autoFocus={fields.length === 0 ? true : undefined}
+          onFocus={() => {
+            control.focused = "start";
+          }}
+          onPress={() => void start()}
+        />
         <Button
           key="back"
           label={PANE_LABELS.back}
+          hotkey={hotkeyOf(control, "pane.back")}
+          onFocus={() => {
+            control.focused = "back";
+          }}
           onPress={() => {
             control.screen = { kind: "list" };
             control.values = {};
@@ -319,7 +370,11 @@ function HaltForm({ run, ...part }: PartProps & { run: RunSnapshot }): RenderEle
       <Input
         key="answer"
         label={PANE_LABELS.answer}
+        autoFocus
         value={control.answer}
+        onFocus={() => {
+          control.focused = "answer";
+        }}
         onInput={(value) => {
           control.answer = value;
         }}
@@ -329,7 +384,15 @@ function HaltForm({ run, ...part }: PartProps & { run: RunSnapshot }): RenderEle
         }}
       />
       <Refusal elements={elements} control={control} />
-      <Button key="send-answer" label={PANE_LABELS.sendAnswer} onPress={() => void send()} />
+      <Button
+        key="send-answer"
+        label={PANE_LABELS.sendAnswer}
+        hotkey={hotkeyOf(control, "pane.sendAnswer")}
+        onFocus={() => {
+          control.focused = "send-answer";
+        }}
+        onPress={() => void send()}
+      />
     </Box>
   );
 }
