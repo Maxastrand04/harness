@@ -4,7 +4,7 @@ import { NO_SUCH_COMMAND } from "../../host/process.ts";
 import { SessionFailedError } from "../errors/session-failed.ts";
 import { REPORT_SCHEMA, distinctCalls } from "../runner.ts";
 import type { DeniedCall, Runner, RunnerFactory, StationReport, StationRequest } from "../runner.ts";
-import { answerIn, finished, modelRejected, printedBy, readSession, refusedCalls } from "./output.ts";
+import { answerIn, finished, modelRejected, printedBy, readSession, refusedCalls, sessionUnknown } from "./output.ts";
 import type { SessionOutput } from "./output.ts";
 import { BASE_PERMISSIONS, commandsIn, covered, homePath, parseRule } from "./permissions.ts";
 import type { Folders, Permissions } from "./permissions.ts";
@@ -132,6 +132,7 @@ function usableSession(output: SessionOutput, model: string, resumed: string | u
     if (exit === NO_SUCH_COMMAND) return fail("The claude command is missing");
     return fail(`Claude ended with exit code ${exit} without a session`);
   }
+  if (sessionUnknown(output)) return fail(`Claude has no session "${sessionId}"`);
   if (resumed !== undefined && sessionId !== resumed) {
     return fail(`Claude did not resume session "${resumed}" but started "${sessionId}"`);
   }
