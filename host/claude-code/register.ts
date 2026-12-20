@@ -2,7 +2,7 @@ import type { EngineInterface, Register } from "claude-code";
 import { messageOf } from "../../engine/message.ts";
 import { claudeCodeHost, restoreRun } from "./host.ts";
 import { tellMainAgent } from "./message.ts";
-import { drawPane, keepTimerTicking, openPane } from "./pane.tsx";
+import { PaneControl, drawPane, keepTimerTicking, openPane } from "./pane.tsx";
 import { parseRunCommand } from "./run-command.ts";
 import { Runs } from "./runs.ts";
 import { ANSWER_TOOL, END_TOOL, PANE_COMMAND, RUN_COMMAND, START_TOOL } from "./tools.ts";
@@ -12,19 +12,21 @@ const NOT_STARTED = "Harness session has not started";
 /**
  * Load the harness into a Claude Code session. Claude Code calls it when the
  * mod loads. Once the session starts, it restores the folder's stored run and
- * registers the `/run` and `/harness` commands and the start, answer and end
- * tools. It draws the pane, which a new run or `/harness` opens.
+ * registers the harness's commands and agent tools. It draws the pane, which
+ * also starts runs and answers halts.
  *
  * @param on Adds a hook to the session.
  * @returns Nothing.
  */
 export const register: Register = (on) => {
   let runs: Runs | undefined;
+  const control = new PaneControl();
 
   on("session.start", async ($, e, next) => {
     const result = await next(e);
     const projectFolder = result.cwd;
     runs = new Runs(claudeCodeHost($, projectFolder), projectFolder, (text) => tellMainAgent($, text));
+    control.runs = runs;
     await restoreRun($, projectFolder);
     keepTimerTicking($);
 
@@ -36,7 +38,7 @@ export const register: Register = (on) => {
     return result;
   });
 
-  on("ui.render", { component: "Pane" }, ($, e) => drawPane($, e));
+  on("ui.render", { component: "Pane" }, ($, e) => drawPane($, e, control));
 
   on("command.run", { command: PANE_COMMAND.name }, async ($) => {
     await openPane($);
@@ -47,7 +49,8 @@ export const register: Register = (on) => {
     if (runs === undefined) return { text: NOT_STARTED };
     try {
       const { machine, inputs } = parseRunCommand(e.args ?? "");
-      return { text: `Started run ${await startInPane($, runs, machine, inputs)}` };
+      const id = await startInPane($, runs, machine, inputs, control);
+      return { text: `Started run ${id}` };
     } catch (error) {
       return { text: messageOf(error) };
     }
@@ -56,7 +59,8 @@ export const register: Register = (on) => {
   on("tool.call", { tool: "mcp__harness__start" }, ($, e) =>
     toolResult(runs, async (started) => {
       const { machine, inputs = {} } = e as unknown as { machine: string; inputs?: Readonly<Record<string, string>> };
-      return { id: await startInPane($, started, machine, inputs) };
+      const id = await startInPane($, started, machine, inputs, control);
+      return { id };
     }),
   );
 
@@ -64,6 +68,7 @@ export const register: Register = (on) => {
     toolResult(runs, async (started) => {
       const { run, answer } = e as unknown as { run: string; answer: string };
       await started.answer(run, answer);
+      control.reset();
       return { ok: true };
     }),
   );
@@ -72,19 +77,22 @@ export const register: Register = (on) => {
     toolResult(runs, async (started) => {
       const { run } = e as unknown as { run: string };
       await started.end(run);
+      control.reset();
       return { ok: true };
     }),
   );
 };
 
-/** Start a run and open the pane on it. A refused start opens nothing. */
+/** Start a run, clear pane state and open the pane on it. A refused start opens nothing. */
 async function startInPane(
   $: EngineInterface,
   runs: Runs,
   machine: string,
   inputs: Readonly<Record<string, string>>,
+  control: PaneControl,
 ): Promise<string> {
   const id = await runs.start(machine, inputs);
+  control.reset();
   await openPane($);
   return id;
 }

@@ -27,6 +27,8 @@ interface World {
   readonly sessions: ((report: Report) => void)[];
   /** When set, Claude Code refuses to open a pane. */
   refusesPanes: boolean;
+  /** The text of the global config file, or `undefined` when there is no such file. */
+  config: string | undefined;
 }
 
 interface Report {
@@ -52,6 +54,13 @@ const CONFIGURED = JSON.stringify({
       stations: { build: { next: { pass: "review" } }, review: { next: { fail: "build" } } },
     },
     quick: { start: "build", defaultVisitLimit: 3, stations: { build: {} } },
+    ticketed: {
+      start: "build",
+      defaultVisitLimit: 3,
+      inputs: { ticket: { required: true }, note: { required: false } },
+      stations: { build: {} },
+    },
+    broken: { start: "ghost", defaultVisitLimit: 3, stations: { ghost: {} } },
   },
 });
 
@@ -87,15 +96,16 @@ function runWith(stations: Record<string, StationState>, changes: Partial<RunSna
   };
 }
 
-function world(on: On): World {
+function world(on: On, env: Record<string, string> = { HOME: "/home/user" }): World {
   const it: World = {
     clock: mock.clock(on, { now: ENTERED }),
     opened: [],
     store: new Map(),
     sessions: [],
     refusesPanes: false,
+    config: CONFIGURED,
   };
-  mock.env(on, { HOME: "/home/user" });
+  mock.env(on, env);
 
   on("tool.call", { tool: PING }, () => ({ result: {} }));
   on("session.start", (_, e) => ({ cwd: e.cwd }));
@@ -110,11 +120,11 @@ function world(on: On): World {
     return { value: { isPlaced: true } };
   });
 
-  on("fs.read", (_, e) => (e.path === CONFIG ? { value: CONFIGURED } : { deny: "ENOENT" }));
-  on("fs.exists", (_, e) => ({ value: e.path === CONFIG }));
+  on("fs.read", (_, e) => (e.path === CONFIG && it.config !== undefined ? { value: it.config } : { deny: "ENOENT" }));
+  on("fs.exists", (_, e) => ({ value: e.path === CONFIG && it.config !== undefined }));
   on("fs.stat", (_, e) =>
-    e.path === CONFIG
-      ? { value: { kind: "file", size: CONFIGURED.length, mtimeMs: 0, isLink: false, version: 1 } }
+    e.path === CONFIG && it.config !== undefined
+      ? { value: { kind: "file", size: it.config.length, mtimeMs: 0, isLink: false, version: 1 } }
       : { deny: "ENOENT" },
   );
 
@@ -241,6 +251,20 @@ type Pane = Awaited<ReturnType<typeof mountPane>>;
 /** Everything the pane shows, as one text. */
 async function shown(pane: Pane): Promise<string> {
   return (await pane.find({}))?.text ?? "";
+}
+
+/** Press a button the pane draws. A missing button fails the test rather than erroring. */
+async function press($: Engine, pane: Pane, key: string): Promise<void> {
+  expect(await pane.find({ key })).toBeDefined();
+  await pane.press({ key });
+  await settle($);
+}
+
+/** Type into a field the pane draws, leaving the text in it. A missing field fails the test rather than erroring. */
+async function fill($: Engine, pane: Pane, key: string, text: string): Promise<void> {
+  expect(await pane.find({ key })).toBeDefined();
+  await pane.input({ key, text, kind: "change" });
+  await settle($);
 }
 
 // ---------------------------------------------------------------------------
@@ -469,5 +493,279 @@ describe("drawing the pane", () => {
     await openSession($);
     await type($, "harness");
     expect(await shown(await mountPane($))).toMatch(/no run/i);
+  });
+});
+
+describe("listing the state machines", () => {
+  test("shows every state machine in the config", async ($, on) => {
+    /** The user sees what they can start without typing a name. */
+    world(on);
+    await openSession($);
+    await type($, "harness");
+    const text = await shown(await mountPane($));
+    for (const name of ["full", "quick", "ticketed"]) expect(text).toContain(name);
+  });
+
+  test("shows each state machine's stations in order", async ($, on) => {
+    /** The route of a state machine is visible before it starts. */
+    world(on);
+    await openSession($);
+    await type($, "harness");
+    const machine = await (await mountPane($)).find({ key: "machine:full" });
+    expect(machine?.text).toMatch(/build.*review/s);
+  });
+
+  test("shows each state machine's declared inputs", async ($, on) => {
+    /** The user knows what a state machine asks for before picking it. */
+    world(on);
+    await openSession($);
+    await type($, "harness");
+    const machine = await (await mountPane($)).find({ key: "machine:ticketed" });
+    expect(machine?.text).toMatch(/ticket.*note/s);
+  });
+
+  test("offers the list again once a run has ended", async ($, on) => {
+    /** A finished run does not stop the next one from starting in the pane. */
+    const it = await withRun($, on, "quick");
+    await report($, it, PASS);
+    const pane = await mountPane($);
+    await press($, pane, "new-run");
+    expect(await shown(pane)).toContain("ticketed");
+  });
+
+  test("says where it looked when there is no config file", async ($, on) => {
+    /** A user without a config learns where to put one. */
+    const it = world(on);
+    it.config = undefined;
+    await openSession($);
+    await type($, "harness");
+    expect(await shown(await mountPane($))).toContain(CONFIG);
+  });
+
+  test("shows a config that is not valid and offers no state machine", async ($, on) => {
+    /** A broken config is named in the pane, and nothing can be started from it. */
+    const it = world(on);
+    it.config = "{";
+    await openSession($);
+    await type($, "harness");
+    const pane = await mountPane($);
+    expect(await shown(pane)).toMatch(/not valid JSON/);
+    expect(await pane.find({ key: "machine:full" })).toBeUndefined();
+  });
+
+  test("shows a problem when HOME and HARNESS_CONFIG are unset", async ($, on) => {
+    /** Missing environment variables show a problem instead of crashing the pane. */
+    world(on, {});
+    await openSession($);
+    await type($, "harness");
+    expect(await shown(await mountPane($))).toMatch(/HOME/);
+  });
+});
+
+describe("starting a run from the pane", () => {
+  /** A pane on a folder with no run. */
+  async function listed($: Engine, on: On): Promise<{ it: World; pane: Pane }> {
+    const it = world(on);
+    await openSession($);
+    await type($, "harness");
+    return { it, pane: await mountPane($) };
+  }
+
+  test("shows a field for each input of the state machine picked", async ($, on) => {
+    /** Picking a state machine asks for what it declares. */
+    const { it, pane } = await listed($, on);
+    await press($, pane, "machine:ticketed");
+    expect(it.sessions).toHaveLength(0);
+    expect(await pane.find({ key: "input:ticket" })).toBeDefined();
+    expect(await pane.find({ key: "input:note" })).toBeDefined();
+  });
+
+  test("marks the required inputs", async ($, on) => {
+    /** The user sees which fields they can leave empty. */
+    const { pane } = await listed($, on);
+    await press($, pane, "machine:ticketed");
+    const required = await pane.find({ key: "input:ticket" });
+    const optional = await pane.find({ key: "input:note" });
+    expect(required?.props["label"]).toContain("required");
+    expect(optional?.props["label"]).not.toContain("required");
+  });
+
+  test("starts the run with the values typed", async ($, on) => {
+    /** The start button goes through the entry point the command and the tool use. */
+    const { it, pane } = await listed($, on);
+    await press($, pane, "machine:ticketed");
+    await fill($, pane, "input:ticket", "7");
+    await fill($, pane, "input:note", "quickly");
+    await press($, pane, "start");
+    expect(storedRun(it).machine.name).toBe("ticketed");
+    expect(storedRun(it).inputs).toEqual({ ticket: "7", note: "quickly" });
+  });
+
+  test("switches to progress once the run has started", async ($, on) => {
+    /** The form gives way to the run's stations. */
+    const { pane } = await listed($, on);
+    await press($, pane, "machine:ticketed");
+    await fill($, pane, "input:ticket", "7");
+    await press($, pane, "start");
+    expect(await shown(pane)).toMatch(/build\s*running/);
+    expect(await pane.find({ key: "start" })).toBeUndefined();
+  });
+
+  test("refuses to start with a required input empty, naming it", async ($, on) => {
+    /** The refusal says which field to fill, and no run starts. */
+    const { it, pane } = await listed($, on);
+    await press($, pane, "machine:ticketed");
+    await press($, pane, "start");
+    expect(await shown(pane)).toMatch(/required input\s+"ticket"/);
+    expect(it.sessions).toHaveLength(0);
+  });
+
+  test("keeps the form after a refusal", async ($, on) => {
+    /** The user fixes the field and presses start again. */
+    const { it, pane } = await listed($, on);
+    await press($, pane, "machine:ticketed");
+    await press($, pane, "start");
+    await fill($, pane, "input:ticket", "7");
+    await press($, pane, "start");
+    expect(storedRun(it).inputs).toEqual({ ticket: "7" });
+  });
+
+  test("shows config problems and starts no run", async ($, on) => {
+    /** A state machine the config does not hold together is named, not started. */
+    const { it, pane } = await listed($, on);
+    await press($, pane, "machine:broken");
+    await press($, pane, "start");
+    expect(await shown(pane)).toContain("ghost");
+    expect(it.sessions).toHaveLength(0);
+    expect(it.store.size).toBe(0);
+  });
+
+  test("shows the config's problems when it breaks while the form is open", async ($, on) => {
+    /** A config edited mid-form is named in the pane rather than leaving it blank. */
+    const { it, pane } = await listed($, on);
+    await press($, pane, "machine:ticketed");
+    it.config = "{";
+    await press($, pane, "start");
+    expect(await shown(pane)).toMatch(/not valid JSON/);
+    expect(it.sessions).toHaveLength(0);
+  });
+
+  test("says so when the state machine picked has left the config", async ($, on) => {
+    /** The pane names the missing state machine and goes back to the list. */
+    const { it, pane } = await listed($, on);
+    await press($, pane, "machine:ticketed");
+    it.config = CONFIGURED.replace('"ticketed"', '"renamed"');
+    await press($, pane, "start");
+    expect(await shown(pane)).toMatch(/no state machine named\s+"ticketed"/);
+    expect(await pane.find({ key: "machine:renamed" })).toBeDefined();
+  });
+
+  test("returns to the list when the user presses Back", async ($, on) => {
+    /** A user who picked the wrong state machine can go back without starting it. */
+    const { pane } = await listed($, on);
+    await press($, pane, "machine:ticketed");
+    await fill($, pane, "input:ticket", "7");
+    await press($, pane, "back");
+    expect(await pane.find({ key: "machine:full" })).toBeDefined();
+    await press($, pane, "machine:ticketed");
+    expect((await pane.find({ key: "input:ticket" }))?.props["value"]).toBe("");
+  });
+
+  test("ignores a second Start press while the first start is in flight", async ($, on) => {
+    /** Double-clicking Start does not store a stale refusal for a later halt. */
+    const { it, pane } = await listed($, on);
+    await press($, pane, "machine:quick");
+    await Promise.all([pane.press({ key: "start" }), pane.press({ key: "start" })]);
+    await settle($);
+    await report($, it, ASK);
+    expect(await shown(pane)).toContain("Keep it?");
+    expect(await shown(pane)).not.toMatch(/already in progress/i);
+  });
+});
+
+describe("answering a halt from the pane", () => {
+  test("shows the halted station and its question", async ($, on) => {
+    /** The user sees what the run needs without reading the chat. */
+    const it = await withRun($, on);
+    await report($, it, ASK);
+    const pane = await mountPane($);
+    const text = await shown(pane);
+    expect(text).toContain("Keep it?");
+    expect(text).toMatch(/build/);
+    expect(await pane.find({ key: "answer" })).toBeDefined();
+  });
+
+  test("continues the run with the answer typed", async ($, on) => {
+    /** The send button answers through the same path as the answer tool. */
+    const it = await withRun($, on);
+    await report($, it, ASK);
+    const pane = await mountPane($);
+    await fill($, pane, "answer", "yes");
+    await press($, pane, "send-answer");
+    expect(storedRun(it).answers).toEqual({ build: ["yes"] });
+    expect(storedRun(it).status).toBe("running");
+  });
+
+  test("returns to progress once the answer is sent", async ($, on) => {
+    /** The halt view gives way to the stations. */
+    const it = await withRun($, on);
+    await report($, it, ASK);
+    const pane = await mountPane($);
+    await fill($, pane, "answer", "yes");
+    await press($, pane, "send-answer");
+    expect(await shown(pane)).toMatch(/build\s*running/);
+    expect(await pane.find({ key: "answer" })).toBeUndefined();
+  });
+
+  test("closes the halt view when the answer tool answers in chat", async ($, on) => {
+    /** An answer given elsewhere leaves nothing to answer in the pane. */
+    const it = await withRun($, on);
+    await report($, it, ASK);
+    const pane = await mountPane($);
+    expect(await pane.find({ key: "answer" })).toBeDefined();
+    await $.tool.call({ tool: "mcp__harness__answer", run: storedRun(it).id, answer: "yes" });
+    await settle($);
+    expect(await pane.find({ key: "answer" })).toBeUndefined();
+  });
+
+  test("starts the next halt with an empty field after an answer in chat", async ($, on) => {
+    /** Text typed for one question is never offered as the answer to another. */
+    const it = await withRun($, on);
+    await report($, it, ASK);
+    const pane = await mountPane($);
+    await fill($, pane, "answer", "half an answ");
+    await $.tool.call({ tool: "mcp__harness__answer", run: storedRun(it).id, answer: "yes" });
+    await settle($);
+    await report($, it, ASK);
+    expect((await pane.find({ key: "answer" }))?.props["value"]).toBe("");
+  });
+
+  test("drops a refused answer's message once the answer is given in chat", async ($, on) => {
+    /** The next halt does not show why an earlier answer was refused. */
+    const it = await withRun($, on);
+    await report($, it, ASK);
+    const pane = await mountPane($);
+    it.config = "{";
+    await press($, pane, "send-answer");
+    expect(await shown(pane)).toMatch(/not valid JSON/);
+    it.config = CONFIGURED;
+    await $.tool.call({ tool: "mcp__harness__answer", run: storedRun(it).id, answer: "yes" });
+    await settle($);
+    await report($, it, ASK);
+    expect(await shown(pane)).not.toMatch(/not valid JSON/);
+  });
+
+  test("drops a refused start's message once /run starts a run", async ($, on) => {
+    /** A halt shows only refusals of its own. */
+    const it = world(on);
+    await openSession($);
+    await type($, "harness");
+    const pane = await mountPane($);
+    await press($, pane, "machine:ticketed");
+    await press($, pane, "start");
+    await type($, "run", "quick");
+    await report($, it, ASK);
+    expect(await shown(pane)).toContain("Keep it?");
+    expect(await shown(pane)).not.toMatch(/required input/);
   });
 });

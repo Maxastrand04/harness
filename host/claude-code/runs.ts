@@ -1,5 +1,5 @@
-import { loadConfig } from "../../engine/config.ts";
-import type { LoadedConfig } from "../../engine/config.ts";
+import { listMachines, loadConfig } from "../../engine/config.ts";
+import type { ListResult, LoadedConfig } from "../../engine/config.ts";
 import { NoHaltedRunError } from "../../engine/errors/no-halted-run.ts";
 import { messageOf } from "../../engine/message.ts";
 import { Engine } from "../../engine/run.ts";
@@ -90,6 +90,15 @@ export class Runs {
    */
   async end(id: string): Promise<void> {
     await this.engine.end(id);
+  }
+
+  /**
+   * List the state machines in the config, for a form that starts a run.
+   *
+   * @returns Every state machine, or the problems that keep the config from being read.
+   */
+  async machines(): Promise<ListResult> {
+    return listMachines(this.host);
   }
 
   /** Load the config for a state machine, or throw its problems. */
