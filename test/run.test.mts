@@ -111,6 +111,8 @@ class FakeHost implements Host {
   exitGate: Promise<void> = Promise.resolve();
   /** When true, `wait` never resolves on its own. */
   waitHangs = false;
+  /** The time `now()` reports. */
+  currentTime = 0;
   progressFails = false;
   /** Which snapshots the host fails to save. */
   saveFails: (snapshot: RunSnapshot) => boolean = () => false;
@@ -172,6 +174,10 @@ class FakeHost implements Host {
 
   wait(): Promise<void> {
     return this.waitHangs ? new Promise(() => {}) : Promise.resolve();
+  }
+
+  async now(): Promise<number> {
+    return this.currentTime;
   }
 
   private keepRunning(): HostProcess {
@@ -2283,5 +2289,70 @@ describe("recording denied calls on the snapshot", () => {
     const { runners } = fakeRunners({ fake: [pass([publish]), pass([fetchDocs])] });
     const { id } = await runToStop(machine(TWO_STATIONS), host, runners);
     assert.deepEqual(stored(host, id).denied, { plan: [publish], build: [fetchDocs] });
+  });
+});
+
+describe("recording when a station started", () => {
+  test("records host.now() as enteredAt when entering the first station", async () => {
+    const host = new FakeHost();
+    host.currentTime = 1_500_000;
+    const { runners } = fakeRunners({ fake: [pass()] });
+    const { id } = await runToStop(machine(ONE_STATION), host, runners);
+    assert.equal(stored(host, id).enteredAt, 1_500_000);
+  });
+
+  test("updates enteredAt when moving to the next station", async () => {
+    const host = new FakeHost();
+    host.currentTime = 1_000;
+    const { runners } = fakeRunners({
+      fake: [
+        () => {
+          host.currentTime = 2_500;
+          return pass();
+        },
+        pass(),
+      ],
+    });
+    const { id } = await runToStop(machine(TWO_STATIONS), host, runners);
+    assert.equal(stored(host, id).enteredAt, 2_500);
+  });
+
+  test("updates enteredAt when an answer resumes a halted station", async () => {
+    const host = new FakeHost();
+    host.currentTime = 1_000;
+    const { runners } = fakeRunners({ fake: [halt("Go on?"), pass()] });
+    const { id } = await runToStop(machine(ONE_STATION), host, runners);
+    host.currentTime = 9_000;
+    await answerToStop(id, "Yes", host, runners);
+    assert.equal(stored(host, id).enteredAt, 9_000);
+  });
+
+  test("does not save the next station when end lands during host.now()", async () => {
+    const host = new FakeHost();
+    let calls = 0;
+    let releaseNow!: (time: number) => void;
+    const pausedInNow = new Promise<void>((resolve) => {
+      host.now = () => {
+        calls += 1;
+        if (calls === 1) return Promise.resolve(1_000);
+        resolve();
+        return new Promise<number>((done) => {
+          releaseNow = done;
+        });
+      };
+    });
+    const { runners } = fakeRunners({ fake: [pass(), pass()] });
+    const engine = new Engine(host);
+    const { id, finished } = await engine.start({
+      machine: machine(TWO_STATIONS),
+      inputs: {},
+      runners,
+      versionControls: {},
+    });
+    await pausedInNow;
+    const ending = engine.end(id);
+    releaseNow(2_000);
+    await Promise.all([ending, finished]);
+    assert.deepEqual(stored(host, id).stations, { plan: "stopped", build: "pending" });
   });
 });

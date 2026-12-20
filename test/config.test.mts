@@ -62,6 +62,10 @@ class FakeHost implements Host {
   }
 
   async wait(): Promise<void> {}
+
+  async now(): Promise<number> {
+    return 0;
+  }
 }
 
 /** Runners that pass every station. `installed` says which report themselves installed. */

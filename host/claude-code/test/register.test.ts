@@ -306,7 +306,14 @@ describe("loading the mod", () => {
     /** The user can type /run once the session has started. */
     const it = world(on);
     await open($);
-    expect(it.commands).toEqual(["run"]);
+    expect(it.commands).toContain("run");
+  });
+
+  test("registers the /harness command", async ($, on) => {
+    /** The user can find the pane's command in the command list. */
+    const it = world(on);
+    await open($);
+    expect(it.commands).toContain("harness");
   });
 
   test("registers the start, answer and end tools", async ($, on) => {

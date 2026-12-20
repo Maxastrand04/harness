@@ -163,8 +163,8 @@ export class Engine {
     const wiring: Wiring = { host, runners, versionControls, live };
     if (atVisitLimit(visit)) return { id, finished: Promise.resolve(await endAtVisitLimit(visit, wiring)) };
 
-    const entered = enter(visit);
-    await record(entered, wiring.host);
+    const entered = await enter(visit, wiring);
+    if (entered === undefined) return { id, finished: Promise.resolve(stoppedEnd(visit.run)) };
     const finished = work(entered, visit, wiring).finally(() => this.working.delete(id));
     allowUnheard(finished);
     this.working.set(id, {
@@ -222,6 +222,7 @@ function firstVisit(id: string, { machine, inputs }: Pick<StartRequest, "machine
     inputs: { ...inputs },
     status: "running",
     current: machine.start,
+    enteredAt: undefined,
     stations: Object.fromEntries(Object.keys(machine.stations).map((name) => [name, "pending"])),
     visits: {},
     carried: undefined,
@@ -296,8 +297,8 @@ function stoppedEnd(run: RunSnapshot): RunEnd {
 async function visitStation(visit: Visit, wiring: Wiring): Promise<RunEnd> {
   if (wiring.live.stopped) return stoppedEnd(visit.run);
   if (atVisitLimit(visit)) return endAtVisitLimit(visit, wiring);
-  const entered = enter(visit);
-  await record(entered, wiring.host);
+  const entered = await enter(visit, wiring);
+  if (entered === undefined) return stoppedEnd(visit.run);
   return work(entered, visit, wiring);
 }
 
@@ -428,12 +429,22 @@ function commandsFor(run: RunSnapshot, briefs: readonly ValidatorBrief[]): strin
   return [...new Set([...briefs, ...carried].flatMap(({ commands }) => commands))];
 }
 
+/** Enter the visit's station, and save and show the run there, unless the run was stopped meanwhile. */
+async function enter(visit: Visit, { host, live }: Pick<Wiring, "host" | "live">): Promise<RunSnapshot | undefined> {
+  const now = await host.now();
+  if (live.stopped) return undefined;
+  const entered = enteredSnapshot(visit, now);
+  await record(entered, host);
+  return entered;
+}
+
 /** The snapshot with the visit's station current, running and counted as one more visit. */
-function enter({ run, station, resume }: Visit): RunSnapshot {
+function enteredSnapshot({ run, station, resume }: Visit, enteredAt: number): RunSnapshot {
   return {
     ...run,
     status: "running",
     current: station,
+    enteredAt,
     stations: { ...run.stations, [station]: "running" },
     visits: { ...run.visits, [station]: (run.visits[station] ?? 0) + 1 },
     session: resume?.session,

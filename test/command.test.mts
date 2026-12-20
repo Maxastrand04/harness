@@ -46,6 +46,10 @@ class FakeHost implements Host {
 
   async wait(): Promise<void> {}
 
+  async now(): Promise<number> {
+    return 0;
+  }
+
   async sendProgress(): Promise<void> {}
 
   async readTextFile(): Promise<string> {

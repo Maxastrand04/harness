@@ -64,6 +64,7 @@ export class LiveRun {
           : this.track(host.startProcess(command, args, { ...runEnvironment, ...environment })),
       wait: (milliseconds) =>
         this.stopRequested ? Promise.resolve() : Promise.race([host.wait(milliseconds), this.stopSignal]),
+      now: () => host.now(),
     };
   }
 

@@ -57,6 +57,10 @@ class FakeHost implements Host {
     if (this.elapsed > GIVE_UP_AFTER) throw new Error("waited past every limit");
   }
 
+  async now(): Promise<number> {
+    return this.elapsed;
+  }
+
   startProcess(command: string, args: readonly string[]): HostProcess {
     if (command === "git") return this.git(args);
     if (command === "gh" && args[0] === "pr" && args[1] === "view") return this.pullRequest(args.slice(2));

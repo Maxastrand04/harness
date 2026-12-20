@@ -1,18 +1,19 @@
-import type { Register } from "claude-code";
+import type { EngineInterface, Register } from "claude-code";
 import { messageOf } from "../../engine/message.ts";
 import { claudeCodeHost, restoreRun } from "./host.ts";
 import { tellMainAgent } from "./message.ts";
+import { drawPane, openPane } from "./pane.tsx";
 import { parseRunCommand } from "./run-command.ts";
 import { Runs } from "./runs.ts";
-import { ANSWER_TOOL, END_TOOL, RUN_COMMAND, START_TOOL } from "./tools.ts";
+import { ANSWER_TOOL, END_TOOL, PANE_COMMAND, RUN_COMMAND, START_TOOL } from "./tools.ts";
 
 const NOT_STARTED = "Harness session has not started";
 
 /**
  * Load the harness into a Claude Code session. Claude Code calls it when the
- * mod loads. Once the session starts, it puts the folder's stored run back into
- * session state, registers the `/run` command and the start, answer and end
- * tools, and answers them through one `Runs`.
+ * mod loads. Once the session starts, it restores the folder's stored run and
+ * registers the `/run` and `/harness` commands and the start, answer and end
+ * tools. It draws the pane, which a new run or `/harness` opens.
  *
  * @param on Adds a hook to the session.
  * @returns Nothing.
@@ -27,26 +28,34 @@ export const register: Register = (on) => {
     await restoreRun($, projectFolder);
 
     await $.command.register(RUN_COMMAND);
+    await $.command.register(PANE_COMMAND);
     await $.tool.register(START_TOOL);
     await $.tool.register(ANSWER_TOOL);
     await $.tool.register(END_TOOL);
     return result;
   });
 
-  on("command.run", { command: RUN_COMMAND.name }, async (_, e) => {
+  on("ui.render", { component: "Pane" }, ($, e) => drawPane($, e));
+
+  on("command.run", { command: PANE_COMMAND.name }, async ($) => {
+    await openPane($);
+    return { text: "" };
+  });
+
+  on("command.run", { command: RUN_COMMAND.name }, async ($, e) => {
     if (runs === undefined) return { text: NOT_STARTED };
     try {
       const { machine, inputs } = parseRunCommand(e.args ?? "");
-      return { text: `Started run ${await runs.start(machine, inputs)}` };
+      return { text: `Started run ${await startInPane($, runs, machine, inputs)}` };
     } catch (error) {
       return { text: messageOf(error) };
     }
   });
 
-  on("tool.call", { tool: "mcp__harness__start" }, (_, e) =>
+  on("tool.call", { tool: "mcp__harness__start" }, ($, e) =>
     toolResult(runs, async (started) => {
       const { machine, inputs = {} } = e as unknown as { machine: string; inputs?: Readonly<Record<string, string>> };
-      return { id: await started.start(machine, inputs) };
+      return { id: await startInPane($, started, machine, inputs) };
     }),
   );
 
@@ -66,6 +75,18 @@ export const register: Register = (on) => {
     }),
   );
 };
+
+/** Start a run and open the pane on it. A refused start opens nothing. */
+async function startInPane(
+  $: EngineInterface,
+  runs: Runs,
+  machine: string,
+  inputs: Readonly<Record<string, string>>,
+): Promise<string> {
+  const id = await runs.start(machine, inputs);
+  await openPane($);
+  return id;
+}
 
 /** What a tool call gives the main agent: what the work returned, or why it was refused. */
 async function toolResult<T>(

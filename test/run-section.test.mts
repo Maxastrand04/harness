@@ -1,0 +1,147 @@
+import { describe, test } from "node:test";
+import assert from "node:assert/strict";
+
+import type { RunSnapshot, StationState } from "../engine/snapshot.ts";
+import { runSection } from "../ui/run-section.ts";
+import type { Row } from "../ui/section.ts";
+
+const ENTERED = 1_000_000;
+const GREEN = "#22c55e";
+const CYAN = "#06b6d4";
+const RED = "#ef4444";
+const YELLOW = "#eab308";
+
+/** A run whose stations are in the given states. The current one is the last that is not pending. */
+function runWith(stations: Record<string, StationState>, changes: Partial<RunSnapshot> = {}): RunSnapshot {
+  const names = Object.keys(stations);
+  const current = names.filter((name) => stations[name] !== "pending").at(-1) ?? names[0] ?? "";
+  const station = { skill: "do-it", runner: "claude", model: "opus", next: {} };
+  return {
+    id: "run-1",
+    machine: {
+      name: "full",
+      start: names[0] ?? "",
+      defaultVisitLimit: 3,
+      stations: Object.fromEntries(names.map((name) => [name, station])),
+      inputs: {},
+      validators: {},
+    },
+    inputs: {},
+    status: stations[current] === "running" ? "running" : stations[current] === "halt" ? "halted" : "ended",
+    current,
+    enteredAt: ENTERED,
+    stations,
+    visits: {},
+    carried: undefined,
+    haltedOn: [],
+    answers: {},
+    question: undefined,
+    outcome: undefined,
+    session: undefined,
+    denied: {},
+    ...changes,
+  };
+}
+
+function rowOf(run: RunSnapshot, station: string, now = ENTERED): Row | undefined {
+  return runSection(run, now).rows.find(({ text }) => text === station);
+}
+
+describe("the run's section", () => {
+  test("is titled with the state machine's name", () => {
+    /** The header names the state machine the run is of. */
+    assert.equal(runSection(runWith({ build: "running" }), ENTERED).title, "full");
+  });
+
+  test("counts the stations that passed", () => {
+    /** The header says how many stations are done out of all of them. */
+    const run = runWith({ plan: "pass", build: "running", review: "pending" });
+    assert.equal(runSection(run, ENTERED).note, "1 of 3 done");
+  });
+
+  test("leaves a failed station out of the count", () => {
+    /** Only a station that passed is done. */
+    const run = runWith({ plan: "pass", build: "fail", review: "pending" });
+    assert.equal(runSection(run, ENTERED).note, "1 of 3 done");
+  });
+
+  test("counts none done when the first station has only started", () => {
+    /** A run that has just started has nothing done. */
+    assert.equal(runSection(runWith({ build: "running", review: "pending" }), ENTERED).note, "0 of 2 done");
+  });
+
+  test("has a row per station in the state machine's order", () => {
+    /** Every station shows, whether or not the run has reached it. */
+    const run = runWith({ plan: "pass", build: "running", review: "pending" });
+    assert.deepEqual(
+      runSection(run, ENTERED).rows.map(({ text }) => text),
+      ["plan", "build", "review"],
+    );
+  });
+
+  test("says there is no run when the folder has had none", () => {
+    /** The section stands in for a missing run with one row that says so. */
+    const said = runSection(undefined, ENTERED).rows.map(({ text }) => /no run/i.test(text));
+    assert.deepEqual(said, [true]);
+  });
+});
+
+describe("a station's row", () => {
+  const looks: [StationState, string, string | undefined, string][] = [
+    ["pending", "○", undefined, "not started"],
+    ["pass", "✓", GREEN, "done"],
+    ["fail", "✗", RED, "failed"],
+    ["halt", "✗", RED, "halted"],
+    ["stopped", "■", YELLOW, "stopped"],
+  ];
+  for (const [state, symbol, colour, note] of looks) {
+    test(`shows its symbol, colour and word when its state is ${state}`, () => {
+      /** Each state has the one look the pane gives it, and no timer. */
+      const row = rowOf(runWith({ first: "pass", build: state }), "build", ENTERED + 5_000);
+      assert.deepEqual(row, { symbol, colour, text: "build", note });
+    });
+  }
+
+  test("treats a station missing from the snapshot's states as pending", () => {
+    const run = runWith({ build: "running", review: "pending" }, { stations: { build: "running" } });
+    assert.deepEqual(rowOf(run, "review"), { symbol: "○", colour: undefined, text: "review", note: "not started" });
+  });
+
+  test("is cyan while the station runs", () => {
+    /** A running station keeps today's colour. */
+    assert.equal(rowOf(runWith({ build: "running" }), "build")?.colour, CYAN);
+  });
+
+  test("turns its symbol every second while the station runs", () => {
+    /** The spinner shows that something still works. */
+    const run = runWith({ build: "running" });
+    const first = rowOf(run, "build", ENTERED)?.symbol;
+    assert.notEqual(rowOf(run, "build", ENTERED + 1_000)?.symbol, first);
+  });
+
+  test("shows how long a running station has run", () => {
+    /** The timer counts from when the run entered the station. */
+    assert.equal(rowOf(runWith({ build: "running" }), "build", ENTERED + 65_000)?.note, "running 1m 05s");
+  });
+
+  test("starts the timer at zero", () => {
+    /** A station entered this moment has run for no time. */
+    assert.equal(rowOf(runWith({ build: "running" }), "build", ENTERED)?.note, "running 0m 00s");
+  });
+
+  test("shows zero when the clock was set back", () => {
+    /** A start time ahead of the clock never gives a negative timer. */
+    assert.equal(rowOf(runWith({ build: "running" }), "build", ENTERED - 5_000)?.note, "running 0m 00s");
+  });
+
+  test("counts hours and minutes from an hour on", () => {
+    /** A long station's timer drops its seconds, as in today's pane. */
+    assert.equal(rowOf(runWith({ build: "running" }), "build", ENTERED + 3_723_000)?.note, "running 1h 02m");
+  });
+
+  test("shows no timer when the run holds no start time", () => {
+    /** A run stored before start times existed still shows its running station. */
+    const run = runWith({ build: "running" }, { enteredAt: undefined });
+    assert.equal(rowOf(run, "build")?.note, "running");
+  });
+});

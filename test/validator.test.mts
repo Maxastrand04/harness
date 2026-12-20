@@ -34,6 +34,10 @@ class FakeHost implements Host {
 
   async wait(): Promise<void> {}
 
+  async now(): Promise<number> {
+    return 0;
+  }
+
   async saveSnapshot(): Promise<void> {}
 
   async loadSnapshot(): Promise<RunSnapshot | undefined> {
