@@ -23,12 +23,13 @@ class FakeClaude {
   readonly focusedControls: string[] = [];
   /** When false, the pane has no control to give focus to. */
   drawsControls = true;
+  asksForKeyboard = false;
 
   readonly $ = {
     ui: {
       open: async ({ focus }: { id: string; focus?: true }) => {
-        const granted = focus === true && this.draft === "";
-        this.pane = { isPlaced: true, isFocused: granted || (this.pane?.isFocused ?? false) };
+        this.pane = { isPlaced: true, isFocused: this.pane?.isFocused ?? false };
+        this.asksForKeyboard = focus === true;
         return { isPlaced: true };
       },
       close: async () => {
@@ -50,6 +51,12 @@ class FakeClaude {
       fill: async ({ text, mode = "replace" }: { text: string; mode?: string }) => {
         this.draft = mode === "replace" ? text : this.draft + text;
         return { isFilled: true };
+      },
+    },
+    clock: {
+      sleep: async () => {
+        if (this.asksForKeyboard && this.pane !== undefined && this.draft === "") this.pane.isFocused = true;
+        this.asksForKeyboard = false;
       },
     },
   } as unknown as EngineInterface;
@@ -103,6 +110,7 @@ describe("pressing the toggle and focus chords", () => {
   test("focus gives the pane the keyboard", async () => {
     const keys = keyboard();
     await keys.prompt({ key: "j", meta: true });
+    for (let i = 0; i < 1_000; i += 1) await Promise.resolve();
     expect(keys.claude.pane?.isFocused).toBe(true);
   });
 

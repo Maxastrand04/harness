@@ -1,8 +1,8 @@
 import { describe, expect, mock, test } from "claude-code/testing";
 import type { Engine, MockClock } from "claude-code/testing";
-import type { EngineInterface, On } from "claude-code";
+import type { EngineInterface, On, RenderInput } from "claude-code";
 import type { RunSnapshot, StationState } from "../../../engine/snapshot.ts";
-import { PANE_ID, focusPane, togglePane } from "../pane.tsx";
+import { PANE_ID, PaneControl, drawPane, focusPane, togglePane } from "../pane.tsx";
 
 // ---------------------------------------------------------------------------
 // The world beneath the mod. Each `claude` session works until the test ends
@@ -860,12 +860,17 @@ describe("answering a halt from the pane", () => {
 // Toggling and focusing the pane
 // ---------------------------------------------------------------------------
 
-/** Claude Code as far as togglePane and focusPane need it. Refuses focus while the prompt holds text. */
+/**
+ * Claude Code as far as togglePane and focusPane need it. It hands a pane the
+ * keyboard a moment after it opens, and not while the prompt holds text.
+ * Writing text into the prompt takes the keyboard back.
+ */
 class FakeClaude {
   pane: { isPlaced: boolean; isFocused: boolean } | undefined;
   draft = "";
   keepsKeyboard = false;
   openThrows = false;
+  asksForKeyboard = false;
   readonly toasts: string[] = [];
 
   readonly $ = {
@@ -873,8 +878,8 @@ class FakeClaude {
       open: async ({ id, focus }: { id: string; focus?: true }) => {
         if (this.openThrows) throw new Error("pane unavailable");
         if (id !== PANE_ID) throw new Error(`unexpected pane id ${id}`);
-        const granted = focus === true && this.draft === "" && !this.keepsKeyboard;
-        this.pane = { isPlaced: true, isFocused: granted || (this.pane?.isFocused ?? false) };
+        this.pane = { isPlaced: true, isFocused: this.pane?.isFocused ?? false };
+        this.asksForKeyboard = focus === true;
         return { isPlaced: true };
       },
       close: async () => {
@@ -888,10 +893,25 @@ class FakeClaude {
       read: async () => ({ text: this.draft, cursor: this.draft.length }),
       fill: async ({ text, mode = "replace" }: { text: string; mode?: string }) => {
         this.draft = mode === "replace" ? text : this.draft + text;
+        if (text !== "" && this.pane !== undefined) this.pane = { ...this.pane, isFocused: false };
         return { isFilled: true };
       },
     },
+    clock: {
+      sleep: async () => {
+        if (this.asksForKeyboard && this.pane !== undefined && this.draft === "" && !this.keepsKeyboard) {
+          this.pane = { ...this.pane, isFocused: true };
+        }
+        this.asksForKeyboard = false;
+      },
+    },
   } as unknown as EngineInterface;
+}
+
+/** Focus the pane and let the work it leaves running finish. */
+async function focusAndSettle(claude: FakeClaude): Promise<void> {
+  await focusPane(claude.$);
+  for (let i = 0; i < 1_000; i += 1) await Promise.resolve();
 }
 
 describe("toggling the pane", () => {
@@ -919,36 +939,36 @@ describe("toggling the pane", () => {
 describe("focusing the pane", () => {
   test("opens a closed pane with the keyboard", async () => {
     const claude = new FakeClaude();
-    await focusPane(claude.$);
+    await focusAndSettle(claude);
     expect(claude.pane?.isFocused).toBe(true);
   });
 
   test("gives an open pane the keyboard", async () => {
     const claude = new FakeClaude();
     claude.pane = { isPlaced: true, isFocused: false };
-    await focusPane(claude.$);
+    await focusAndSettle(claude);
     expect(claude.pane?.isFocused).toBe(true);
   });
 
   test("gives the pane the keyboard while the prompt holds text", async () => {
     const claude = new FakeClaude();
     claude.draft = "fix the login";
-    await focusPane(claude.$);
+    await focusAndSettle(claude);
     expect(claude.pane?.isFocused).toBe(true);
   });
 
-  test("puts the prompt's text back", async () => {
+  test("leaves the prompt empty once the pane has the keyboard", async () => {
     const claude = new FakeClaude();
     claude.draft = "fix the login";
-    await focusPane(claude.$);
-    expect(claude.draft).toBe("fix the login");
+    await focusAndSettle(claude);
+    expect(claude.draft).toBe("");
   });
 
   test("puts the text back when the pane is refused the keyboard", async () => {
     const claude = new FakeClaude();
     claude.draft = "fix the login";
     claude.keepsKeyboard = true;
-    await focusPane(claude.$);
+    await focusAndSettle(claude);
     expect(claude.draft).toBe("fix the login");
   });
 
@@ -956,14 +976,30 @@ describe("focusing the pane", () => {
     const claude = new FakeClaude();
     claude.draft = "fix the login";
     claude.openThrows = true;
-    await focusPane(claude.$);
+    await focusAndSettle(claude);
     expect(claude.draft).toBe("fix the login");
+  });
+
+  test("tells the user nothing when the pane gets the keyboard", async () => {
+    const claude = new FakeClaude();
+    await focusAndSettle(claude);
+    expect(claude.toasts).toEqual([]);
+  });
+
+  test("keeps what the user typed before the text came back", async () => {
+    const claude = new FakeClaude();
+    claude.draft = "fix the login";
+    claude.keepsKeyboard = true;
+    await focusPane(claude.$);
+    claude.draft = " page";
+    for (let i = 0; i < 1_000; i += 1) await Promise.resolve();
+    expect(claude.draft).toBe("fix the login page");
   });
 
   test("tells the user when the pane is refused the keyboard", async () => {
     const claude = new FakeClaude();
     claude.keepsKeyboard = true;
-    await focusPane(claude.$);
+    await focusAndSettle(claude);
     expect(claude.toasts).toHaveLength(1);
   });
 });
@@ -1051,5 +1087,65 @@ describe("the control that has focus first", () => {
   test("is the new run button of an ended run", async ($, on) => {
     await withStoredRun($, on, runWith({ build: "pass" }));
     expect(await controlProp(await mountPane($), "new-run", "autoFocus")).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Following focus onto a new screen, which Claude Code raises no event for
+// ---------------------------------------------------------------------------
+
+describe("the focused control on a new screen", () => {
+  const machine = (name: string, inputs: object) => ({ name, stations: ["build"], inputs });
+  const listed = { ok: true, machines: [machine("ticketed", { ticket: { required: true } }), machine("quick", {})] };
+
+  /** A pane in a folder whose latest run is the one given, if any. */
+  function paneOn(run?: RunSnapshot) {
+    const control = new PaneControl();
+    control.runs = { machines: async () => listed } as unknown as PaneControl["runs"];
+    const element = () => null;
+    const $ = {
+      ui: { resolve: () => ({ Box: element, Text: element, Button: element, Input: element }), invalidate: () => {} },
+      state: { get: async () => ({ value: run, version: 1 }) },
+      clock: { now: async () => ENTERED },
+    } as unknown as EngineInterface;
+    return { control, draw: () => drawPane($, {} as RenderInput<"Pane">, control) };
+  }
+
+  test("is the first field of a start form", async () => {
+    const { control, draw } = paneOn();
+    await draw();
+    control.screen = { kind: "form", machine: "ticketed" };
+    await draw();
+    expect(control.focused).toBe("input:ticket");
+  });
+
+  test("is the start button of a form with no fields", async () => {
+    const { control, draw } = paneOn();
+    control.screen = { kind: "form", machine: "quick" };
+    await draw();
+    expect(control.focused).toBe("start");
+  });
+
+  test("is the answer field of a halted run", async () => {
+    const { control, draw } = paneOn(runWith({ build: "halt" }));
+    await draw();
+    expect(control.focused).toBe("answer");
+  });
+
+  test("leaves the field behind when the form closes", async () => {
+    const { control, draw } = paneOn();
+    control.screen = { kind: "form", machine: "ticketed" };
+    await draw();
+    control.screen = { kind: "list" };
+    await draw();
+    expect(control.focused).toBe("machine:ticketed");
+  });
+
+  test("stays where the user moved it when the same screen is drawn again", async () => {
+    const { control, draw } = paneOn(runWith({ build: "halt" }));
+    await draw();
+    control.focused = "send-answer";
+    await draw();
+    expect(control.focused).toBe("send-answer");
   });
 });
