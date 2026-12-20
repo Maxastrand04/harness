@@ -631,6 +631,26 @@ describe("starting a run from the pane", () => {
     expect(it.sessions).toHaveLength(0);
     expect(it.store.size).toBe(0);
   });
+
+  test("shows the config's problems when it breaks while the form is open", async ($, on) => {
+    /** A config edited mid-form is named in the pane rather than leaving it blank. */
+    const { it, pane } = await listed($, on);
+    await press($, pane, "machine:ticketed");
+    it.config = "{";
+    await press($, pane, "start");
+    expect(await shown(pane)).toMatch(/not valid JSON/);
+    expect(it.sessions).toHaveLength(0);
+  });
+
+  test("says so when the state machine picked has left the config", async ($, on) => {
+    /** The pane names the missing state machine and goes back to the list. */
+    const { it, pane } = await listed($, on);
+    await press($, pane, "machine:ticketed");
+    it.config = CONFIGURED.replace('"ticketed"', '"renamed"');
+    await press($, pane, "start");
+    expect(await shown(pane)).toMatch(/no state machine named\s+"ticketed"/);
+    expect(await pane.find({ key: "machine:renamed" })).toBeDefined();
+  });
 });
 
 describe("answering a halt from the pane", () => {
@@ -676,5 +696,46 @@ describe("answering a halt from the pane", () => {
     await $.tool.call({ tool: "mcp__harness__answer", run: storedRun(it).id, answer: "yes" });
     await settle($);
     expect(await pane.find({ key: "answer" })).toBeUndefined();
+  });
+
+  test("starts the next halt with an empty field after an answer in chat", async ($, on) => {
+    /** Text typed for one question is never offered as the answer to another. */
+    const it = await withRun($, on);
+    await report($, it, ASK);
+    const pane = await mountPane($);
+    await fill($, pane, "answer", "half an answ");
+    await $.tool.call({ tool: "mcp__harness__answer", run: storedRun(it).id, answer: "yes" });
+    await settle($);
+    await report($, it, ASK);
+    expect((await pane.find({ key: "answer" }))?.props["value"]).toBe("");
+  });
+
+  test("drops a refused answer's message once the answer is given in chat", async ($, on) => {
+    /** The next halt does not show why an earlier answer was refused. */
+    const it = await withRun($, on);
+    await report($, it, ASK);
+    const pane = await mountPane($);
+    it.config = "{";
+    await press($, pane, "send-answer");
+    expect(await shown(pane)).toMatch(/not valid JSON/);
+    it.config = CONFIGURED;
+    await $.tool.call({ tool: "mcp__harness__answer", run: storedRun(it).id, answer: "yes" });
+    await settle($);
+    await report($, it, ASK);
+    expect(await shown(pane)).not.toMatch(/not valid JSON/);
+  });
+
+  test("drops a refused start's message once /run starts a run", async ($, on) => {
+    /** A halt shows only refusals of its own. */
+    const it = world(on);
+    await openSession($);
+    await type($, "harness");
+    const pane = await mountPane($);
+    await press($, pane, "machine:ticketed");
+    await press($, pane, "start");
+    await type($, "run", "quick");
+    await report($, it, ASK);
+    expect(await shown(pane)).toContain("Keep it?");
+    expect(await shown(pane)).not.toMatch(/required input/);
   });
 });

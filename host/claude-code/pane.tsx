@@ -1,5 +1,5 @@
 import type { EngineInterface, RenderElement, RenderInput } from "claude-code";
-import type { ListResult } from "../../engine/config.ts";
+import type { ConfigProblem, ListResult, MachineSummary } from "../../engine/config.ts";
 import { messageOf } from "../../engine/message.ts";
 import type { RunSnapshot } from "../../engine/snapshot.ts";
 import { PROBLEM_COLOUR, STATION_LOOKS } from "../../ui/look.ts";
@@ -56,6 +56,19 @@ export class PaneControl {
   answer = "";
   /** Why the last start or answer was refused, or `undefined`. */
   refusal: string | undefined;
+
+  /**
+   * Forget the screen, everything typed and the last refusal. Call it when a
+   * run starts, is answered or ends, whether from the pane or the chat.
+   *
+   * @returns Nothing.
+   */
+  reset(): void {
+    this.screen = { kind: "idle" };
+    this.values = {};
+    this.answer = "";
+    this.refusal = undefined;
+  }
 }
 
 /**
@@ -117,11 +130,11 @@ interface ListedProps extends PartProps {
   readonly listed: ListResult;
 }
 
-/** Do what a button asks and draw the pane again, remembering why when it is refused. */
-async function attempt({ control, redraw }: PartProps, work: () => Promise<void>): Promise<void> {
+/** Start or answer a run and draw the pane again, remembering why when it is refused. */
+async function attempt({ control, redraw }: PartProps, work: () => Promise<unknown> | undefined): Promise<void> {
   try {
     await work();
-    control.refusal = undefined;
+    control.reset();
   } catch (error) {
     control.refusal = messageOf(error);
   }
@@ -158,10 +171,30 @@ function NewRun({ elements, control, redraw }: PartProps): RenderElement {
   );
 }
 
-/** The start form of the machine picked, or the list to pick from. */
-function Picking(props: ListedProps): RenderElement {
-  const { screen } = props.control;
-  return screen.kind === "form" ? <StartForm {...props} machine={screen.machine} /> : <MachineList {...props} />;
+/** The config's problems, the start form of the machine picked, or the list to pick from. */
+function Picking({ listed, ...part }: ListedProps): RenderElement {
+  const { screen } = part.control;
+  if (!listed.ok) return <Problems elements={part.elements} problems={listed.problems} />;
+  const picked = screen.kind === "form" ? listed.machines.find(({ name }) => name === screen.machine) : undefined;
+  return picked === undefined ? (
+    <MachineList {...part} machines={listed.machines} />
+  ) : (
+    <StartForm {...part} machine={picked} />
+  );
+}
+
+/** What is wrong with the config, one line per problem. */
+function Problems({ elements, problems }: { elements: Elements; problems: readonly ConfigProblem[] }): RenderElement {
+  const { Box, Text } = elements;
+  return (
+    <Box flexDirection="column">
+      {problems.map((problem, index) => (
+        <Text key={`${index}-${problem.message}`} color={PROBLEM_COLOUR}>
+          {problem.message}
+        </Text>
+      ))}
+    </Box>
+  );
 }
 
 /** Why the last start or answer was refused, or nothing. */
@@ -169,23 +202,18 @@ function Refusal({ elements, control }: Pick<PartProps, "elements" | "control">)
   return control.refusal === undefined ? null : <elements.Text color={PROBLEM_COLOUR}>{control.refusal}</elements.Text>;
 }
 
-/** The state machines of the config, or the problems with reading it. */
-function MachineList({ elements, control, redraw, listed }: ListedProps): RenderElement {
+/** The state machines to pick from, under why the last start was refused. */
+function MachineList({
+  elements,
+  control,
+  redraw,
+  machines,
+}: PartProps & { machines: readonly MachineSummary[] }): RenderElement {
   const { Box, Text, Button } = elements;
-  if (!listed.ok) {
-    return (
-      <Box flexDirection="column">
-        {listed.problems.map((problem, index) => (
-          <Text key={`${index}-${problem.message}`} color={PROBLEM_COLOUR}>
-            {problem.message}
-          </Text>
-        ))}
-      </Box>
-    );
-  }
   return (
     <Box flexDirection="column">
-      {machineChoices(listed.machines).map((choice) => (
+      <Refusal elements={elements} control={control} />
+      {machineChoices(machines).map((choice) => (
         <Button
           key={`machine:${choice.name}`}
           onPress={() => {
@@ -204,20 +232,14 @@ function MachineList({ elements, control, redraw, listed }: ListedProps): Render
 }
 
 /** One field per input of the picked state machine, and the start button. */
-function StartForm({ listed, machine, ...part }: ListedProps & { machine: string }): RenderElement {
+function StartForm({ machine, ...part }: PartProps & { machine: MachineSummary }): RenderElement {
   const { elements, control } = part;
   const { Box, Text, Button, Input } = elements;
-  const summary = listed.ok ? listed.machines.find((candidate) => candidate.name === machine) : undefined;
-  if (summary === undefined) return <Box />;
-  const start = (): Promise<void> =>
-    attempt(part, async () => {
-      await control.runs?.start(machine, filled(control.values));
-      control.screen = { kind: "idle" };
-    });
+  const start = (): Promise<void> => attempt(part, () => control.runs?.start(machine.name, filled(control.values)));
   return (
     <Box flexDirection="column">
-      <Text bold>{machine}</Text>
-      {formFields(summary).map((field) => (
+      <Text bold>{machine.name}</Text>
+      {formFields(machine).map((field) => (
         <Input
           key={`input:${field.name}`}
           label={field.label}
@@ -242,11 +264,7 @@ function HaltForm({ run, ...part }: PartProps & { run: RunSnapshot }): RenderEle
   const { elements, control } = part;
   const { Box, Text, Button, Input } = elements;
   const view = haltView(run);
-  const send = (): Promise<void> =>
-    attempt(part, async () => {
-      await control.runs?.answer(run.id, control.answer);
-      control.answer = "";
-    });
+  const send = (): Promise<void> => attempt(part, () => control.runs?.answer(run.id, control.answer));
   return (
     <Box flexDirection="column">
       <Text bold>{`${view.station} ${STATION_LOOKS.halt.word}`}</Text>

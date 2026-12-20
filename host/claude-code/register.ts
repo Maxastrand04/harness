@@ -49,7 +49,9 @@ export const register: Register = (on) => {
     if (runs === undefined) return { text: NOT_STARTED };
     try {
       const { machine, inputs } = parseRunCommand(e.args ?? "");
-      return { text: `Started run ${await startInPane($, runs, machine, inputs)}` };
+      const id = await startInPane($, runs, machine, inputs);
+      control.reset();
+      return { text: `Started run ${id}` };
     } catch (error) {
       return { text: messageOf(error) };
     }
@@ -58,7 +60,9 @@ export const register: Register = (on) => {
   on("tool.call", { tool: "mcp__harness__start" }, ($, e) =>
     toolResult(runs, async (started) => {
       const { machine, inputs = {} } = e as unknown as { machine: string; inputs?: Readonly<Record<string, string>> };
-      return { id: await startInPane($, started, machine, inputs) };
+      const id = await startInPane($, started, machine, inputs);
+      control.reset();
+      return { id };
     }),
   );
 
@@ -66,6 +70,7 @@ export const register: Register = (on) => {
     toolResult(runs, async (started) => {
       const { run, answer } = e as unknown as { run: string; answer: string };
       await started.answer(run, answer);
+      control.reset();
       return { ok: true };
     }),
   );
@@ -74,6 +79,7 @@ export const register: Register = (on) => {
     toolResult(runs, async (started) => {
       const { run } = e as unknown as { run: string };
       await started.end(run);
+      control.reset();
       return { ok: true };
     }),
   );
