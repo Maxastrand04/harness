@@ -57,6 +57,12 @@ describe("loading the chords", () => {
     expect((await load(undefined)).told).toEqual([]);
   });
 
+  test("toggles and focuses the pane with chords a plain terminal sends intact", async () => {
+    const { chords } = await load(undefined);
+    expect(chords["pane.toggle"]).toEqual([pressed("q", "ctrl")]);
+    expect(chords["pane.focus"]).toEqual([pressed("f", "ctrl")]);
+  });
+
   test("starts no default with ctrl+x", async () => {
     const { chords } = await load(undefined);
     const firsts = Object.values(chords).map(([first]) => first);
@@ -64,7 +70,7 @@ describe("loading the chords", () => {
   });
 
   test("uses the chord the user set", async () => {
-    expect((await load(configText({ "pane.toggle": "ctrl+q" }))).chords["pane.toggle"]).toEqual([pressed("q", "ctrl")]);
+    expect((await load(configText({ "pane.toggle": "ctrl+g" }))).chords["pane.toggle"]).toEqual([pressed("g", "ctrl")]);
   });
 
   test("uses every default when the config is not valid JSON", async () => {
@@ -77,7 +83,7 @@ describe("loading the chords", () => {
   });
 
   test("names an action it does not know", async () => {
-    expect((await load(configText({ "pane.togle": "ctrl+q" }))).told).toEqual([expect.stringMatching(/pane\.togle/)]);
+    expect((await load(configText({ "pane.togle": "ctrl+g" }))).told).toEqual([expect.stringMatching(/pane\.togle/)]);
   });
 
   test("names a chord it cannot read", async () => {
