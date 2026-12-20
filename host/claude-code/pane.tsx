@@ -88,17 +88,11 @@ export async function drawPane(
   }
   if (run?.status === "running") return progress;
 
-  const startable = control.runs !== undefined;
   const choosing = control.screen.kind !== "idle" || run === undefined;
   const listed = choosing ? await control.runs?.machines() : undefined;
-  const picking =
-    listed === undefined ? null : control.screen.kind === "form" ? (
-      <StartForm elements={elements} control={control} redraw={redraw} listed={listed} machine={control.screen.machine} />
-    ) : (
-      <MachineList elements={elements} control={control} redraw={redraw} listed={listed} />
-    );
+  const picking = listed === undefined ? null : <Picking elements={elements} control={control} redraw={redraw} listed={listed} />;
   const newRun =
-    run !== undefined && control.screen.kind === "idle" && startable ? (
+    run !== undefined && control.screen.kind === "idle" && control.runs !== undefined ? (
       <elements.Button
         key="new-run"
         label="Start a new run"
@@ -144,6 +138,17 @@ function Progress({ elements, run, now }: { elements: Elements; run: RunSnapshot
       ))}
     </Box>
   );
+}
+
+/** The start form of the machine picked, or the list to pick from. */
+function Picking(props: ListedProps): RenderElement {
+  const { screen } = props.control;
+  return screen.kind === "form" ? <StartForm {...props} machine={screen.machine} /> : <MachineList {...props} />;
+}
+
+/** Why the last start or answer was refused, or nothing. */
+function Refusal({ elements, control }: Pick<PartProps, "elements" | "control">): RenderElement | null {
+  return control.refusal === undefined ? null : <elements.Text color={REFUSAL_COLOUR}>{control.refusal}</elements.Text>;
 }
 
 /** The state machines of the config, or the problems with reading it. */
@@ -212,7 +217,7 @@ function StartForm({ elements, control, redraw, listed, machine }: ListedProps &
           }}
         />
       ))}
-      {control.refusal !== undefined ? <Text color={REFUSAL_COLOUR}>{control.refusal}</Text> : null}
+      <Refusal elements={elements} control={control} />
       <Button key="start" label="Start" onPress={() => void start()} />
     </Box>
   );
@@ -248,7 +253,7 @@ function HaltForm({ elements, run, control, redraw }: PartProps & { run: RunSnap
           void send();
         }}
       />
-      {control.refusal !== undefined ? <Text color={REFUSAL_COLOUR}>{control.refusal}</Text> : null}
+      <Refusal elements={elements} control={control} />
       <Button key="send-answer" label="Send answer" onPress={() => void send()} />
     </Box>
   );
