@@ -3,10 +3,15 @@ import type { Host } from "../host.ts";
 import { formatChord, resolveKeybindings } from "../keybindings.ts";
 import type { Action, Chord, KeyPress, ResolvedKeybindings } from "../keybindings.ts";
 
-/** Claude Code's default chord for every action (ADR-0032). Change one here to change it everywhere. */
+/**
+ * Claude Code's default chord for every action (ADR-0032). Change one here to
+ * change it everywhere. The prompt's chords hold ctrl and not alt, since macOS
+ * Terminal types a symbol for Option with a letter unless the user changes a
+ * setting.
+ */
 export const DEFAULT_CHORDS: Readonly<Record<Action, string>> = {
-  "pane.toggle": "alt+h",
-  "pane.focus": "alt+j",
+  "pane.toggle": "ctrl+q",
+  "pane.focus": "ctrl+f",
   "pane.newRun": "n",
   "pane.back": "b",
   "pane.start": "s",
