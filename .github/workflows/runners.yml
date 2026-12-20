@@ -1,0 +1,22 @@
+name: Runners
+
+# Never on pull requests (PCR-0003). It needs no credentials, since a local server plays the model.
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  claude:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+      - run: npm install --global @anthropic-ai/claude-code@latest
+      - run: npm run check:runners
