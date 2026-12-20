@@ -56,6 +56,8 @@ export class PaneControl {
   answer = "";
   /** Why the last start or answer was refused, or `undefined`. */
   refusal: string | undefined;
+  /** Whether a start or answer request from the pane is currently in flight. */
+  busy = false;
 
   /**
    * Forget the screen, everything typed and the last refusal. Call it when a
@@ -132,11 +134,15 @@ interface ListedProps extends PartProps {
 
 /** Start or answer a run and draw the pane again, remembering why when it is refused. */
 async function attempt({ control, redraw }: PartProps, work: () => Promise<unknown> | undefined): Promise<void> {
+  if (control.busy) return;
+  control.busy = true;
   try {
     await work();
     control.reset();
   } catch (error) {
     control.refusal = messageOf(error);
+  } finally {
+    control.busy = false;
   }
   redraw();
 }
@@ -233,7 +239,7 @@ function MachineList({
 
 /** One field per input of the picked state machine, and the start button. */
 function StartForm({ machine, ...part }: PartProps & { machine: MachineSummary }): RenderElement {
-  const { elements, control } = part;
+  const { elements, control, redraw } = part;
   const { Box, Text, Button, Input } = elements;
   const start = (): Promise<void> => attempt(part, () => control.runs?.start(machine.name, filled(control.values)));
   return (
@@ -254,7 +260,19 @@ function StartForm({ machine, ...part }: PartProps & { machine: MachineSummary }
         />
       ))}
       <Refusal elements={elements} control={control} />
-      <Button key="start" label={PANE_LABELS.start} onPress={() => void start()} />
+      <Box gap={1}>
+        <Button key="start" label={PANE_LABELS.start} onPress={() => void start()} />
+        <Button
+          key="back"
+          label={PANE_LABELS.back}
+          onPress={() => {
+            control.screen = { kind: "list" };
+            control.values = {};
+            control.refusal = undefined;
+            redraw();
+          }}
+        />
+      </Box>
     </Box>
   );
 }

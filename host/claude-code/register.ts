@@ -49,8 +49,7 @@ export const register: Register = (on) => {
     if (runs === undefined) return { text: NOT_STARTED };
     try {
       const { machine, inputs } = parseRunCommand(e.args ?? "");
-      const id = await startInPane($, runs, machine, inputs);
-      control.reset();
+      const id = await startInPane($, runs, machine, inputs, control);
       return { text: `Started run ${id}` };
     } catch (error) {
       return { text: messageOf(error) };
@@ -60,8 +59,7 @@ export const register: Register = (on) => {
   on("tool.call", { tool: "mcp__harness__start" }, ($, e) =>
     toolResult(runs, async (started) => {
       const { machine, inputs = {} } = e as unknown as { machine: string; inputs?: Readonly<Record<string, string>> };
-      const id = await startInPane($, started, machine, inputs);
-      control.reset();
+      const id = await startInPane($, started, machine, inputs, control);
       return { id };
     }),
   );
@@ -85,14 +83,16 @@ export const register: Register = (on) => {
   );
 };
 
-/** Start a run and open the pane on it. A refused start opens nothing. */
+/** Start a run, clear pane state and open the pane on it. A refused start opens nothing. */
 async function startInPane(
   $: EngineInterface,
   runs: Runs,
   machine: string,
   inputs: Readonly<Record<string, string>>,
+  control: PaneControl,
 ): Promise<string> {
   const id = await runs.start(machine, inputs);
+  control.reset();
   await openPane($);
   return id;
 }

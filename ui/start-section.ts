@@ -4,6 +4,7 @@ import type { RunSnapshot } from "../engine/snapshot.ts";
 /** What the pane's buttons and its answer field are called. */
 export const PANE_LABELS = {
   newRun: "Start a new run",
+  back: "Back",
   start: "Start",
   answer: "Answer",
   sendAnswer: "Send answer",

@@ -177,7 +177,12 @@ export type ListResult =
  * @returns Every state machine, or the problems found reading the file.
  */
 export async function listMachines(host: Host): Promise<ListResult> {
-  const path = await globalConfigPath(host);
+  let path: string;
+  try {
+    path = await globalConfigPath(host);
+  } catch (error) {
+    return { ok: false, problems: [wholeFileProblem("missing-file", "", messageOf(error))] };
+  }
   const file = await readJson(host, path, "required");
   const problems = [...file.problems, ...schemaProblems(path, file.value, checkGlobal)];
   if (problems.length > 0) return { ok: false, problems };

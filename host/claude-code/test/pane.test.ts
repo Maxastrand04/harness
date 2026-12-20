@@ -96,7 +96,7 @@ function runWith(stations: Record<string, StationState>, changes: Partial<RunSna
   };
 }
 
-function world(on: On): World {
+function world(on: On, env: Record<string, string> = { HOME: "/home/user" }): World {
   const it: World = {
     clock: mock.clock(on, { now: ENTERED }),
     opened: [],
@@ -105,7 +105,7 @@ function world(on: On): World {
     refusesPanes: false,
     config: CONFIGURED,
   };
-  mock.env(on, { HOME: "/home/user" });
+  mock.env(on, env);
 
   on("tool.call", { tool: PING }, () => ({ result: {} }));
   on("session.start", (_, e) => ({ cwd: e.cwd }));
@@ -552,6 +552,14 @@ describe("listing the state machines", () => {
     expect(await shown(pane)).toMatch(/not valid JSON/);
     expect(await pane.find({ key: "machine:full" })).toBeUndefined();
   });
+
+  test("shows a problem when HOME and HARNESS_CONFIG are unset", async ($, on) => {
+    /** Missing environment variables show a problem instead of crashing the pane. */
+    world(on, {});
+    await openSession($);
+    await type($, "harness");
+    expect(await shown(await mountPane($))).toMatch(/HOME/);
+  });
 });
 
 describe("starting a run from the pane", () => {
@@ -650,6 +658,28 @@ describe("starting a run from the pane", () => {
     await press($, pane, "start");
     expect(await shown(pane)).toMatch(/no state machine named\s+"ticketed"/);
     expect(await pane.find({ key: "machine:renamed" })).toBeDefined();
+  });
+
+  test("returns to the list when the user presses Back", async ($, on) => {
+    /** A user who picked the wrong state machine can go back without starting it. */
+    const { pane } = await listed($, on);
+    await press($, pane, "machine:ticketed");
+    await fill($, pane, "input:ticket", "7");
+    await press($, pane, "back");
+    expect(await pane.find({ key: "machine:full" })).toBeDefined();
+    await press($, pane, "machine:ticketed");
+    expect((await pane.find({ key: "input:ticket" }))?.props["value"]).toBe("");
+  });
+
+  test("ignores a second Start press while the first start is in flight", async ($, on) => {
+    /** Double-clicking Start does not store a stale refusal for a later halt. */
+    const { it, pane } = await listed($, on);
+    await press($, pane, "machine:quick");
+    await Promise.all([pane.press({ key: "start" }), pane.press({ key: "start" })]);
+    await settle($);
+    await report($, it, ASK);
+    expect(await shown(pane)).toContain("Keep it?");
+    expect(await shown(pane)).not.toMatch(/already in progress/i);
   });
 });
 
