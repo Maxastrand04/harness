@@ -16,14 +16,26 @@ export const PANE_ID = "harness";
  */
 export async function openPane($: EngineInterface): Promise<void> {
   try {
-    await $.ui.open({ id: PANE_ID, title: "Harness", placement: "dock" });
+    await $.ui.open({ id: PANE_ID, title: "Harness", placement: "widget" });
   } catch {}
 }
 
 /**
+ * Have the pane drawn again every second while a station runs, so its timer
+ * counts up. Call it once, when the session starts.
+ *
+ * @param $ The session's mod interface.
+ * @returns Nothing. The ticking lasts as long as the session.
+ */
+export function keepTimerTicking($: EngineInterface): void {
+  $.clock.every(1_000, async () => {
+    if (hasRunningStation(await currentRun($))) $.ui.invalidate("ui.render");
+  });
+}
+
+/**
  * Draw the pane's sections, the folder's latest run being the only one so far.
- * Claude Code calls it whenever the pane needs drawing. While a station runs,
- * it has the pane drawn again every second.
+ * Claude Code calls it whenever the pane needs drawing.
  *
  * @param $ The drawing hook's mod interface.
  * @param e What Claude Code asks to have drawn, and on which surface.
@@ -33,7 +45,6 @@ export async function drawPane($: EngineInterface, e: RenderInput<"Pane">): Prom
   const { Box, Text } = await $.ui.resolve(e);
   const run = await currentRun($);
   const section = runSection(run, await $.clock.now());
-  if (hasRunningStation(run)) await redrawAfterOneSecond($);
   return (
     <Box flexDirection="column">
       <Box gap={1}>
@@ -49,12 +60,6 @@ export async function drawPane($: EngineInterface, e: RenderInput<"Pane">): Prom
 
 function hasRunningStation(run: RunSnapshot | undefined): boolean {
   return run !== undefined && Object.values(run.stations).includes("running");
-}
-
-async function redrawAfterOneSecond($: EngineInterface): Promise<void> {
-  await $.clock.after(1_000, async () => {
-    await $.ui.invalidate("ui.render");
-  });
 }
 
 /** The elements Claude Code gives a drawing hook to build with. */

@@ -229,7 +229,7 @@ function mountPane($: Engine) {
       title: "Harness",
       isFocused: false,
       bodyColumns: 60,
-      placement: "dock",
+      placement: "widget",
       scroll: { offset: 0, bodyRows: 20 },
       view: {},
     },

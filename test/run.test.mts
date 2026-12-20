@@ -2326,4 +2326,33 @@ describe("recording when a station started", () => {
     await answerToStop(id, "Yes", host, runners);
     assert.equal(stored(host, id).enteredAt, 9_000);
   });
+
+  test("does not save the next station when end lands during host.now()", async () => {
+    const host = new FakeHost();
+    let calls = 0;
+    let releaseNow!: (time: number) => void;
+    const pausedInNow = new Promise<void>((resolve) => {
+      host.now = () => {
+        calls += 1;
+        if (calls === 1) return Promise.resolve(1_000);
+        resolve();
+        return new Promise<number>((done) => {
+          releaseNow = done;
+        });
+      };
+    });
+    const { runners } = fakeRunners({ fake: [pass(), pass()] });
+    const engine = new Engine(host);
+    const { id, finished } = await engine.start({
+      machine: machine(TWO_STATIONS),
+      inputs: {},
+      runners,
+      versionControls: {},
+    });
+    await pausedInNow;
+    const ending = engine.end(id);
+    releaseNow(2_000);
+    await Promise.all([ending, finished]);
+    assert.deepEqual(stored(host, id).stations, { plan: "stopped", build: "pending" });
+  });
 });
