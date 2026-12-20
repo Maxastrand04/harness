@@ -153,6 +153,45 @@ export async function loadConfig(options: LoadConfigOptions): Promise<LoadResult
   };
 }
 
+/** One state machine of the global config, as a host lists it before a run starts. */
+export interface MachineSummary {
+  /** The machine's name, a key in the global config's `stateMachines`. */
+  readonly name: string;
+  /** The names of its stations, in the order the config writes them. */
+  readonly stations: readonly string[];
+  /** Every input it declares, keyed by name. */
+  readonly inputs: Readonly<Record<string, InputDeclaration>>;
+}
+
+/** The lister's answer: every state machine the config holds, or the problems that keep it from being read. */
+export type ListResult =
+  | { readonly ok: true; readonly machines: readonly MachineSummary[] }
+  | { readonly ok: false; readonly problems: readonly ConfigProblem[] };
+
+/**
+ * Read the global config and list its state machines. Call it to show what a
+ * run can start. It checks the file against the schema only, so a machine it
+ * lists can still be refused by `loadConfig`, which checks the names it uses.
+ *
+ * @param host The host the global config is read through.
+ * @returns Every state machine, or the problems found reading the file.
+ */
+export async function listMachines(host: Host): Promise<ListResult> {
+  const path = await globalConfigPath(host);
+  const file = await readJson(host, path, "required");
+  const problems = [...file.problems, ...schemaProblems(path, file.value, checkGlobal)];
+  if (problems.length > 0) return { ok: false, problems };
+  const { stateMachines } = file.value as GlobalConfig;
+  return {
+    ok: true,
+    machines: Object.entries(stateMachines).map(([name, source]) => ({
+      name,
+      stations: Object.keys(source.stations),
+      inputs: { ...source.inputs },
+    })),
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Finding and reading the files
 // ---------------------------------------------------------------------------

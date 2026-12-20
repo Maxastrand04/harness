@@ -1,0 +1,69 @@
+import type { MachineSummary } from "../engine/config.ts";
+import type { RunSnapshot } from "../engine/snapshot.ts";
+
+/** One state machine the user can pick, as the pane lists it (ADR-0030). */
+export interface MachineChoice {
+  /** The machine's name, which picking it hands back. */
+  readonly name: string;
+  /** The stations in order, such as `build > review`. */
+  readonly route: string;
+  /** The inputs it declares, such as `inputs ticket, note`. Empty when it declares none. */
+  readonly inputs: string;
+}
+
+/** One field of the start form. */
+export interface FormField {
+  /** The input's name. */
+  readonly name: string;
+  /** What the field is called, marking a required input. */
+  readonly label: string;
+}
+
+/** What the pane shows of a halted run. */
+export interface HaltView {
+  /** The station that halted. */
+  readonly station: string;
+  /** What it asks. */
+  readonly question: string;
+}
+
+/**
+ * Say how the pane lists the state machines to start. Call it at every drawing
+ * of the list.
+ *
+ * @param machines The config's state machines.
+ * @returns One choice per machine, in config order.
+ */
+export function machineChoices(machines: readonly MachineSummary[]): readonly MachineChoice[] {
+  return machines.map(({ name, stations, inputs }) => {
+    const declared = Object.keys(inputs);
+    return {
+      name,
+      route: stations.join(" > "),
+      inputs: declared.length === 0 ? "" : `inputs ${declared.join(", ")}`,
+    };
+  });
+}
+
+/**
+ * Say which fields the start form shows for a state machine.
+ *
+ * @param machine The state machine the user picked.
+ * @returns One field per declared input, in declaration order.
+ */
+export function formFields(machine: MachineSummary): readonly FormField[] {
+  return Object.entries(machine.inputs).map(([name, { required }]) => ({
+    name,
+    label: required ? `${name} (required)` : name,
+  }));
+}
+
+/**
+ * Say what the pane shows of a halted run.
+ *
+ * @param run A run whose status is `halted`.
+ * @returns The halted station and its question.
+ */
+export function haltView(run: RunSnapshot): HaltView {
+  return { station: run.current, question: run.question ?? "No question was provided." };
+}

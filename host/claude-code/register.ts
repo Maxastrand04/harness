@@ -2,7 +2,7 @@ import type { EngineInterface, Register } from "claude-code";
 import { messageOf } from "../../engine/message.ts";
 import { claudeCodeHost, restoreRun } from "./host.ts";
 import { tellMainAgent } from "./message.ts";
-import { drawPane, keepTimerTicking, openPane } from "./pane.tsx";
+import { PaneControl, drawPane, keepTimerTicking, openPane } from "./pane.tsx";
 import { parseRunCommand } from "./run-command.ts";
 import { Runs } from "./runs.ts";
 import { ANSWER_TOOL, END_TOOL, PANE_COMMAND, RUN_COMMAND, START_TOOL } from "./tools.ts";
@@ -13,18 +13,21 @@ const NOT_STARTED = "Harness session has not started";
  * Load the harness into a Claude Code session. Claude Code calls it when the
  * mod loads. Once the session starts, it restores the folder's stored run and
  * registers the `/run` and `/harness` commands and the start, answer and end
- * tools. It draws the pane, which a new run or `/harness` opens.
+ * tools. It draws the pane, which a new run or `/harness` opens, and which
+ * starts runs and answers halts through the same `Runs` as the commands.
  *
  * @param on Adds a hook to the session.
  * @returns Nothing.
  */
 export const register: Register = (on) => {
   let runs: Runs | undefined;
+  const control = new PaneControl();
 
   on("session.start", async ($, e, next) => {
     const result = await next(e);
     const projectFolder = result.cwd;
     runs = new Runs(claudeCodeHost($, projectFolder), projectFolder, (text) => tellMainAgent($, text));
+    control.runs = runs;
     await restoreRun($, projectFolder);
     keepTimerTicking($);
 
@@ -36,7 +39,7 @@ export const register: Register = (on) => {
     return result;
   });
 
-  on("ui.render", { component: "Pane" }, ($, e) => drawPane($, e));
+  on("ui.render", { component: "Pane" }, ($, e) => drawPane($, e, control));
 
   on("command.run", { command: PANE_COMMAND.name }, async ($) => {
     await openPane($);

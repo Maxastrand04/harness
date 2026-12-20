@@ -638,10 +638,11 @@ describe("answering a halt from the pane", () => {
     /** The user sees what the run needs without reading the chat. */
     const it = await withRun($, on);
     await report($, it, ASK);
-    const text = await shown(await mountPane($));
+    const pane = await mountPane($);
+    const text = await shown(pane);
     expect(text).toContain("Keep it?");
     expect(text).toMatch(/build/);
-    expect(await (await mountPane($)).find({ key: "answer" })).toBeDefined();
+    expect(await pane.find({ key: "answer" })).toBeDefined();
   });
 
   test("continues the run with the answer typed", async ($, on) => {
