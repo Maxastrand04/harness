@@ -5,8 +5,8 @@ import { MissingFileError } from "../host/host.ts";
 import type { Host, HostProcess } from "../host/host.ts";
 import type { RunSnapshot } from "../engine/snapshot.ts";
 import type { Runner, RunnerTable, StationReport } from "../runner/runner.ts";
-import { loadConfig } from "../engine/config.ts";
-import type { ConfigProblem, LoadResult, LoadedConfig } from "../engine/config.ts";
+import { loadConfig, readKeybindings } from "../engine/config.ts";
+import type { ConfigProblem, KeybindingsResult, LoadResult, LoadedConfig } from "../engine/config.ts";
 import { RESUME } from "../engine/machine.ts";
 import type { VersionControlFactory, VersionControlTable } from "../vc/vc.ts";
 
@@ -833,5 +833,68 @@ describe("a state machine's input names", () => {
   test("reports a clash in a machine the run does not use", async () => {
     const result = await load({ global: configWithInputs(["ticket"], ["test-command", "test_command"]) });
     assert.deepEqual(kinds(result), ["input-name-clash"]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Reading the keybindings section on its own
+// ---------------------------------------------------------------------------
+
+function keybindingsFrom(result: KeybindingsResult): Readonly<Record<string, string>> {
+  assert.ok(result.ok, `expected keybindings, got ${JSON.stringify(result.ok ? [] : result.problems)}`);
+  return result.keybindings;
+}
+
+function keybindingProblems(result: KeybindingsResult): readonly ConfigProblem[] {
+  assert.ok(!result.ok, "expected problems, got keybindings");
+  return result.problems;
+}
+
+describe("reading the keybindings section", () => {
+  test("gives action names and chords as the user wrote them", async () => {
+    const host = new FakeHost();
+    host.files.set(DEFAULT_PATH, JSON.stringify({ ...globalConfig(), keybindings: { "pane.toggle": "Ctrl+H", nonsense: "?" } }));
+    assert.deepEqual(keybindingsFrom(await readKeybindings(host)), { "pane.toggle": "Ctrl+H", nonsense: "?" });
+  });
+
+  test("gives none when the config sets none", async () => {
+    const host = new FakeHost();
+    host.files.set(DEFAULT_PATH, JSON.stringify(globalConfig()));
+    assert.deepEqual(keybindingsFrom(await readKeybindings(host)), {});
+  });
+
+  test("gives none when there is no global config", async () => {
+    assert.deepEqual(keybindingsFrom(await readKeybindings(new FakeHost())), {});
+  });
+
+  test("reads the file HARNESS_CONFIG names", async () => {
+    const host = new FakeHost();
+    host.files.set(CUSTOM_PATH, JSON.stringify({ ...globalConfig(), keybindings: { "pane.start": "g" } }));
+    host.env.set("HARNESS_CONFIG", CUSTOM_PATH);
+    assert.deepEqual(keybindingsFrom(await readKeybindings(host)), { "pane.start": "g" });
+  });
+
+  test("reports a config that is not JSON", async () => {
+    const host = new FakeHost();
+    host.files.set(DEFAULT_PATH, "{ not json");
+    assert.deepEqual(keybindingProblems(await readKeybindings(host)).map(({ kind }) => kind), ["invalid-json"]);
+  });
+
+  test("reports a chord that is not text", async () => {
+    const host = new FakeHost();
+    host.files.set(DEFAULT_PATH, JSON.stringify({ ...globalConfig(), keybindings: { "pane.toggle": 7 } }));
+    assert.deepEqual(keybindingProblems(await readKeybindings(host)).map(({ pointer }) => pointer), ["/keybindings/pane.toggle"]);
+  });
+
+  test("reports a file that cannot be read", async () => {
+    const host = new FakeHost();
+    host.readErrors.set(DEFAULT_PATH, new Error("EACCES"));
+    assert.deepEqual(keybindingProblems(await readKeybindings(host)).map(({ kind }) => kind), ["unreadable-file"]);
+  });
+
+  test("reports a missing file when the home folder cannot be found", async () => {
+    const host = new FakeHost();
+    host.homeFolder = async () => Promise.reject(new Error("HOME is not set"));
+    assert.deepEqual(keybindingProblems(await readKeybindings(host)).map(({ kind }) => kind), ["missing-file"]);
   });
 });
