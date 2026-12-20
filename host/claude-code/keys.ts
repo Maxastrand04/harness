@@ -1,7 +1,7 @@
-import type { EngineInterface, UiKeyInput, UiKeyResult } from "claude-code";
+import type { EngineInterface, UiFocusInput, UiFocusResult, UiKeyInput, UiKeyResult } from "claude-code";
 import { formatChord } from "../keybindings.ts";
 import type { Chord } from "../keybindings.ts";
-import { focusPane, togglePane } from "./pane.tsx";
+import { PANE_ID, focusPane, togglePane } from "./pane.tsx";
 import type { PaneControl } from "./pane.tsx";
 
 /**
@@ -39,9 +39,29 @@ export async function handleKey(
   if (e.key === "up") return next({ ...e, action: "abovePrompt:previous" });
   const button = e.key === "escape" ? buttonAfterField(control.focused) : undefined;
   if (button === undefined) return next(e);
-  await $.ui.focus({ key: button });
+  const { deny } = await $.ui.focus({ requestId: PANE_ID, key: button });
+  if (deny !== undefined) return next(e);
   control.focused = button;
   return {};
+}
+
+/**
+ * Follow which of the pane's controls has focus, so `handleKey` knows when the
+ * user is in a text field. Call it whenever focus is about to move in the pane.
+ *
+ * @param e Where focus moves to.
+ * @param next Lets Claude Code move focus.
+ * @param control What the pane remembers, updated once focus has moved.
+ * @returns Claude Code's own result, with the reason when focus stayed where it was.
+ */
+export async function handleFocus(
+  e: UiFocusInput,
+  next: (e: UiFocusInput) => Promise<UiFocusResult>,
+  control: PaneControl,
+): Promise<UiFocusResult> {
+  const result = await next(e);
+  if (result.deny === undefined) control.focused = e.element;
+  return result;
 }
 
 function matchesChord(e: UiKeyInput, chord: Chord): boolean {

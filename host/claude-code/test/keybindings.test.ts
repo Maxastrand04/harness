@@ -115,6 +115,8 @@ describe("chords Claude Code can't give a mod", () => {
     ["pane.toggle", "ctrl+x enter", "only a sequence ending in a letter is reported"],
     ["pane.toggle", "h", "the user could not type an h"],
     ["pane.focus", "shift+h", "the user could not type a capital H"],
+    ["pane.toggle", "space", "the user could not type a space"],
+    ["pane.focus", "backspace", "the user could not delete what they typed"],
     ["pane.start", "ctrl+s", "a pane button takes no modifier"],
     ["pane.start", "g s", "a pane button takes no sequence"],
     ["pane.start", "space", "a pane button takes no named key"],

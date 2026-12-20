@@ -1,7 +1,7 @@
 import { describe, expect, test } from "claude-code/testing";
-import type { EngineInterface, UiKeyInput } from "claude-code";
+import type { EngineInterface, UiFocusInput, UiFocusResult, UiKeyInput } from "claude-code";
 import type { Chord, KeyPress } from "../../keybindings.ts";
-import { handleKey } from "../keys.ts";
+import { handleFocus, handleKey } from "../keys.ts";
 import { PANE_ID, PaneControl } from "../pane.tsx";
 
 /** One key press, with no modifier held unless it is named. */
@@ -21,6 +21,8 @@ class FakeClaude {
   draft = "";
   readonly toasts: string[] = [];
   readonly focusedControls: string[] = [];
+  /** When false, the pane has no control to give focus to. */
+  drawsControls = true;
 
   readonly $ = {
     ui: {
@@ -34,7 +36,9 @@ class FakeClaude {
       },
       panes: async () =>
         this.pane === undefined ? [] : [{ id: PANE_ID, title: "Harness", isShown: this.pane.isPlaced, ...this.pane }],
-      focus: async ({ key }: { key: string }) => {
+      focus: async ({ requestId, key }: { requestId: string; key: string }) => {
+        if (requestId !== PANE_ID) return { deny: `no pane ${requestId}` };
+        if (!this.drawsControls) return { deny: `${key} is not drawn` };
         this.focusedControls.push(key);
         return {};
       },
@@ -219,5 +223,54 @@ describe("moving in the pane", () => {
     await keys.pane({ key: "escape" });
     await keys.pane({ key: "escape" });
     expect(keys.passed).toHaveLength(1);
+  });
+});
+
+describe("leaving a text field that is gone", () => {
+  test("escape is passed on", async () => {
+    const keys = keyboard();
+    keys.control.focused = "answer";
+    keys.claude.drawsControls = false;
+    await keys.pane({ key: "escape" });
+    expect(keys.passed).toHaveLength(1);
+  });
+
+  test("a reset pane has no focused control", () => {
+    const control = new PaneControl();
+    control.focused = "answer";
+    control.reset();
+    expect(control.focused).toBeUndefined();
+  });
+});
+
+describe("following focus in the pane", () => {
+  /** Move focus to a control, or to one of Claude Code's own when none is given. */
+  async function moveTo(control: PaneControl, element: string | undefined, result: UiFocusResult = {}) {
+    const e = { component: "Pane", requestId: PANE_ID, element, origin: { kind: "person" } } as UiFocusInput;
+    return handleFocus(e, async () => result, control);
+  }
+
+  test("remembers the control that got focus", async () => {
+    const control = new PaneControl();
+    await moveTo(control, "answer");
+    expect(control.focused).toBe("answer");
+  });
+
+  test("forgets it when focus moves to one of Claude Code's own controls", async () => {
+    const control = new PaneControl();
+    control.focused = "answer";
+    await moveTo(control, undefined);
+    expect(control.focused).toBeUndefined();
+  });
+
+  test("keeps the earlier control when the move is refused", async () => {
+    const control = new PaneControl();
+    control.focused = "answer";
+    await moveTo(control, "send-answer", { deny: "another move came first" });
+    expect(control.focused).toBe("answer");
+  });
+
+  test("lets Claude Code move focus", async () => {
+    expect(await moveTo(new PaneControl(), "answer", { deny: "no" })).toEqual({ deny: "no" });
   });
 });

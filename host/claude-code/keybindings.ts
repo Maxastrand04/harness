@@ -58,8 +58,7 @@ function promptReason(chord: Chord): string | undefined {
   if (chord.length > 1) {
     return isPlainCharacter(last) && /[a-z]/.test(last.key) ? undefined : "a sequence must end in a letter";
   }
-  const isTyped = !first.ctrl && !first.alt && first.key.length === 1;
-  return isTyped ? "it would block typing" : undefined;
+  return first.ctrl || first.alt ? undefined : "without ctrl or alt it would block typing";
 }
 
 function inPaneReason(chord: Chord): string | undefined {

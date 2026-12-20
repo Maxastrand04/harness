@@ -109,7 +109,7 @@ export class PaneControl {
   busy = false;
 
   /**
-   * Forget the screen, everything typed and the last refusal. Call it when a
+   * Forget the screen, everything typed, the last refusal and the focused control. Call it when a
    * run starts, is answered or ends, whether from the pane or the chat.
    *
    * @returns Nothing.
@@ -119,6 +119,7 @@ export class PaneControl {
     this.values = {};
     this.answer = "";
     this.refusal = undefined;
+    this.focused = undefined;
   }
 }
 
@@ -218,13 +219,6 @@ function hotkeyOf(control: PaneControl, action: Action): string | undefined {
   return chord?.length === 1 ? chord[0].key : undefined;
 }
 
-/** What a control does when it gets focus: the pane remembers its key. */
-function rememberFocus(control: PaneControl, key: string): () => void {
-  return () => {
-    control.focused = key;
-  };
-}
-
 /** The button that leads from an ended run to the list of state machines. */
 function NewRun({ elements, control, redraw }: PartProps): RenderElement {
   return (
@@ -233,7 +227,6 @@ function NewRun({ elements, control, redraw }: PartProps): RenderElement {
       label={PANE_LABELS.newRun}
       hotkey={hotkeyOf(control, "pane.newRun")}
       autoFocus
-      onFocus={rememberFocus(control, "new-run")}
       onPress={() => {
         control.screen = { kind: "list" };
         redraw();
@@ -288,7 +281,6 @@ function MachineList({
         <Button
           key={`machine:${choice.name}`}
           autoFocus={index === 0 ? true : undefined}
-          onFocus={rememberFocus(control, `machine:${choice.name}`)}
           onPress={() => {
             control.screen = { kind: "form", machine: choice.name };
             control.values = {};
@@ -319,7 +311,6 @@ function StartForm({ machine, ...part }: PartProps & { machine: MachineSummary }
           label={field.label}
           autoFocus={index === 0 ? true : undefined}
           value={control.values[field.name] ?? ""}
-          onFocus={rememberFocus(control, `input:${field.name}`)}
           onInput={(value) => {
             control.values[field.name] = value;
           }}
@@ -336,14 +327,12 @@ function StartForm({ machine, ...part }: PartProps & { machine: MachineSummary }
           label={PANE_LABELS.start}
           hotkey={hotkeyOf(control, "pane.start")}
           autoFocus={fields.length === 0 ? true : undefined}
-          onFocus={rememberFocus(control, "start")}
           onPress={() => void start()}
         />
         <Button
           key="back"
           label={PANE_LABELS.back}
           hotkey={hotkeyOf(control, "pane.back")}
-          onFocus={rememberFocus(control, "back")}
           onPress={() => {
             control.screen = { kind: "list" };
             control.values = {};
@@ -371,7 +360,6 @@ function HaltForm({ run, ...part }: PartProps & { run: RunSnapshot }): RenderEle
         label={PANE_LABELS.answer}
         autoFocus
         value={control.answer}
-        onFocus={rememberFocus(control, "answer")}
         onInput={(value) => {
           control.answer = value;
         }}
@@ -385,7 +373,6 @@ function HaltForm({ run, ...part }: PartProps & { run: RunSnapshot }): RenderEle
         key="send-answer"
         label={PANE_LABELS.sendAnswer}
         hotkey={hotkeyOf(control, "pane.sendAnswer")}
-        onFocus={rememberFocus(control, "send-answer")}
         onPress={() => void send()}
       />
     </Box>
