@@ -1,6 +1,14 @@
 import type { MachineSummary } from "../engine/config.ts";
 import type { RunSnapshot } from "../engine/snapshot.ts";
 
+/** What the pane's buttons and its answer field are called. */
+export const PANE_LABELS = {
+  newRun: "Start a new run",
+  start: "Start",
+  answer: "Answer",
+  sendAnswer: "Send answer",
+} as const;
+
 /** One state machine the user can pick, as the pane lists it (ADR-0030). */
 export interface MachineChoice {
   /** The machine's name, which picking it hands back. */

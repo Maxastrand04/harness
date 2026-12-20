@@ -18,6 +18,9 @@ const GREEN: Hex = "#22c55e";
 const RED: Hex = "#ef4444";
 const YELLOW: Hex = "#eab308";
 
+/** The colour of a config problem or a refused start or answer. */
+export const PROBLEM_COLOUR: Hex = RED;
+
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 /** How the pane shows a station, for each state it can be in. */

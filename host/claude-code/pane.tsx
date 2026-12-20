@@ -2,9 +2,10 @@ import type { EngineInterface, RenderElement, RenderInput } from "claude-code";
 import type { ListResult } from "../../engine/config.ts";
 import { messageOf } from "../../engine/message.ts";
 import type { RunSnapshot } from "../../engine/snapshot.ts";
+import { PROBLEM_COLOUR, STATION_LOOKS } from "../../ui/look.ts";
 import { runSection } from "../../ui/run-section.ts";
 import type { Row } from "../../ui/section.ts";
-import { formFields, haltView, machineChoices } from "../../ui/start-section.ts";
+import { PANE_LABELS, formFields, haltView, machineChoices } from "../../ui/start-section.ts";
 import type { Runs } from "./runs.ts";
 import { currentRun } from "./state.ts";
 
@@ -75,38 +76,32 @@ export async function drawPane(
   const elements = await $.ui.resolve(e);
   const { Box } = elements;
   const run = await currentRun($);
-  const redraw = (): void => void $.ui.invalidate("ui.render");
+  const part: PartProps = { elements, control, redraw: () => void $.ui.invalidate("ui.render") };
   const progress = <Progress elements={elements} run={run} now={await $.clock.now()} />;
 
+  if (run?.status === "running") return progress;
   if (run?.status === "halted") {
     return (
       <Box flexDirection="column">
         {progress}
-        <HaltForm elements={elements} run={run} control={control} redraw={redraw} />
+        <HaltForm {...part} run={run} />
       </Box>
     );
   }
-  if (run?.status === "running") return progress;
+  if (run !== undefined && control.screen.kind === "idle") {
+    return (
+      <Box flexDirection="column">
+        {progress}
+        {control.runs === undefined ? null : <NewRun {...part} />}
+      </Box>
+    );
+  }
 
-  const choosing = control.screen.kind !== "idle" || run === undefined;
-  const listed = choosing ? await control.runs?.machines() : undefined;
-  const picking = listed === undefined ? null : <Picking elements={elements} control={control} redraw={redraw} listed={listed} />;
-  const newRun =
-    run !== undefined && control.screen.kind === "idle" && control.runs !== undefined ? (
-      <elements.Button
-        key="new-run"
-        label="Start a new run"
-        onPress={() => {
-          control.screen = { kind: "list" };
-          redraw();
-        }}
-      />
-    ) : null;
+  const listed = await control.runs?.machines();
   return (
     <Box flexDirection="column">
-      {control.screen.kind === "idle" || run === undefined ? progress : null}
-      {newRun}
-      {picking}
+      {run === undefined ? progress : null}
+      {listed === undefined ? null : <Picking {...part} listed={listed} />}
     </Box>
   );
 }
@@ -122,7 +117,16 @@ interface ListedProps extends PartProps {
   readonly listed: ListResult;
 }
 
-const REFUSAL_COLOUR = "#ef4444";
+/** Do what a button asks and draw the pane again, remembering why when it is refused. */
+async function attempt({ control, redraw }: PartProps, work: () => Promise<void>): Promise<void> {
+  try {
+    await work();
+    control.refusal = undefined;
+  } catch (error) {
+    control.refusal = messageOf(error);
+  }
+  redraw();
+}
 
 function Progress({ elements, run, now }: { elements: Elements; run: RunSnapshot | undefined; now: number }): RenderElement {
   const { Box, Text } = elements;
@@ -140,6 +144,20 @@ function Progress({ elements, run, now }: { elements: Elements; run: RunSnapshot
   );
 }
 
+/** The button that leads from an ended run to the list of state machines. */
+function NewRun({ elements, control, redraw }: PartProps): RenderElement {
+  return (
+    <elements.Button
+      key="new-run"
+      label={PANE_LABELS.newRun}
+      onPress={() => {
+        control.screen = { kind: "list" };
+        redraw();
+      }}
+    />
+  );
+}
+
 /** The start form of the machine picked, or the list to pick from. */
 function Picking(props: ListedProps): RenderElement {
   const { screen } = props.control;
@@ -148,7 +166,7 @@ function Picking(props: ListedProps): RenderElement {
 
 /** Why the last start or answer was refused, or nothing. */
 function Refusal({ elements, control }: Pick<PartProps, "elements" | "control">): RenderElement | null {
-  return control.refusal === undefined ? null : <elements.Text color={REFUSAL_COLOUR}>{control.refusal}</elements.Text>;
+  return control.refusal === undefined ? null : <elements.Text color={PROBLEM_COLOUR}>{control.refusal}</elements.Text>;
 }
 
 /** The state machines of the config, or the problems with reading it. */
@@ -158,7 +176,7 @@ function MachineList({ elements, control, redraw, listed }: ListedProps): Render
     return (
       <Box flexDirection="column">
         {listed.problems.map((problem, index) => (
-          <Text key={`${index}-${problem.message}`} color={REFUSAL_COLOUR}>
+          <Text key={`${index}-${problem.message}`} color={PROBLEM_COLOUR}>
             {problem.message}
           </Text>
         ))}
@@ -186,20 +204,16 @@ function MachineList({ elements, control, redraw, listed }: ListedProps): Render
 }
 
 /** One field per input of the picked state machine, and the start button. */
-function StartForm({ elements, control, redraw, listed, machine }: ListedProps & { machine: string }): RenderElement {
+function StartForm({ listed, machine, ...part }: ListedProps & { machine: string }): RenderElement {
+  const { elements, control } = part;
   const { Box, Text, Button, Input } = elements;
   const summary = listed.ok ? listed.machines.find((candidate) => candidate.name === machine) : undefined;
   if (summary === undefined) return <Box />;
-  const start = async (): Promise<void> => {
-    try {
+  const start = (): Promise<void> =>
+    attempt(part, async () => {
       await control.runs?.start(machine, filled(control.values));
       control.screen = { kind: "idle" };
-      control.refusal = undefined;
-    } catch (error) {
-      control.refusal = messageOf(error);
-    }
-    redraw();
-  };
+    });
   return (
     <Box flexDirection="column">
       <Text bold>{machine}</Text>
@@ -218,32 +232,28 @@ function StartForm({ elements, control, redraw, listed, machine }: ListedProps &
         />
       ))}
       <Refusal elements={elements} control={control} />
-      <Button key="start" label="Start" onPress={() => void start()} />
+      <Button key="start" label={PANE_LABELS.start} onPress={() => void start()} />
     </Box>
   );
 }
 
 /** The halted station's question, a field for the answer and the send button. */
-function HaltForm({ elements, run, control, redraw }: PartProps & { run: RunSnapshot }): RenderElement {
+function HaltForm({ run, ...part }: PartProps & { run: RunSnapshot }): RenderElement {
+  const { elements, control } = part;
   const { Box, Text, Button, Input } = elements;
   const view = haltView(run);
-  const send = async (): Promise<void> => {
-    try {
+  const send = (): Promise<void> =>
+    attempt(part, async () => {
       await control.runs?.answer(run.id, control.answer);
       control.answer = "";
-      control.refusal = undefined;
-    } catch (error) {
-      control.refusal = messageOf(error);
-    }
-    redraw();
-  };
+    });
   return (
     <Box flexDirection="column">
-      <Text bold>{`${view.station} halted`}</Text>
+      <Text bold>{`${view.station} ${STATION_LOOKS.halt.word}`}</Text>
       <Text>{view.question}</Text>
       <Input
         key="answer"
-        label="Answer"
+        label={PANE_LABELS.answer}
         value={control.answer}
         onInput={(value) => {
           control.answer = value;
@@ -254,7 +264,7 @@ function HaltForm({ elements, run, control, redraw }: PartProps & { run: RunSnap
         }}
       />
       <Refusal elements={elements} control={control} />
-      <Button key="send-answer" label="Send answer" onPress={() => void send()} />
+      <Button key="send-answer" label={PANE_LABELS.sendAnswer} onPress={() => void send()} />
     </Box>
   );
 }
