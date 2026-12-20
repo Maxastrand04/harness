@@ -24,6 +24,14 @@ _Avoid_: Panel, window, sidebar
 One titled part of the **Pane**, with a short note and rows of text, such as a run's stations.
 _Avoid_: Widget, block, view
 
+**Action**:
+Something the user can do to the **Pane** with a key press, such as opening it or starting a run, named the same in every host.
+_Avoid_: Command, shortcut, keybinding (a keybinding is the pairing of an action with a chord)
+
+**Chord**:
+One key with any modifiers held, such as `ctrl+h`, or a sequence of those pressed one after the other, that the user presses to run an **Action**.
+_Avoid_: Hotkey, shortcut, keystroke
+
 **Main agent**:
 The agent the user chats with in the host, which can start, answer and end runs and is told when one halts or ends.
 _Avoid_: Orchestrator, chat agent, station (a station is a session the engine started)
@@ -102,6 +110,7 @@ _Avoid_: Retry count, max loops
 - A **State machine** declares zero or more **Inputs**; a **Run** gets a value for every required one and for none the **State machine** does not declare
 - A **Run** reads one **Global config** and the **Repo config** of the repo it runs in; its **State machine** stays as it was at the start, while the **Runner** settings are read again at every answer
 - A **Host** tells the **Main agent** when a **Run** halts or ends
+- An **Action** has at most one **Chord** in a given **Host**, from the **Global config** or else that host's own default
 - The **Pane** shows one or more **Sections**; a **Section** describes what to show, and the **Host** draws it
 
 ## Example dialogue

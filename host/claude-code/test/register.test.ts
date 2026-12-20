@@ -45,6 +45,7 @@ class World {
   readonly messages: string[] = [];
   readonly commands: string[] = [];
   readonly tools: string[] = [];
+  readonly toasts: string[] = [];
   /** The mod's store, which outlives a session. */
   readonly store = new Map<string, { value: unknown; version: number }>();
   /** Session state, which a new session starts without. */
@@ -85,6 +86,10 @@ function world(on: On, config: Json | string = globalConfig()): World {
   on("prompt.submit", (_, e) => {
     it.messages.push(e.text);
     return { text: e.text };
+  });
+  on("ui.toast", (_, e) => {
+    it.toasts.push(e.text ?? "");
+    return { value: undefined };
   });
 
   on("env.get", (_, e) => ({ value: it.variables[e.name] }));
@@ -352,6 +357,15 @@ describe("loading the mod", () => {
     world(on);
     const reply = await call($, "start", { machine: "quick" });
     expect(reply).toEqual({ failed: true, text: expect.stringContaining("not started") });
+  });
+
+  test("a problem in the keybindings is a toast when the session starts", async ($, on) => {
+    const it = world(on, configWith((c) => {
+      c.keybindings = { "pane.togle": "ctrl+q" };
+    }));
+    await open($);
+    await settle($);
+    expect(it.toasts).toEqual([expect.stringMatching(/pane\.togle/)]);
   });
 });
 

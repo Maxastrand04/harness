@@ -1,8 +1,10 @@
 import type { EngineInterface, Register } from "claude-code";
 import { messageOf } from "../../engine/message.ts";
 import { claudeCodeHost, restoreRun } from "./host.ts";
+import { loadKeybindings } from "./keybindings.ts";
+import { handleFocus, handleKey } from "./keys.ts";
 import { tellMainAgent } from "./message.ts";
-import { PaneControl, drawPane, keepTimerTicking, openPane } from "./pane.tsx";
+import { PANE_ID, PaneControl, drawPane, keepTimerTicking, openPane } from "./pane.tsx";
 import { parseRunCommand } from "./run-command.ts";
 import { Runs } from "./runs.ts";
 import { ANSWER_TOOL, END_TOOL, PANE_COMMAND, RUN_COMMAND, START_TOOL } from "./tools.ts";
@@ -25,8 +27,10 @@ export const register: Register = (on) => {
   on("session.start", async ($, e, next) => {
     const result = await next(e);
     const projectFolder = result.cwd;
-    runs = new Runs(claudeCodeHost($, projectFolder), projectFolder, (text) => tellMainAgent($, text));
+    const host = claudeCodeHost($, projectFolder);
+    runs = new Runs(host, projectFolder, (text) => tellMainAgent($, text));
     control.runs = runs;
+    control.chords = await loadKeybindings(host, (text) => void $.ui.toast(text));
     await restoreRun($, projectFolder);
     keepTimerTicking($);
 
@@ -39,6 +43,10 @@ export const register: Register = (on) => {
   });
 
   on("ui.render", { component: "Pane" }, ($, e) => drawPane($, e, control));
+
+  on("ui.key", ($, e, next) => handleKey($, e, next, control));
+
+  on("ui.focus", { component: "Pane", requestId: PANE_ID }, (_, e, next) => handleFocus(e, next, control));
 
   on("command.run", { command: PANE_COMMAND.name }, async ($) => {
     await openPane($);

@@ -1,7 +1,8 @@
 import { describe, expect, mock, test } from "claude-code/testing";
 import type { Engine, MockClock } from "claude-code/testing";
-import type { On } from "claude-code";
+import type { EngineInterface, On, RenderInput } from "claude-code";
 import type { RunSnapshot, StationState } from "../../../engine/snapshot.ts";
+import { PANE_ID, PaneControl, drawPane, focusPane, togglePane } from "../pane.tsx";
 
 // ---------------------------------------------------------------------------
 // The world beneath the mod. Each `claude` session works until the test ends
@@ -542,15 +543,20 @@ describe("listing the state machines", () => {
     expect(await shown(await mountPane($))).toContain(CONFIG);
   });
 
-  test("shows a config that is not valid and offers no state machine", async ($, on) => {
-    /** A broken config is named in the pane, and nothing can be started from it. */
+  test("shows a config that is not valid", async ($, on) => {
     const it = world(on);
     it.config = "{";
     await openSession($);
     await type($, "harness");
-    const pane = await mountPane($);
-    expect(await shown(pane)).toMatch(/not valid JSON/);
-    expect(await pane.find({ key: "machine:full" })).toBeUndefined();
+    expect(await shown(await mountPane($))).toMatch(/not valid JSON/);
+  });
+
+  test("offers no state machine when the config is not valid", async ($, on) => {
+    const it = world(on);
+    it.config = "{";
+    await openSession($);
+    await type($, "harness");
+    expect(await (await mountPane($)).find({ key: "machine:full" })).toBeUndefined();
   });
 
   test("shows a problem when HOME and HARNESS_CONFIG are unset", async ($, on) => {
@@ -571,52 +577,81 @@ describe("starting a run from the pane", () => {
     return { it, pane: await mountPane($) };
   }
 
-  test("shows a field for each input of the state machine picked", async ($, on) => {
-    /** Picking a state machine asks for what it declares. */
+  test("starts no session when picking a state machine", async ($, on) => {
     const { it, pane } = await listed($, on);
     await press($, pane, "machine:ticketed");
     expect(it.sessions).toHaveLength(0);
+  });
+
+  test("shows a field for the required input of the state machine picked", async ($, on) => {
+    const { pane } = await listed($, on);
+    await press($, pane, "machine:ticketed");
     expect(await pane.find({ key: "input:ticket" })).toBeDefined();
+  });
+
+  test("shows a field for the optional input of the state machine picked", async ($, on) => {
+    const { pane } = await listed($, on);
+    await press($, pane, "machine:ticketed");
     expect(await pane.find({ key: "input:note" })).toBeDefined();
   });
 
-  test("marks the required inputs", async ($, on) => {
-    /** The user sees which fields they can leave empty. */
+  test("marks a required input", async ($, on) => {
     const { pane } = await listed($, on);
     await press($, pane, "machine:ticketed");
-    const required = await pane.find({ key: "input:ticket" });
-    const optional = await pane.find({ key: "input:note" });
-    expect(required?.props["label"]).toContain("required");
-    expect(optional?.props["label"]).not.toContain("required");
+    expect((await pane.find({ key: "input:ticket" }))?.props["label"]).toContain("required");
   });
 
-  test("starts the run with the values typed", async ($, on) => {
-    /** The start button goes through the entry point the command and the tool use. */
+  test("leaves an optional input unmarked", async ($, on) => {
+    const { pane } = await listed($, on);
+    await press($, pane, "machine:ticketed");
+    expect((await pane.find({ key: "input:note" }))?.props["label"]).not.toContain("required");
+  });
+
+  test("starts the state machine picked", async ($, on) => {
     const { it, pane } = await listed($, on);
     await press($, pane, "machine:ticketed");
     await fill($, pane, "input:ticket", "7");
     await fill($, pane, "input:note", "quickly");
     await press($, pane, "start");
     expect(storedRun(it).machine.name).toBe("ticketed");
+  });
+
+  test("passes the values typed as the run's inputs", async ($, on) => {
+    const { it, pane } = await listed($, on);
+    await press($, pane, "machine:ticketed");
+    await fill($, pane, "input:ticket", "7");
+    await fill($, pane, "input:note", "quickly");
+    await press($, pane, "start");
     expect(storedRun(it).inputs).toEqual({ ticket: "7", note: "quickly" });
   });
 
-  test("switches to progress once the run has started", async ($, on) => {
-    /** The form gives way to the run's stations. */
+  test("shows progress once the run has started", async ($, on) => {
     const { pane } = await listed($, on);
     await press($, pane, "machine:ticketed");
     await fill($, pane, "input:ticket", "7");
     await press($, pane, "start");
     expect(await shown(pane)).toMatch(/build\s*running/);
+  });
+
+  test("removes the start form once the run has started", async ($, on) => {
+    const { pane } = await listed($, on);
+    await press($, pane, "machine:ticketed");
+    await fill($, pane, "input:ticket", "7");
+    await press($, pane, "start");
     expect(await pane.find({ key: "start" })).toBeUndefined();
   });
 
   test("refuses to start with a required input empty, naming it", async ($, on) => {
-    /** The refusal says which field to fill, and no run starts. */
-    const { it, pane } = await listed($, on);
+    const { pane } = await listed($, on);
     await press($, pane, "machine:ticketed");
     await press($, pane, "start");
     expect(await shown(pane)).toMatch(/required input\s+"ticket"/);
+  });
+
+  test("starts no session when a required input is empty", async ($, on) => {
+    const { it, pane } = await listed($, on);
+    await press($, pane, "machine:ticketed");
+    await press($, pane, "start");
     expect(it.sessions).toHaveLength(0);
   });
 
@@ -630,99 +665,145 @@ describe("starting a run from the pane", () => {
     expect(storedRun(it).inputs).toEqual({ ticket: "7" });
   });
 
-  test("shows config problems and starts no run", async ($, on) => {
-    /** A state machine the config does not hold together is named, not started. */
-    const { it, pane } = await listed($, on);
+  test("shows config problems when a picked state machine is broken", async ($, on) => {
+    const { pane } = await listed($, on);
     await press($, pane, "machine:broken");
     await press($, pane, "start");
     expect(await shown(pane)).toContain("ghost");
+  });
+
+  test("starts no session when a picked state machine is broken", async ($, on) => {
+    const { it, pane } = await listed($, on);
+    await press($, pane, "machine:broken");
+    await press($, pane, "start");
     expect(it.sessions).toHaveLength(0);
+  });
+
+  test("stores no run when a picked state machine is broken", async ($, on) => {
+    const { it, pane } = await listed($, on);
+    await press($, pane, "machine:broken");
+    await press($, pane, "start");
     expect(it.store.size).toBe(0);
   });
 
   test("shows the config's problems when it breaks while the form is open", async ($, on) => {
-    /** A config edited mid-form is named in the pane rather than leaving it blank. */
     const { it, pane } = await listed($, on);
     await press($, pane, "machine:ticketed");
     it.config = "{";
     await press($, pane, "start");
     expect(await shown(pane)).toMatch(/not valid JSON/);
+  });
+
+  test("starts no session when the config breaks while the form is open", async ($, on) => {
+    const { it, pane } = await listed($, on);
+    await press($, pane, "machine:ticketed");
+    it.config = "{";
+    await press($, pane, "start");
     expect(it.sessions).toHaveLength(0);
   });
 
   test("says so when the state machine picked has left the config", async ($, on) => {
-    /** The pane names the missing state machine and goes back to the list. */
     const { it, pane } = await listed($, on);
     await press($, pane, "machine:ticketed");
     it.config = CONFIGURED.replace('"ticketed"', '"renamed"');
     await press($, pane, "start");
     expect(await shown(pane)).toMatch(/no state machine named\s+"ticketed"/);
+  });
+
+  test("returns to the list when the state machine picked has left the config", async ($, on) => {
+    const { it, pane } = await listed($, on);
+    await press($, pane, "machine:ticketed");
+    it.config = CONFIGURED.replace('"ticketed"', '"renamed"');
+    await press($, pane, "start");
     expect(await pane.find({ key: "machine:renamed" })).toBeDefined();
   });
 
   test("returns to the list when the user presses Back", async ($, on) => {
-    /** A user who picked the wrong state machine can go back without starting it. */
     const { pane } = await listed($, on);
     await press($, pane, "machine:ticketed");
     await fill($, pane, "input:ticket", "7");
     await press($, pane, "back");
     expect(await pane.find({ key: "machine:full" })).toBeDefined();
+  });
+
+  test("clears typed inputs when the user presses Back", async ($, on) => {
+    const { pane } = await listed($, on);
+    await press($, pane, "machine:ticketed");
+    await fill($, pane, "input:ticket", "7");
+    await press($, pane, "back");
     await press($, pane, "machine:ticketed");
     expect((await pane.find({ key: "input:ticket" }))?.props["value"]).toBe("");
   });
 
   test("ignores a second Start press while the first start is in flight", async ($, on) => {
-    /** Double-clicking Start does not store a stale refusal for a later halt. */
     const { it, pane } = await listed($, on);
     await press($, pane, "machine:quick");
     await Promise.all([pane.press({ key: "start" }), pane.press({ key: "start" })]);
     await settle($);
     await report($, it, ASK);
-    expect(await shown(pane)).toContain("Keep it?");
     expect(await shown(pane)).not.toMatch(/already in progress/i);
   });
 });
 
 describe("answering a halt from the pane", () => {
-  test("shows the halted station and its question", async ($, on) => {
-    /** The user sees what the run needs without reading the chat. */
+  test("shows the halted run's question", async ($, on) => {
     const it = await withRun($, on);
     await report($, it, ASK);
-    const pane = await mountPane($);
-    const text = await shown(pane);
-    expect(text).toContain("Keep it?");
-    expect(text).toMatch(/build/);
-    expect(await pane.find({ key: "answer" })).toBeDefined();
+    expect(await shown(await mountPane($))).toContain("Keep it?");
   });
 
-  test("continues the run with the answer typed", async ($, on) => {
-    /** The send button answers through the same path as the answer tool. */
+  test("shows the halted station's name", async ($, on) => {
+    const it = await withRun($, on);
+    await report($, it, ASK);
+    expect(await shown(await mountPane($))).toMatch(/build/);
+  });
+
+  test("shows a field for the answer", async ($, on) => {
+    const it = await withRun($, on);
+    await report($, it, ASK);
+    expect(await (await mountPane($)).find({ key: "answer" })).toBeDefined();
+  });
+
+  test("records the answer typed", async ($, on) => {
     const it = await withRun($, on);
     await report($, it, ASK);
     const pane = await mountPane($);
     await fill($, pane, "answer", "yes");
     await press($, pane, "send-answer");
     expect(storedRun(it).answers).toEqual({ build: ["yes"] });
+  });
+
+  test("resumes the halted run once the answer is sent", async ($, on) => {
+    const it = await withRun($, on);
+    await report($, it, ASK);
+    const pane = await mountPane($);
+    await fill($, pane, "answer", "yes");
+    await press($, pane, "send-answer");
     expect(storedRun(it).status).toBe("running");
   });
 
-  test("returns to progress once the answer is sent", async ($, on) => {
-    /** The halt view gives way to the stations. */
+  test("shows progress once the answer is sent", async ($, on) => {
     const it = await withRun($, on);
     await report($, it, ASK);
     const pane = await mountPane($);
     await fill($, pane, "answer", "yes");
     await press($, pane, "send-answer");
     expect(await shown(pane)).toMatch(/build\s*running/);
+  });
+
+  test("removes the answer field once the answer is sent", async ($, on) => {
+    const it = await withRun($, on);
+    await report($, it, ASK);
+    const pane = await mountPane($);
+    await fill($, pane, "answer", "yes");
+    await press($, pane, "send-answer");
     expect(await pane.find({ key: "answer" })).toBeUndefined();
   });
 
   test("closes the halt view when the answer tool answers in chat", async ($, on) => {
-    /** An answer given elsewhere leaves nothing to answer in the pane. */
     const it = await withRun($, on);
     await report($, it, ASK);
     const pane = await mountPane($);
-    expect(await pane.find({ key: "answer" })).toBeDefined();
     await $.tool.call({ tool: "mcp__harness__answer", run: storedRun(it).id, answer: "yes" });
     await settle($);
     expect(await pane.find({ key: "answer" })).toBeUndefined();
@@ -740,14 +821,21 @@ describe("answering a halt from the pane", () => {
     expect((await pane.find({ key: "answer" }))?.props["value"]).toBe("");
   });
 
-  test("drops a refused answer's message once the answer is given in chat", async ($, on) => {
-    /** The next halt does not show why an earlier answer was refused. */
+  test("shows why an answer was refused", async ($, on) => {
     const it = await withRun($, on);
     await report($, it, ASK);
     const pane = await mountPane($);
     it.config = "{";
     await press($, pane, "send-answer");
     expect(await shown(pane)).toMatch(/not valid JSON/);
+  });
+
+  test("drops a refused answer's message once the answer is given in chat", async ($, on) => {
+    const it = await withRun($, on);
+    await report($, it, ASK);
+    const pane = await mountPane($);
+    it.config = "{";
+    await press($, pane, "send-answer");
     it.config = CONFIGURED;
     await $.tool.call({ tool: "mcp__harness__answer", run: storedRun(it).id, answer: "yes" });
     await settle($);
@@ -756,7 +844,6 @@ describe("answering a halt from the pane", () => {
   });
 
   test("drops a refused start's message once /run starts a run", async ($, on) => {
-    /** A halt shows only refusals of its own. */
     const it = world(on);
     await openSession($);
     await type($, "harness");
@@ -765,7 +852,300 @@ describe("answering a halt from the pane", () => {
     await press($, pane, "start");
     await type($, "run", "quick");
     await report($, it, ASK);
-    expect(await shown(pane)).toContain("Keep it?");
     expect(await shown(pane)).not.toMatch(/required input/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Toggling and focusing the pane
+// ---------------------------------------------------------------------------
+
+/**
+ * Claude Code as far as togglePane and focusPane need it. It hands a pane the
+ * keyboard a moment after it opens, and not while the prompt holds text.
+ * Writing text into the prompt takes the keyboard back.
+ */
+class FakeClaude {
+  pane: { isPlaced: boolean; isFocused: boolean } | undefined;
+  draft = "";
+  keepsKeyboard = false;
+  openThrows = false;
+  asksForKeyboard = false;
+  readonly toasts: string[] = [];
+
+  readonly $ = {
+    ui: {
+      open: async ({ id, focus }: { id: string; focus?: true }) => {
+        if (this.openThrows) throw new Error("pane unavailable");
+        if (id !== PANE_ID) throw new Error(`unexpected pane id ${id}`);
+        this.pane = { isPlaced: true, isFocused: this.pane?.isFocused ?? false };
+        this.asksForKeyboard = focus === true;
+        return { isPlaced: true };
+      },
+      close: async () => {
+        this.pane = undefined;
+      },
+      panes: async () =>
+        this.pane === undefined ? [] : [{ id: PANE_ID, title: "Harness", isShown: this.pane.isPlaced, ...this.pane }],
+      toast: (text: string) => void this.toasts.push(text),
+    },
+    prompt: {
+      read: async () => ({ text: this.draft, cursor: this.draft.length }),
+      fill: async ({ text, mode = "replace" }: { text: string; mode?: string }) => {
+        this.draft = mode === "replace" ? text : this.draft + text;
+        if (text !== "" && this.pane !== undefined) this.pane = { ...this.pane, isFocused: false };
+        return { isFilled: true };
+      },
+    },
+    clock: {
+      sleep: async () => {
+        if (this.asksForKeyboard && this.pane !== undefined && this.draft === "" && !this.keepsKeyboard) {
+          this.pane = { ...this.pane, isFocused: true };
+        }
+        this.asksForKeyboard = false;
+      },
+    },
+  } as unknown as EngineInterface;
+}
+
+/** Focus the pane and let the work it leaves running finish. */
+async function focusAndSettle(claude: FakeClaude): Promise<void> {
+  await focusPane(claude.$);
+  for (let i = 0; i < 1_000; i += 1) await Promise.resolve();
+}
+
+describe("toggling the pane", () => {
+  test("opens a closed pane", async () => {
+    const claude = new FakeClaude();
+    await togglePane(claude.$);
+    expect(claude.pane?.isPlaced).toBe(true);
+  });
+
+  test("closes an open pane", async () => {
+    const claude = new FakeClaude();
+    claude.pane = { isPlaced: true, isFocused: false };
+    await togglePane(claude.$);
+    expect(claude.pane).toBeUndefined();
+  });
+
+  test("shows a pane that is open but was never drawn", async () => {
+    const claude = new FakeClaude();
+    claude.pane = { isPlaced: false, isFocused: false };
+    await togglePane(claude.$);
+    expect(claude.pane?.isPlaced).toBe(true);
+  });
+});
+
+describe("focusing the pane", () => {
+  test("opens a closed pane with the keyboard", async () => {
+    const claude = new FakeClaude();
+    await focusAndSettle(claude);
+    expect(claude.pane?.isFocused).toBe(true);
+  });
+
+  test("gives an open pane the keyboard", async () => {
+    const claude = new FakeClaude();
+    claude.pane = { isPlaced: true, isFocused: false };
+    await focusAndSettle(claude);
+    expect(claude.pane?.isFocused).toBe(true);
+  });
+
+  test("gives the pane the keyboard while the prompt holds text", async () => {
+    const claude = new FakeClaude();
+    claude.draft = "fix the login";
+    await focusAndSettle(claude);
+    expect(claude.pane?.isFocused).toBe(true);
+  });
+
+  test("leaves the prompt empty once the pane has the keyboard", async () => {
+    const claude = new FakeClaude();
+    claude.draft = "fix the login";
+    await focusAndSettle(claude);
+    expect(claude.draft).toBe("");
+  });
+
+  test("puts the text back when the pane is refused the keyboard", async () => {
+    const claude = new FakeClaude();
+    claude.draft = "fix the login";
+    claude.keepsKeyboard = true;
+    await focusAndSettle(claude);
+    expect(claude.draft).toBe("fix the login");
+  });
+
+  test("puts the text back when opening the pane throws", async () => {
+    const claude = new FakeClaude();
+    claude.draft = "fix the login";
+    claude.openThrows = true;
+    await focusAndSettle(claude);
+    expect(claude.draft).toBe("fix the login");
+  });
+
+  test("tells the user nothing when the pane gets the keyboard", async () => {
+    const claude = new FakeClaude();
+    await focusAndSettle(claude);
+    expect(claude.toasts).toEqual([]);
+  });
+
+  test("keeps what the user typed before the text came back", async () => {
+    const claude = new FakeClaude();
+    claude.draft = "fix the login";
+    claude.keepsKeyboard = true;
+    await focusPane(claude.$);
+    claude.draft = " page";
+    for (let i = 0; i < 1_000; i += 1) await Promise.resolve();
+    expect(claude.draft).toBe("fix the login page");
+  });
+
+  test("tells the user when the pane is refused the keyboard", async () => {
+    const claude = new FakeClaude();
+    claude.keepsKeyboard = true;
+    await focusAndSettle(claude);
+    expect(claude.toasts).toHaveLength(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Button hotkeys and initial focus
+// ---------------------------------------------------------------------------
+
+async function controlProp(pane: Pane, key: string, name: "hotkey" | "autoFocus"): Promise<unknown> {
+  return (await pane.find({ key }))?.props[name];
+}
+
+function configWithKeybindings(keybindings: Record<string, string>): string {
+  return JSON.stringify({ ...JSON.parse(CONFIGURED), keybindings });
+}
+
+async function startForm($: Engine, machine: string): Promise<Pane> {
+  const pane = await mountPane($);
+  await press($, pane, `machine:${machine}`);
+  return pane;
+}
+
+describe("pane button keys", () => {
+  test("the start button has the key the user set", async ($, on) => {
+    const it = world(on);
+    it.config = configWithKeybindings({ "pane.start": "g" });
+    await openSession($);
+    expect(await controlProp(await startForm($, "ticketed"), "start", "hotkey")).toBe("g");
+  });
+
+  test("the start button has no key when its action is off", async ($, on) => {
+    const it = world(on);
+    it.config = configWithKeybindings({ "pane.start": "ctrl+s" });
+    await openSession($);
+    expect(await controlProp(await startForm($, "ticketed"), "start", "hotkey")).toBeUndefined();
+  });
+
+  test("the start button has its default key", async ($, on) => {
+    world(on);
+    await openSession($);
+    expect(await controlProp(await startForm($, "ticketed"), "start", "hotkey")).toBe("s");
+  });
+
+  test("the back button has its default key", async ($, on) => {
+    world(on);
+    await openSession($);
+    expect(await controlProp(await startForm($, "ticketed"), "back", "hotkey")).toBe("b");
+  });
+
+  test("the send button has its default key", async ($, on) => {
+    await withStoredRun($, on, runWith({ build: "halt" }, { question: "Keep it?" }));
+    expect(await controlProp(await mountPane($), "send-answer", "hotkey")).toBe("a");
+  });
+
+  test("the new run button has its default key", async ($, on) => {
+    await withStoredRun($, on, runWith({ build: "pass" }));
+    expect(await controlProp(await mountPane($), "new-run", "hotkey")).toBe("n");
+  });
+});
+
+describe("the control that has focus first", () => {
+  test("is the first state machine in the list", async ($, on) => {
+    world(on);
+    await openSession($);
+    expect(await controlProp(await mountPane($), "machine:full", "autoFocus")).toBe(true);
+  });
+
+  test("is the first field of a start form", async ($, on) => {
+    world(on);
+    await openSession($);
+    expect(await controlProp(await startForm($, "ticketed"), "input:ticket", "autoFocus")).toBe(true);
+  });
+
+  test("is the start button of a form with no fields", async ($, on) => {
+    world(on);
+    await openSession($);
+    expect(await controlProp(await startForm($, "quick"), "start", "autoFocus")).toBe(true);
+  });
+
+  test("is the answer field of a halted run", async ($, on) => {
+    await withStoredRun($, on, runWith({ build: "halt" }, { question: "Keep it?" }));
+    expect(await controlProp(await mountPane($), "answer", "autoFocus")).toBe(true);
+  });
+
+  test("is the new run button of an ended run", async ($, on) => {
+    await withStoredRun($, on, runWith({ build: "pass" }));
+    expect(await controlProp(await mountPane($), "new-run", "autoFocus")).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Following focus onto a new screen, which Claude Code raises no event for
+// ---------------------------------------------------------------------------
+
+describe("the focused control on a new screen", () => {
+  const machine = (name: string, inputs: object) => ({ name, stations: ["build"], inputs });
+  const listed = { ok: true, machines: [machine("ticketed", { ticket: { required: true } }), machine("quick", {})] };
+
+  /** A pane in a folder whose latest run is the one given, if any. */
+  function paneOn(run?: RunSnapshot) {
+    const control = new PaneControl();
+    control.runs = { machines: async () => listed } as unknown as PaneControl["runs"];
+    const element = () => null;
+    const $ = {
+      ui: { resolve: () => ({ Box: element, Text: element, Button: element, Input: element }), invalidate: () => {} },
+      state: { get: async () => ({ value: run, version: 1 }) },
+      clock: { now: async () => ENTERED },
+    } as unknown as EngineInterface;
+    return { control, draw: () => drawPane($, {} as RenderInput<"Pane">, control) };
+  }
+
+  test("is the first field of a start form", async () => {
+    const { control, draw } = paneOn();
+    await draw();
+    control.screen = { kind: "form", machine: "ticketed" };
+    await draw();
+    expect(control.focused).toBe("input:ticket");
+  });
+
+  test("is the start button of a form with no fields", async () => {
+    const { control, draw } = paneOn();
+    control.screen = { kind: "form", machine: "quick" };
+    await draw();
+    expect(control.focused).toBe("start");
+  });
+
+  test("is the answer field of a halted run", async () => {
+    const { control, draw } = paneOn(runWith({ build: "halt" }));
+    await draw();
+    expect(control.focused).toBe("answer");
+  });
+
+  test("leaves the field behind when the form closes", async () => {
+    const { control, draw } = paneOn();
+    control.screen = { kind: "form", machine: "ticketed" };
+    await draw();
+    control.screen = { kind: "list" };
+    await draw();
+    expect(control.focused).toBe("machine:ticketed");
+  });
+
+  test("stays where the user moved it when the same screen is drawn again", async () => {
+    const { control, draw } = paneOn(runWith({ build: "halt" }));
+    await draw();
+    control.focused = "send-answer";
+    await draw();
+    expect(control.focused).toBe("send-answer");
   });
 });

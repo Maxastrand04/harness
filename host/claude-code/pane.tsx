@@ -6,11 +6,15 @@ import { PROBLEM_COLOUR, STATION_LOOKS } from "../../ui/look.ts";
 import { runSection } from "../../ui/run-section.ts";
 import type { Row } from "../../ui/section.ts";
 import { PANE_LABELS, formFields, haltView, machineChoices } from "../../ui/start-section.ts";
+import type { Action, ResolvedKeybindings } from "../keybindings.ts";
 import type { Runs } from "./runs.ts";
 import { currentRun } from "./state.ts";
 
 /** The pane's id, which Claude Code opens it under and asks for its drawing by. */
 export const PANE_ID = "harness";
+
+/** What the pane is opened with. */
+const PANE = { id: PANE_ID, title: "Harness", placement: "widget" } as const;
 
 /**
  * Open the pane beside the chat. Call it when a run starts and when the user
@@ -21,8 +25,67 @@ export const PANE_ID = "harness";
  */
 export async function openPane($: EngineInterface): Promise<void> {
   try {
-    await $.ui.open({ id: PANE_ID, title: "Harness", placement: "widget" });
+    await $.ui.open(PANE);
   } catch {}
+}
+
+/**
+ * Open the pane when the user can't see it, and close it when they can. Call it
+ * when the user presses the toggle chord.
+ *
+ * @param $ The key hook's mod interface.
+ * @returns Resolves once Claude Code has taken the request.
+ */
+export async function togglePane($: EngineInterface): Promise<void> {
+  const pane = await harnessPane($);
+  if (pane?.isPlaced) await $.ui.close({ id: PANE_ID });
+  else await openPane($);
+}
+
+/**
+ * Give the pane the keyboard, opening it first when it is closed. Call it when
+ * the user presses the focus chord. Removes a half-written prompt, since Claude
+ * Code keeps the keyboard while the prompt holds text. Tells the user, and puts
+ * the text back, when the pane does not get the keyboard.
+ *
+ * @param $ The key hook's mod interface.
+ * @returns Resolves once Claude Code has taken the request. A refusal is told a moment later.
+ */
+export async function focusPane($: EngineInterface): Promise<void> {
+  const { text } = await $.prompt.read();
+  if (text !== "") await $.prompt.fill({ text: "", mode: "replace" });
+  try {
+    await $.ui.open({ ...PANE, focus: true });
+  } catch {}
+  void finishFocus($, text).catch(() => {});
+}
+
+/** How often, and how many times, to look whether the pane has the keyboard yet. */
+const FOCUS_CHECK = { milliseconds: 20, times: 25 };
+
+/**
+ * Wait for the pane to get the keyboard, and tell the user and put the prompt's
+ * text back when it doesn't. Claude Code hands the keyboard over only after the
+ * key hook has answered. Text written into the prompt takes the keyboard back,
+ * so a pane that has it leaves the prompt empty.
+ */
+async function finishFocus($: EngineInterface, text: string): Promise<void> {
+  let isFocused = false;
+  for (let i = 0; i < FOCUS_CHECK.times && !isFocused; i += 1) {
+    await $.clock.sleep(FOCUS_CHECK.milliseconds);
+    isFocused = (await harnessPane($))?.isFocused ?? false;
+  }
+  if (isFocused) return;
+  $.ui.toast("Could not focus the Harness pane");
+  if (text === "") return;
+  const typedSince = (await $.prompt.read()).text;
+  await $.prompt.fill({ text: text + typedSince, mode: "replace" });
+}
+
+/** The harness pane as Claude Code has it now, or `undefined` while it is closed. */
+async function harnessPane($: EngineInterface) {
+  const panes = await $.ui.panes();
+  return panes.find(({ id }) => id === PANE_ID);
 }
 
 /**
@@ -56,12 +119,35 @@ export class PaneControl {
   answer = "";
   /** Why the last start or answer was refused, or `undefined`. */
   refusal: string | undefined;
+  /** The chord of every action that is on. Empty until the session starts. */
+  chords: ResolvedKeybindings["chords"] = {};
+  /** The key of the pane control that has focus, or `undefined` when none does. */
+  focused: string | undefined;
+  /** The screen drawn last, so a new one can be told from a redraw. */
+  private drawn: string | undefined;
+  /** Every warning already shown about a chord Claude Code binds, so none is shown twice. */
+  readonly shownWarnings = new Set<string>();
   /** Whether a start or answer request from the pane is currently in flight. */
   busy = false;
 
   /**
-   * Forget the screen, everything typed and the last refusal. Call it when a
-   * run starts, is answered or ends, whether from the pane or the chat.
+   * Note which screen is drawn. Claude Code gives a new screen's first control
+   * focus without telling the mod, so it counts as focused from here on.
+   *
+   * @param screen A name for the screen, the same at every redraw of it.
+   * @param first The key of its first control, or `undefined` when it has none.
+   * @returns Nothing.
+   */
+  showing(screen: string, first: string | undefined): void {
+    if (this.drawn === screen) return;
+    this.drawn = screen;
+    this.focused = first;
+  }
+
+  /**
+   * Forget the screen, everything typed, the last refusal and the focused
+   * control. Call it when a run starts, is answered or ends, whether from the
+   * pane or the chat.
    *
    * @returns Nothing.
    */
@@ -70,6 +156,7 @@ export class PaneControl {
     this.values = {};
     this.answer = "";
     this.refusal = undefined;
+    this.focused = undefined;
   }
 }
 
@@ -94,8 +181,12 @@ export async function drawPane(
   const part: PartProps = { elements, control, redraw: () => void $.ui.invalidate("ui.render") };
   const progress = <Progress elements={elements} run={run} now={await $.clock.now()} />;
 
-  if (run?.status === "running") return progress;
+  if (run?.status === "running") {
+    control.showing("running", undefined);
+    return progress;
+  }
   if (run?.status === "halted") {
+    control.showing("halted", "answer");
     return (
       <Box flexDirection="column">
         {progress}
@@ -104,6 +195,7 @@ export async function drawPane(
     );
   }
   if (run !== undefined && control.screen.kind === "idle") {
+    control.showing("ended", "new-run");
     return (
       <Box flexDirection="column">
         {progress}
@@ -113,6 +205,9 @@ export async function drawPane(
   }
 
   const listed = await control.runs?.machines();
+  const picked = pickedMachine(listed, control.screen);
+  if (picked !== undefined) control.showing(`form:${picked.name}`, firstOfForm(picked));
+  else control.showing("list", firstOfList(listed));
   return (
     <Box flexDirection="column">
       {run === undefined ? progress : null}
@@ -163,12 +258,20 @@ function Progress({ elements, run, now }: { elements: Elements; run: RunSnapshot
   );
 }
 
+/** The key that presses an in-pane action's button, or `undefined` while the action is off. */
+function hotkeyOf(control: PaneControl, action: Action): string | undefined {
+  const chord = control.chords[action];
+  return chord?.length === 1 ? chord[0].key : undefined;
+}
+
 /** The button that leads from an ended run to the list of state machines. */
 function NewRun({ elements, control, redraw }: PartProps): RenderElement {
   return (
     <elements.Button
       key="new-run"
       label={PANE_LABELS.newRun}
+      hotkey={hotkeyOf(control, "pane.newRun")}
+      autoFocus
       onPress={() => {
         control.screen = { kind: "list" };
         redraw();
@@ -177,11 +280,28 @@ function NewRun({ elements, control, redraw }: PartProps): RenderElement {
   );
 }
 
+/** The state machine whose start form is open, or `undefined` when none is. */
+function pickedMachine(listed: ListResult | undefined, screen: Screen): MachineSummary | undefined {
+  if (listed?.ok !== true || screen.kind !== "form") return undefined;
+  return listed.machines.find(({ name }) => name === screen.machine);
+}
+
+/** The key of a start form's first control. */
+function firstOfForm(machine: MachineSummary): string {
+  const [field] = formFields(machine);
+  return field === undefined ? "start" : `input:${field.name}`;
+}
+
+/** The key of the first state machine's button, or `undefined` when the list has none. */
+function firstOfList(listed: ListResult | undefined): string | undefined {
+  const first = listed?.ok === true ? listed.machines[0] : undefined;
+  return first && `machine:${first.name}`;
+}
+
 /** The config's problems, the start form of the machine picked, or the list to pick from. */
 function Picking({ listed, ...part }: ListedProps): RenderElement {
-  const { screen } = part.control;
   if (!listed.ok) return <Problems elements={part.elements} problems={listed.problems} />;
-  const picked = screen.kind === "form" ? listed.machines.find(({ name }) => name === screen.machine) : undefined;
+  const picked = pickedMachine(listed, part.control.screen);
   return picked === undefined ? (
     <MachineList {...part} machines={listed.machines} />
   ) : (
@@ -219,9 +339,10 @@ function MachineList({
   return (
     <Box flexDirection="column">
       <Refusal elements={elements} control={control} />
-      {machineChoices(machines).map((choice) => (
+      {machineChoices(machines).map((choice, index) => (
         <Button
           key={`machine:${choice.name}`}
+          autoFocus={index === 0 ? true : undefined}
           onPress={() => {
             control.screen = { kind: "form", machine: choice.name };
             control.values = {};
@@ -241,14 +362,16 @@ function MachineList({
 function StartForm({ machine, ...part }: PartProps & { machine: MachineSummary }): RenderElement {
   const { elements, control, redraw } = part;
   const { Box, Text, Button, Input } = elements;
+  const fields = formFields(machine);
   const start = (): Promise<void> => attempt(part, () => control.runs?.start(machine.name, filled(control.values)));
   return (
     <Box flexDirection="column">
       <Text bold>{machine.name}</Text>
-      {formFields(machine).map((field) => (
+      {fields.map((field, index) => (
         <Input
           key={`input:${field.name}`}
           label={field.label}
+          autoFocus={index === 0 ? true : undefined}
           value={control.values[field.name] ?? ""}
           onInput={(value) => {
             control.values[field.name] = value;
@@ -261,10 +384,17 @@ function StartForm({ machine, ...part }: PartProps & { machine: MachineSummary }
       ))}
       <Refusal elements={elements} control={control} />
       <Box gap={1}>
-        <Button key="start" label={PANE_LABELS.start} onPress={() => void start()} />
+        <Button
+          key="start"
+          label={PANE_LABELS.start}
+          hotkey={hotkeyOf(control, "pane.start")}
+          autoFocus={fields.length === 0 ? true : undefined}
+          onPress={() => void start()}
+        />
         <Button
           key="back"
           label={PANE_LABELS.back}
+          hotkey={hotkeyOf(control, "pane.back")}
           onPress={() => {
             control.screen = { kind: "list" };
             control.values = {};
@@ -290,6 +420,7 @@ function HaltForm({ run, ...part }: PartProps & { run: RunSnapshot }): RenderEle
       <Input
         key="answer"
         label={PANE_LABELS.answer}
+        autoFocus
         value={control.answer}
         onInput={(value) => {
           control.answer = value;
@@ -300,7 +431,12 @@ function HaltForm({ run, ...part }: PartProps & { run: RunSnapshot }): RenderEle
         }}
       />
       <Refusal elements={elements} control={control} />
-      <Button key="send-answer" label={PANE_LABELS.sendAnswer} onPress={() => void send()} />
+      <Button
+        key="send-answer"
+        label={PANE_LABELS.sendAnswer}
+        hotkey={hotkeyOf(control, "pane.sendAnswer")}
+        onPress={() => void send()}
+      />
     </Box>
   );
 }
