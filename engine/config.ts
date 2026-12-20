@@ -197,6 +197,22 @@ export async function listMachines(host: Host): Promise<ListResult> {
   };
 }
 
+/** The reader's answer: the `keybindings` section as written, or the problems that keep the config from being read. */
+export type KeybindingsResult =
+  | { readonly ok: true; readonly keybindings: Readonly<Record<string, string>> }
+  | { readonly ok: false; readonly problems: readonly ConfigProblem[] };
+
+/**
+ * Read the keybindings section of the global config, for a host that binds its
+ * keys before any run starts. A host calls it once, when it loads.
+ *
+ * @param host The host the global config is read through.
+ * @returns Action names mapped to chords, their spelling unchecked, empty when the user has set none. Or the problems found reading the file.
+ */
+export async function readKeybindings(host: Host): Promise<KeybindingsResult> {
+  throw new Error("Not implemented");
+}
+
 // ---------------------------------------------------------------------------
 // Finding and reading the files
 // ---------------------------------------------------------------------------

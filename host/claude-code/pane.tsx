@@ -6,6 +6,7 @@ import { PROBLEM_COLOUR, STATION_LOOKS } from "../../ui/look.ts";
 import { runSection } from "../../ui/run-section.ts";
 import type { Row } from "../../ui/section.ts";
 import { PANE_LABELS, formFields, haltView, machineChoices } from "../../ui/start-section.ts";
+import type { ResolvedKeybindings } from "../keybindings.ts";
 import type { Runs } from "./runs.ts";
 import { currentRun } from "./state.ts";
 
@@ -23,6 +24,30 @@ export async function openPane($: EngineInterface): Promise<void> {
   try {
     await $.ui.open({ id: PANE_ID, title: "Harness", placement: "widget" });
   } catch {}
+}
+
+/**
+ * Open the pane when the user can't see it, and close it when they can. Call it
+ * when the user presses the toggle chord.
+ *
+ * @param $ The key hook's mod interface.
+ * @returns Resolves once Claude Code has taken the request.
+ */
+export async function togglePane($: EngineInterface): Promise<void> {
+  throw new Error("Not implemented");
+}
+
+/**
+ * Give the pane the keyboard, opening it first when it is closed. Call it when
+ * the user presses the focus chord. A half-written prompt leaves the prompt box
+ * for a moment and is then put back. Tells the user when Claude Code keeps the
+ * keyboard where it was.
+ *
+ * @param $ The key hook's mod interface.
+ * @returns Resolves once the pane has the keyboard, or the user knows it does not.
+ */
+export async function focusPane($: EngineInterface): Promise<void> {
+  throw new Error("Not implemented");
 }
 
 /**
@@ -56,6 +81,10 @@ export class PaneControl {
   answer = "";
   /** Why the last start or answer was refused, or `undefined`. */
   refusal: string | undefined;
+  /** The chord of every action that is on. Empty until the session starts. */
+  chords: ResolvedKeybindings["chords"] = {};
+  /** The key of the pane control that has focus, or `undefined` when none does. */
+  focused: string | undefined;
   /** Whether a start or answer request from the pane is currently in flight. */
   busy = false;
 
