@@ -10,6 +10,9 @@ type Message = Record<string, unknown>;
  */
 const UNKNOWN_MODEL_STATUS = 404;
 
+/** Why Claude says it could not start when it was asked to resume an id it does not have. */
+const UNKNOWN_SESSION = "resume_target_not_found";
+
 /** What one `claude` process printed with `--output-format stream-json`, and how it exited. */
 export interface SessionOutput {
   readonly sessionId: string | undefined;
@@ -78,7 +81,8 @@ export function printedBy(output: SessionOutput): string {
     if (errors.length > 0) said.push(...errors);
     else if (typeof closing["result"] === "string" && closing["result"] !== "") said.push(closing["result"]);
   }
-  return said.length > 0 ? said.join("\n") : lastLine;
+  // Claude can print an error as a plain line and repeat it in its closing message.
+  return said.length > 0 ? [...new Set(said)].join("\n") : lastLine;
 }
 
 /**
@@ -101,6 +105,17 @@ export function finished(output: SessionOutput): boolean {
 export function modelRejected(output: SessionOutput): boolean {
   const { closing } = output;
   return closing?.["is_error"] === true && closing["api_error_status"] === UNKNOWN_MODEL_STATUS;
+}
+
+/**
+ * Check whether Claude has no session with the id it was asked to resume. Its
+ * closing message carries that id all the same, so the id alone proves nothing.
+ *
+ * @param output What the session printed.
+ * @returns `true` when there is no session to continue.
+ */
+export function sessionUnknown(output: SessionOutput): boolean {
+  return output.closing?.["startup_failure_reason"] === UNKNOWN_SESSION;
 }
 
 /**

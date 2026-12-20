@@ -1,7 +1,16 @@
-name: Claude Code host
+name: Claude Code
 
-# Never on pull requests (PCR-0005). A release pipeline calls it before it packages.
+# On pull requests only when they change code specific to Claude Code (PCR-0003, PCR-0005).
+# Don't make it a required check, since most pull requests skip it.
+# A release pipeline calls it before it packages.
 on:
+  pull_request:
+    paths:
+      - "host/claude-code/**"
+      - ".claude-plugin/**"
+      - "runner/claude/**"
+      - "test/runners/**"
+      - ".github/workflows/claude-code.yml"
   schedule:
     - cron: "0 5 * * 1"
   workflow_dispatch:
@@ -11,8 +20,9 @@ permissions:
   contents: read
 
 jobs:
-  check:
+  host:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -20,3 +30,15 @@ jobs:
           node-version-file: .node-version
       - run: npm install --global @anthropic-ai/claude-code@latest
       - run: npm run check:claude-code
+
+  # It needs no credentials, since a local server plays the model.
+  runner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+      - run: npm install --global @anthropic-ai/claude-code@latest
+      - run: npm run check:runners

@@ -696,7 +696,13 @@ describe("resuming a Claude session", () => {
   test("fails when Claude does not know the session", async () => {
     /** An unknown or pruned id fails the resume with Claude's own words. */
     const line = `No conversation found with session ID: ${SESSION}`;
-    const runner = runnerOn(new FakeHost({ lines: [line], exit: 1 }));
+    const last = closing({
+      subtype: "error_during_execution",
+      is_error: true,
+      errors: [line],
+      startup_failure_reason: "resume_target_not_found",
+    });
+    const runner = runnerOn(new FakeHost({ lines: [line, last], exit: 1 }));
     const error = await failure(runner.resume({ sessionId: SESSION, prompt: "Go on.", model: "sonnet", allow: [], commands: [] }));
     assert.equal(error.printed, line);
   });
