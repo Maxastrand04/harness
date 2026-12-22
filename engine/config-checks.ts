@@ -141,6 +141,12 @@ const runner = object({
   extra: false,
 });
 
+const agentHook = object({
+  required: ["event", "command"],
+  props: { event: nonEmptyText, matcher: anyText, command: nonEmptyText },
+  extra: false,
+});
+
 const station = object({
   required: ["skill", "runner", "model"],
   props: {
@@ -150,6 +156,7 @@ const station = object({
     rerunRunner: nonEmptyText,
     rerunModel: nonEmptyText,
     allow: names,
+    agentHooks: names,
     validators: names,
     onValidatorFail: validatorFailAction,
   },
@@ -186,6 +193,7 @@ export const checkGlobal: Check = object({
     runners: object({ extra: runner }),
     stations: object({ extra: station }),
     stateMachines: object({ extra: stateMachine }),
+    agentHooks: object({ extra: agentHook }),
     keybindings: object({ extra: anyText }),
     stationRules: names,
     onValidatorFail: validatorFailAction,

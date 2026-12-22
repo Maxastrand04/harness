@@ -343,6 +343,7 @@ async function nameProblems(lookup: NameLookup): Promise<NameProblem[]> {
     }
     problems.push(...(await runnerProblems(name, station, lookup, askedRunners)));
     problems.push(...validatorProblems(name, station, validators));
+    problems.push(...agentHookProblems(name, station, lookup));
   }
   return problems;
 }
@@ -415,6 +416,32 @@ function validatorProblems(
   });
 }
 
+function agentHookProblems(name: string, station: StationSource, lookup: NameLookup): NameProblem[] {
+  const defined = lookup.config.agentHooks ?? {};
+  const runnerNames = [...new Set([station.runner, station.rerunRunner].filter((r): r is string => r !== undefined))];
+  const stationRunners = runnerNames
+    .map((runnerName) => {
+      const factory = ownValue(lookup.runners, runnerName);
+      return factory === undefined ? undefined : { runnerName, runner: factory(lookup.host) };
+    })
+    .filter((entry): entry is NonNullable<typeof entry> => entry !== undefined);
+
+  return (station.agentHooks ?? []).flatMap((hookName, index): NameProblem[] => {
+    const pointer = `${stationPointer(name)}/agentHooks/${index}`;
+    const hook = ownValue(defined, hookName);
+    if (hook === undefined) {
+      const message = `Station "${name}" names the agent hook "${hookName}", which the agentHooks section does not define`;
+      return [{ kind: "unknown-agent-hook", pointer, message }];
+    }
+    return stationRunners.flatMap(({ runnerName, runner }): NameProblem[] => {
+      const reason = runner.agentHookProblem(hook);
+      if (reason === undefined) return [];
+      const message = `Runner "${runnerName}" cannot run agent hook "${hookName}" for station "${name}": ${reason}`;
+      return [{ kind: "unsupported-agent-hook", pointer, message }];
+    });
+  });
+}
+
 function unknownMachine(file: string, name: string, available: readonly string[]): ConfigProblem {
   const list = available.length > 0 ? `. Available state machines: ${available.join(", ")}` : "";
   const message =
@@ -448,7 +475,7 @@ function ownValue<T>(record: Readonly<Record<string, T>>, key: string): T | unde
 function buildMachine(
   name: string,
   source: MachineSource,
-  { stations, onValidatorFail, stationRules }: GlobalConfig,
+  { stations, agentHooks, onValidatorFail, stationRules }: GlobalConfig,
   validators: StateMachine["validators"],
 ): StateMachine {
   const built: Record<string, StationDefinition> = {};
@@ -465,6 +492,7 @@ function buildMachine(
     stations: built,
     inputs: { ...source.inputs },
     validators,
+    ...(agentHooks === undefined ? {} : { agentHooks }),
     ...(stationRules === undefined ? {} : { stationRules }),
   };
 }

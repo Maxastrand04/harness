@@ -8,6 +8,7 @@ import { MissingInputError } from "./errors/missing-input.ts";
 import { NoHaltedRunError } from "./errors/no-halted-run.ts";
 import { NoUnfinishedRunError } from "./errors/no-unfinished-run.ts";
 import { RunInProgressError } from "./errors/run-in-progress.ts";
+import { UnknownAgentHookError } from "./errors/unknown-agent-hook.ts";
 import { UnknownInputError } from "./errors/unknown-input.ts";
 import { UnknownRunnerError } from "./errors/unknown-runner.ts";
 import { UnknownStationError } from "./errors/unknown-station.ts";
@@ -16,7 +17,7 @@ import { INPUT_NAME_PATTERN, findInputClashes, inputEnvironment } from "./inputs
 import { LiveRun } from "./live.ts";
 import { messageOf } from "./message.ts";
 import { RESUME, stationNamed } from "./machine.ts";
-import type { Outcome, StateMachine } from "./machine.ts";
+import type { AgentHook, Outcome, StateMachine } from "./machine.ts";
 import { failureBlock, stationPrompt } from "./prompt.ts";
 import type { CarriedFailure, RunOutcome, RunSnapshot, SessionRef } from "./snapshot.ts";
 import { requireVersionControls, runValidators, validatorBriefs } from "./validator.ts";
@@ -321,7 +322,7 @@ async function continueSession(run: RunSnapshot, { session, message }: Resume, w
       model: session.model,
       allow: stationNamed(run.machine, name).allow ?? [],
       commands: commandsFor(run, briefsFor(run, wiring)),
-      agentHooks: [],
+      agentHooks: agentHooksFor(run),
     });
   } catch (error) {
     const question = `Station "${name}" could not resume session "${session.id}": ${messageOf(error)}`;
@@ -349,7 +350,7 @@ async function startSession(run: RunSnapshot, rerun: boolean, wiring: Wiring): P
       model,
       allow: station.allow ?? [],
       commands: commandsFor(run, briefs),
-      agentHooks: [],
+      agentHooks: agentHooksFor(run),
     });
   } catch (error) {
     const question = `Station "${name}" could not start on runner "${runner}": ${messageOf(error)}`;
@@ -432,6 +433,16 @@ function commandsFor(run: RunSnapshot, briefs: readonly ValidatorBrief[]): strin
   return [...new Set([...briefs, ...carried].flatMap(({ commands }) => commands))];
 }
 
+/** The agent hooks the current station's session runs with, in the order the station lists them. */
+function agentHooksFor(run: RunSnapshot): AgentHook[] {
+  const defined = run.machine.agentHooks ?? {};
+  const listed = stationNamed(run.machine, run.current).agentHooks ?? [];
+  return listed.map((name) => {
+    if (!Object.hasOwn(defined, name)) throw new UnknownAgentHookError(name);
+    return defined[name]!;
+  });
+}
+
 /** Enter the visit's station, and save and show the run there, unless the run was stopped meanwhile. */
 async function enter(visit: Visit, { host, live }: Pick<Wiring, "host" | "live">): Promise<RunSnapshot | undefined> {
   const now = await host.now();
@@ -503,6 +514,7 @@ function requireStartable({ machine, inputs, runners, versionControls }: StartRe
   requireRunners(machine, runners);
   requireStations(machine);
   requireValidators(machine);
+  requireAgentHooks(machine);
   requireVersionControls(machine, versionControls);
   requireInputNames(machine);
   requireInputs(machine, inputs);
@@ -531,6 +543,15 @@ function requireValidators(machine: StateMachine): void {
   for (const station of Object.values(machine.stations)) {
     for (const name of station.validators ?? []) {
       if (!Object.hasOwn(machine.validators, name)) throw new UnknownValidatorError(name);
+    }
+  }
+}
+
+function requireAgentHooks(machine: StateMachine): void {
+  const defined = machine.agentHooks ?? {};
+  for (const station of Object.values(machine.stations)) {
+    for (const name of station.agentHooks ?? []) {
+      if (!Object.hasOwn(defined, name)) throw new UnknownAgentHookError(name);
     }
   }
 }
