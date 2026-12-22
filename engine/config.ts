@@ -54,6 +54,8 @@ export type ConfigProblemKind =
   | "unknown-runner"
   | "runner-not-installed"
   | "unknown-validator"
+  | "unknown-agent-hook"
+  | "unsupported-agent-hook"
   | "unknown-version-control"
   | "reserved-station-name"
   | "input-name-clash";

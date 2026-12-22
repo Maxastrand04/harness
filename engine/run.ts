@@ -101,6 +101,7 @@ export class Engine {
    * @throws {InputNameClashError} The machine declares two inputs that give the same environment variable.
    * @throws {UnknownStationError} The machine's `start` or a station's `next` names a station it does not define.
    * @throws {UnknownValidatorError} A station names a validator the machine does not define.
+   * @throws {UnknownAgentHookError} A station names an agent hook the machine does not define.
    * @throws {UnknownVersionControlError} A CI validator of the machine names a module the version control table lacks.
    */
   async start(request: StartRequest): Promise<ActiveRun> {
@@ -320,6 +321,7 @@ async function continueSession(run: RunSnapshot, { session, message }: Resume, w
       model: session.model,
       allow: stationNamed(run.machine, name).allow ?? [],
       commands: commandsFor(run, briefsFor(run, wiring)),
+      agentHooks: [],
     });
   } catch (error) {
     const question = `Station "${name}" could not resume session "${session.id}": ${messageOf(error)}`;
@@ -347,6 +349,7 @@ async function startSession(run: RunSnapshot, rerun: boolean, wiring: Wiring): P
       model,
       allow: station.allow ?? [],
       commands: commandsFor(run, briefs),
+      agentHooks: [],
     });
   } catch (error) {
     const question = `Station "${name}" could not start on runner "${runner}": ${messageOf(error)}`;

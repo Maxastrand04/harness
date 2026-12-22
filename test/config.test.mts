@@ -82,6 +82,7 @@ function fakeRunners(installed: Record<string, boolean>): RunnerTable {
       async installed(): Promise<boolean> {
         return isInstalled;
       },
+      agentHookProblem: () => undefined,
     });
   }
   return runners;
@@ -731,6 +732,7 @@ describe("a runner that is not installed", () => {
         async installed(): Promise<boolean> {
           throw new Error("spawn failed");
         },
+        agentHookProblem: () => undefined,
       }),
     };
     return problems(await loadConfig({ machine: "medium", repoRoot: REPO, host, runners, versionControls: VERSION_CONTROLS }));

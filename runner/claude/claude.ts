@@ -28,6 +28,9 @@ export function claudeRunner(settings: RunnerSettings): RunnerFactory {
       const process = host.startProcess(COMMAND, ["--version"]);
       return (await readSession(process)).exit === 0;
     },
+    agentHookProblem() {
+      throw new Error("Not implemented: agentHookProblem");
+    },
   });
 }
 

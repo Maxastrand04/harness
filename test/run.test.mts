@@ -268,6 +268,7 @@ function fakeRunners(script: Record<string, Step[]>): { runners: RunnerTable; ca
       async installed() {
         return true;
       },
+      agentHookProblem: () => undefined,
     });
   }
   return { runners, calls };

@@ -1,4 +1,4 @@
-import type { Outcome } from "../engine/machine.ts";
+import type { AgentHook, Outcome } from "../engine/machine.ts";
 import type { Host } from "../host/host.ts";
 
 /** The fixed report every runner returns when a station's session ends (ADR-0005). */
@@ -72,6 +72,8 @@ export interface StationRequest {
   readonly allow: readonly string[];
   /** Shell commands the session must be able to run. The runner turns them into its own rules (ADR-0009). */
   readonly commands: readonly string[];
+  /** The agent hooks the session runs with, beside any the user has set in the CLI itself. */
+  readonly agentHooks: readonly AgentHook[];
 }
 
 /** What a runner needs to continue a station's earlier session with a new message. */
@@ -86,6 +88,8 @@ export interface ResumeRequest {
   readonly allow: readonly string[];
   /** Shell commands the session must be able to run. The runner turns them into its own rules (ADR-0009). */
   readonly commands: readonly string[];
+  /** The agent hooks the session runs with, beside any the user has set in the CLI itself. */
+  readonly agentHooks: readonly AgentHook[];
 }
 
 /**
@@ -96,7 +100,7 @@ export interface Runner {
   /**
    * Run a station in a new session and wait for it to end.
    *
-   * @param request The prompt, model and allow-list additions.
+   * @param request The prompt, model, allow-list additions and agent hooks.
    * @returns The station's report.
    * @throws {SessionFailedError} The session failed and no answer can resume it, such as a rejected model.
    */
@@ -105,7 +109,7 @@ export interface Runner {
   /**
    * Continue an earlier session with a new message and wait for it to end.
    *
-   * @param request The session id, the new message, the model and allow-list additions.
+   * @param request The session id, the new message, the model, allow-list additions and agent hooks.
    * @returns The station's report, whose `sessionId` is the one requested.
    * @throws {SessionFailedError} The session cannot be continued, such as an unknown or pruned id.
    */
@@ -119,6 +123,16 @@ export interface Runner {
    * @returns `true` when a station on this runner can start.
    */
   installed(): Promise<boolean>;
+
+  /**
+   * Say why this runner cannot run an agent hook, such as an event its CLI does
+   * not have. The config loader calls it for every agent hook a station on this
+   * runner names, before the run starts.
+   *
+   * @param hook The agent hook, as the global config defines it.
+   * @returns What is wrong, in words for the user, or `undefined` when the runner can run it.
+   */
+  agentHookProblem(hook: AgentHook): string | undefined;
 }
 
 /** Builds a runner on the host the engine runs in, so the runner can start its CLI. */

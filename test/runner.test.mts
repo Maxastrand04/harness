@@ -89,7 +89,7 @@ describe("runnerTable", () => {
       claude: { allow: ["Bash(ls)"], deny: [], extraFolders: [], budget: undefined },
     });
     const runner = runnerTable(inherited)["claude"]!(host);
-    await runner.run({ prompt: "go", model: "opus", allow: [], commands: [] });
+    await runner.run({ prompt: "go", model: "opus", allow: [], commands: [], agentHooks: [] });
     assert.equal(host.started[0]?.args.includes("Bash(ls)"), false);
   });
 
@@ -98,7 +98,7 @@ describe("runnerTable", () => {
     const runner = runnerTable({
       claude: { allow: ["Bash(make test)"], deny: [], extraFolders: [], budget: undefined },
     })["claude"]!(host);
-    await runner.run({ prompt: "go", model: "opus", allow: [], commands: [] });
+    await runner.run({ prompt: "go", model: "opus", allow: [], commands: [], agentHooks: [] });
     assert.equal(host.started[0]?.args.includes("Bash(make test)"), true);
   });
 });
