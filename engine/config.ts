@@ -1,6 +1,6 @@
 import { MissingFileError } from "../host/host.ts";
 import type { Host } from "../host/host.ts";
-import type { RunnerTable } from "../runner/runner.ts";
+import type { Runner, RunnerTable } from "../runner/runner.ts";
 import type { VersionControlTable } from "../vc/vc.ts";
 import { checkGlobal, checkRepo, escapePointer } from "./config-checks.ts";
 import type {
@@ -416,16 +416,24 @@ function validatorProblems(
   });
 }
 
+/** A runner of the runner table, with the name stations give it. */
+interface NamedRunner {
+  readonly runnerName: string;
+  readonly runner: Runner;
+}
+
+/** The station's runner and rerun runner, each once, without any the runner table lacks. */
+function runnersOf({ runner, rerunRunner = runner }: StationSource, { runners, host }: NameLookup): NamedRunner[] {
+  return [...new Set([runner, rerunRunner])].flatMap((runnerName) => {
+    const factory = ownValue(runners, runnerName);
+    return factory === undefined ? [] : [{ runnerName, runner: factory(host) }];
+  });
+}
+
+/** Check that every agent hook a station lists is defined, and that each of its runners can run it (ADR-0034). */
 function agentHookProblems(name: string, station: StationSource, lookup: NameLookup): NameProblem[] {
   const defined = lookup.config.agentHooks ?? {};
-  const runnerNames = [...new Set([station.runner, station.rerunRunner].filter((r): r is string => r !== undefined))];
-  const stationRunners = runnerNames
-    .map((runnerName) => {
-      const factory = ownValue(lookup.runners, runnerName);
-      return factory === undefined ? undefined : { runnerName, runner: factory(lookup.host) };
-    })
-    .filter((entry): entry is NonNullable<typeof entry> => entry !== undefined);
-
+  const stationRunners = runnersOf(station, lookup);
   return (station.agentHooks ?? []).flatMap((hookName, index): NameProblem[] => {
     const pointer = `${stationPointer(name)}/agentHooks/${index}`;
     const hook = ownValue(defined, hookName);

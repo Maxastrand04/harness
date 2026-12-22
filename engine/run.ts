@@ -435,12 +435,15 @@ function commandsFor(run: RunSnapshot, briefs: readonly ValidatorBrief[]): strin
 
 /** The agent hooks the current station's session runs with, in the order the station lists them. */
 function agentHooksFor(run: RunSnapshot): AgentHook[] {
-  const defined = run.machine.agentHooks ?? {};
   const listed = stationNamed(run.machine, run.current).agentHooks ?? [];
-  return listed.map((name) => {
-    if (!Object.hasOwn(defined, name)) throw new UnknownAgentHookError(name);
-    return defined[name]!;
-  });
+  return listed.map((name) => agentHookNamed(run.machine, name));
+}
+
+/** The machine's agent hook with this name. Throws `UnknownAgentHookError` when it defines none. */
+function agentHookNamed({ agentHooks = {} }: StateMachine, name: string): AgentHook {
+  const hook = Object.hasOwn(agentHooks, name) ? agentHooks[name] : undefined;
+  if (hook === undefined) throw new UnknownAgentHookError(name);
+  return hook;
 }
 
 /** Enter the visit's station, and save and show the run there, unless the run was stopped meanwhile. */
@@ -548,11 +551,8 @@ function requireValidators(machine: StateMachine): void {
 }
 
 function requireAgentHooks(machine: StateMachine): void {
-  const defined = machine.agentHooks ?? {};
   for (const station of Object.values(machine.stations)) {
-    for (const name of station.agentHooks ?? []) {
-      if (!Object.hasOwn(defined, name)) throw new UnknownAgentHookError(name);
-    }
+    for (const name of station.agentHooks ?? []) agentHookNamed(machine, name);
   }
 }
 

@@ -102,8 +102,9 @@ function guidance({ allow, deny, extraFolders }: Permissions): string {
   ].join("\n\n");
 }
 
+/** One entry under an event in the `hooks` section of Claude Code's settings. */
 interface ClaudeHookEntry {
-  readonly matcher?: string;
+  readonly matcher: string | undefined;
   readonly hooks: readonly { readonly type: "command"; readonly command: string }[];
 }
 
@@ -111,17 +112,15 @@ interface ClaudeHookEntry {
 function hookSettingsFor(agentHooks: readonly AgentHook[]): string | undefined {
   if (agentHooks.length === 0) return undefined;
   const hooks: Record<string, ClaudeHookEntry[]> = {};
-  for (const hook of agentHooks) {
-    const isStop = hook.event === "Stop";
-    const event = isStop ? "PreToolUse" : hook.event;
-    const matcher = isStop ? REPORT_TOOL : hook.matcher;
-    const entry: ClaudeHookEntry = {
-      ...(matcher === undefined ? {} : { matcher }),
-      hooks: [{ type: "command", command: hook.command }],
-    };
-    (hooks[event] ??= []).push(entry);
+  for (const { event, matcher, command } of agentHooks.map(asClaudeHook)) {
+    (hooks[event] ??= []).push({ matcher, hooks: [{ type: "command", command }] });
   }
   return JSON.stringify({ hooks });
+}
+
+/** The hook as Claude Code has to get it. A `Stop` hook moves to the call that hands in the report (ADR-0035). */
+function asClaudeHook(hook: AgentHook): AgentHook {
+  return hook.event === "Stop" ? { ...hook, event: "PreToolUse", matcher: REPORT_TOOL } : hook;
 }
 
 function argumentsFor(
