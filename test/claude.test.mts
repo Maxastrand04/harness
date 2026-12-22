@@ -2,6 +2,7 @@ import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 
 import type { RunnerSettings } from "../engine/config.ts";
+import type { AgentHook } from "../engine/machine.ts";
 import type { RunSnapshot } from "../engine/snapshot.ts";
 import type { Host, HostProcess } from "../host/host.ts";
 import { claudeRunner } from "../runner/claude/claude.ts";
@@ -153,9 +154,10 @@ async function startArgs(
   changes: Partial<RunnerSettings> = {},
   allow: string[] = [],
   commands: string[] = [],
+  agentHooks: AgentHook[] = [],
 ): Promise<readonly string[]> {
   const host = new FakeHost(session());
-  await runnerOn(host, changes).run({ prompt: "Do it.", model: "sonnet", allow, commands, agentHooks: [] });
+  await runnerOn(host, changes).run({ prompt: "Do it.", model: "sonnet", allow, commands, agentHooks });
   return host.started[0]?.args ?? [];
 }
 
@@ -164,9 +166,10 @@ async function resumeArgs(
   changes: Partial<RunnerSettings> = {},
   allow: string[] = [],
   commands: string[] = [],
+  agentHooks: AgentHook[] = [],
 ): Promise<readonly string[]> {
   const host = new FakeHost(session());
-  await runnerOn(host, changes).resume({ sessionId: SESSION, prompt: "Use Postgres.", model: "sonnet", allow, commands, agentHooks: [] });
+  await runnerOn(host, changes).resume({ sessionId: SESSION, prompt: "Use Postgres.", model: "sonnet", allow, commands, agentHooks });
   return host.started[0]?.args ?? [];
 }
 
@@ -656,6 +659,11 @@ describe("the denied calls of a report", () => {
     const command = "git status & curl example.com";
     assert.deepEqual(await denied(refused(["Bash", { command }])), [{ tool: "Bash", target: command }]);
   });
+
+  test("leave out a refused StructuredOutput call", async () => {
+    /** A report refused by a Stop hook is not a denied call. */
+    assert.deepEqual(await denied(refused(["StructuredOutput", { result: "pass" }])), []);
+  });
 });
 
 describe("resuming a Claude session", () => {
@@ -856,4 +864,54 @@ describe("checking whether Claude is installed", () => {
     const host = new FakeHost({ lines: ["2.1.348 (Claude Code)"], exit: 0 });
     assert.equal(await runnerOn(host).installed(), true);
   });
+});
+
+describe("the agent hooks of a session", () => {
+  const guard: AgentHook = { event: "PreToolUse", matcher: "Edit|Write", command: "guard.py" };
+  const pushed: AgentHook = { event: "Stop", command: "check-pushed.sh" };
+
+  test("omits --settings when the station has no agent hooks", async () => {
+    assert.ok(!(await startArgs()).includes("--settings"));
+  });
+
+  test("passes the station's agent hooks through --settings in a new session", async () => {
+    const [raw = "null"] = valuesOf(await startArgs({}, [], [], [guard]), "--settings");
+    assert.deepEqual(JSON.parse(raw), {
+      hooks: { PreToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: "guard.py" }] }] },
+    });
+  });
+
+  test("passes the station's agent hooks through --settings in a resumed session", async () => {
+    const [raw = "null"] = valuesOf(await resumeArgs({}, [], [], [guard]), "--settings");
+    assert.deepEqual(JSON.parse(raw), {
+      hooks: { PreToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: "guard.py" }] }] },
+    });
+  });
+
+  test("maps a Stop agent hook to PreToolUse on StructuredOutput", async () => {
+    const [raw = "null"] = valuesOf(await startArgs({}, [], [], [pushed]), "--settings");
+    assert.deepEqual(JSON.parse(raw), {
+      hooks: { PreToolUse: [{ matcher: "StructuredOutput", hooks: [{ type: "command", command: "check-pushed.sh" }] }] },
+    });
+  });
+});
+
+describe("which agent hooks the Claude runner can run", () => {
+  function claudeProblem(event: string): string | undefined {
+    return runnerOn(new FakeHost()).agentHookProblem({ event, command: "true" });
+  }
+
+  for (const event of ["PreToolUse", "PostToolUse", "Stop", "SubagentStop", "SessionStart", "UserPromptSubmit"]) {
+    test(`Claude can run an agent hook on ${event}`, () => {
+      /** An event Claude Code has gives no problem. */
+      assert.equal(claudeProblem(event), undefined);
+    });
+  }
+
+  for (const event of ["PreTolUse", "preToolUse", "toString"]) {
+    test(`Claude cannot run an agent hook on ${event}, and the reason names it`, () => {
+      /** Claude Code itself drops an unknown event without a word. */
+      assert.match(claudeProblem(event) ?? "", new RegExp(event));
+    });
+  }
 });

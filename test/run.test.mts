@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { setImmediate as turn } from "node:timers/promises";
 
 import type { Host, HostProcess, ProcessEnvironment } from "../host/host.ts";
-import type { StateMachine, StationDefinition } from "../engine/machine.ts";
+import type { AgentHook, StateMachine, StationDefinition } from "../engine/machine.ts";
 import type { RunSnapshot } from "../engine/snapshot.ts";
 import type {
   DeniedCall,
@@ -23,6 +23,7 @@ import { MissingInputError } from "../engine/errors/missing-input.ts";
 import { NoHaltedRunError } from "../engine/errors/no-halted-run.ts";
 import { NoUnfinishedRunError } from "../engine/errors/no-unfinished-run.ts";
 import { RunInProgressError } from "../engine/errors/run-in-progress.ts";
+import { UnknownAgentHookError } from "../engine/errors/unknown-agent-hook.ts";
 import { UnknownInputError } from "../engine/errors/unknown-input.ts";
 import { UnknownRunnerError } from "../engine/errors/unknown-runner.ts";
 import { UnknownStationError } from "../engine/errors/unknown-station.ts";
@@ -210,6 +211,7 @@ interface Call {
   readonly model: string;
   readonly allow: readonly string[];
   readonly commands: readonly string[];
+  readonly agentHooks: readonly AgentHook[];
   readonly sessionId: string | undefined;
 }
 
@@ -2355,5 +2357,66 @@ describe("recording when a station started", () => {
     releaseNow(2_000);
     await Promise.all([ending, finished]);
     assert.deepEqual(stored(host, id).stations, { plan: "stopped", build: "pending" });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Agent hooks
+// ---------------------------------------------------------------------------
+
+const GUARD_HOOK: AgentHook = { event: "PreToolUse", matcher: "Edit|Write", command: "guard.py --allow-new" };
+const PUSHED_HOOK: AgentHook = { event: "Stop", command: "check-pushed.sh" };
+
+function machineWithHooks(stations: Record<string, StationSpec>): StateMachine {
+  return { ...machine(stations), agentHooks: { guard: GUARD_HOOK, pushed: PUSHED_HOOK } };
+}
+
+describe("agent hooks in a run", () => {
+  test("a station's session gets the agent hooks the station lists, and no others", async () => {
+    /** The runner gets full definitions, since it never sees the config. */
+    const { runners, calls } = fakeRunners({ fake: [pass()] });
+    await runToStop(machineWithHooks({ build: { agentHooks: ["guard"] } }), new FakeHost(), runners);
+    assert.deepEqual(calls[0]?.agentHooks, [GUARD_HOOK]);
+  });
+
+  test("a session gets its agent hooks in the order the station lists them", async () => {
+    /** The runner can then pass that order on. */
+    const { runners, calls } = fakeRunners({ fake: [pass()] });
+    await runToStop(machineWithHooks({ build: { agentHooks: ["pushed", "guard"] } }), new FakeHost(), runners);
+    assert.deepEqual(calls[0]?.agentHooks, [PUSHED_HOOK, GUARD_HOOK]);
+  });
+
+  test("a station with no agent hooks passes an empty list to its session", async () => {
+    const { runners, calls } = fakeRunners({ fake: [pass()] });
+    await runToStop(machine(ONE_STATION), new FakeHost(), runners);
+    assert.deepEqual(calls[0]?.agentHooks, []);
+  });
+
+  test("a session resumed after a halt gets the same agent hooks", async () => {
+    /** An answer never lifts a guard. */
+    const host = new FakeHost();
+    const { runners, calls } = fakeRunners({ fake: [halt("Which?"), pass()] });
+    const { id } = await runToStop(machineWithHooks({ build: { agentHooks: ["guard", "pushed"] } }), host, runners);
+    await answerToStop(id, "This one.", host, runners);
+    assert.deepEqual(calls[1]?.agentHooks, [GUARD_HOOK, PUSHED_HOOK]);
+  });
+
+  test("a run is refused when a station names an agent hook the machine does not define", async () => {
+    /** A missing guard stops the run before any session starts. */
+    const { runners } = fakeRunners({ fake: [pass()] });
+    const run = start(new Engine(new FakeHost()), machineWithHooks({ build: { agentHooks: ["gaurd"] } }), runners);
+    await assert.rejects(run, UnknownAgentHookError);
+  });
+
+  test("a run is refused when a station names an agent hook like an inherited object property", async () => {
+    const { runners } = fakeRunners({ fake: [pass()] });
+    const run = start(new Engine(new FakeHost()), machineWithHooks({ build: { agentHooks: ["toString"] } }), runners);
+    await assert.rejects(run, UnknownAgentHookError);
+  });
+
+  test("a run is refused when a later station names an unknown agent hook", async () => {
+    const { runners } = fakeRunners({ fake: [pass(), pass()] });
+    const m = machineWithHooks({ plan: { next: { pass: "build" } }, build: { agentHooks: ["gaurd"] } });
+    await assert.rejects(start(new Engine(new FakeHost()), m, runners), UnknownAgentHookError);
   });
 });
