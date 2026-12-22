@@ -27,6 +27,8 @@ export interface StationDefinition {
   readonly rerunModel?: string;
   /** Allow-list entries this station adds to its runner's own list (ADR-0002). */
   readonly allow?: readonly string[];
+  /** The agent hooks this station's sessions run with. Each is a key in the machine's `agentHooks`. */
+  readonly agentHooks?: readonly string[];
   /** The validators that judge this station, in the order they run. Each is a key in the machine's `validators`. */
   readonly validators?: readonly string[];
   /** What happens when a validator fails. Defaults to `fail`. */
@@ -47,6 +49,19 @@ export interface StationDefinition {
  * version control table (ADR-0009, ADR-0023).
  */
 export type ValidatorDefinition = { readonly command: string } | { readonly ci: string };
+
+/**
+ * A shell command the runner's CLI runs by itself when something happens in a
+ * station's session, such as before a tool call.
+ */
+export interface AgentHook {
+  /** When the hook runs, in the runner's own spelling, such as `PreToolUse` or `Stop`. */
+  readonly event: string;
+  /** What the event has to be about, in the runner's own syntax, such as `Edit|Write`. Defaults to everything. */
+  readonly matcher?: string;
+  /** The shell command, exactly as the config file spells it. */
+  readonly command: string;
+}
 
 /** One input a state machine declares (ADR-0012). */
 export interface InputDeclaration {
@@ -78,6 +93,8 @@ export interface StateMachine {
    * machine's own, with the repo config's winning on a name clash (ADR-0010).
    */
   readonly validators: Readonly<Record<string, ValidatorDefinition>>;
+  /** Every agent hook a station of this machine may name, keyed by its name. Defaults to none. */
+  readonly agentHooks?: Readonly<Record<string, AgentHook>>;
 }
 
 /**

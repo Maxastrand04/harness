@@ -8,6 +8,7 @@ import type { Runner, RunnerTable, StationReport } from "../runner/runner.ts";
 import { loadConfig, readKeybindings } from "../engine/config.ts";
 import type { ConfigProblem, KeybindingsResult, LoadResult, LoadedConfig } from "../engine/config.ts";
 import { RESUME } from "../engine/machine.ts";
+import type { AgentHook } from "../engine/machine.ts";
 import type { VersionControlFactory, VersionControlTable } from "../vc/vc.ts";
 
 // ---------------------------------------------------------------------------
@@ -68,8 +69,8 @@ class FakeHost implements Host {
   }
 }
 
-/** Runners that pass every station. `installed` says which report themselves installed. */
-function fakeRunners(installed: Record<string, boolean>): RunnerTable {
+/** Runners that pass every station. `installed` says which report themselves installed, `hookProblems` gives any agent hook refusal per runner. */
+function fakeRunners(installed: Record<string, boolean>, hookProblems: Record<string, string> = {}): RunnerTable {
   const runners: Record<string, RunnerTable[string]> = {};
   for (const [name, isInstalled] of Object.entries(installed)) {
     runners[name] = (): Runner => ({
@@ -82,6 +83,7 @@ function fakeRunners(installed: Record<string, boolean>): RunnerTable {
       async installed(): Promise<boolean> {
         return isInstalled;
       },
+      agentHookProblem: () => hookProblems[name],
     });
   }
   return runners;
@@ -135,6 +137,7 @@ interface Setup {
   readonly repo?: Json | string;
   readonly env?: Record<string, string>;
   readonly installed?: Record<string, boolean>;
+  readonly hookProblems?: Record<string, string>;
   readonly machine?: string;
   readonly at?: string;
   readonly repoRoot?: string;
@@ -149,7 +152,7 @@ async function load(setup: Setup = {}): Promise<LoadResult> {
     host.files.set(REPO_PATH, typeof setup.repo === "string" ? setup.repo : JSON.stringify(setup.repo));
   }
   for (const [name, value] of Object.entries(setup.env ?? {})) host.env.set(name, value);
-  const runners = fakeRunners(setup.installed ?? { claude: true, codex: true });
+  const runners = fakeRunners(setup.installed ?? { claude: true, codex: true }, setup.hookProblems);
   return loadConfig({
     machine: setup.machine ?? "medium",
     repoRoot: setup.repoRoot ?? REPO,
@@ -731,6 +734,7 @@ describe("a runner that is not installed", () => {
         async installed(): Promise<boolean> {
           throw new Error("spawn failed");
         },
+        agentHookProblem: () => undefined,
       }),
     };
     return problems(await loadConfig({ machine: "medium", repoRoot: REPO, host, runners, versionControls: VERSION_CONTROLS }));
@@ -834,6 +838,117 @@ describe("a state machine's input names", () => {
     const result = await load({ global: configWithInputs(["ticket"], ["test-command", "test_command"]) });
     assert.deepEqual(kinds(result), ["input-name-clash"]);
   });
+});
+
+// ---------------------------------------------------------------------------
+// Agent hooks
+// ---------------------------------------------------------------------------
+
+const GUARD_HOOK: AgentHook = { event: "PreToolUse", matcher: "Edit|Write", command: "guard.py --allow-new" };
+const PUSHED_HOOK: AgentHook = { event: "Stop", command: "check-pushed.sh" };
+
+/** The global config with these agent hooks defined, and `implement` listing `listed`. */
+function configWithHooks(defined: Json, listed: unknown = Object.keys(defined), station: Json = {}): Json {
+  const config = globalConfig();
+  config["agentHooks"] = defined;
+  config["stations"].implement = { ...config["stations"].implement, agentHooks: listed, ...station };
+  return config;
+}
+
+function placed(result: LoadResult): [kind: string, pointer: string][] {
+  return problems(result).map(({ kind, pointer }) => [kind, pointer]);
+}
+
+describe("agent hooks in the global config", () => {
+  test("a station carries the agent hooks it lists", async () => {
+    /** The names reach the machine in the order the station lists them. */
+    const result = await load({ global: configWithHooks({ guard: GUARD_HOOK, pushed: PUSHED_HOOK }, ["pushed", "guard"]) });
+    assert.deepEqual(loaded(result).machine.stations["implement"]?.agentHooks, ["pushed", "guard"]);
+  });
+
+  test("the machine carries each agent hook as the config defines it", async () => {
+    /** The event, matcher and command arrive unchanged. */
+    const result = await load({ global: configWithHooks({ guard: GUARD_HOOK, pushed: PUSHED_HOOK }) });
+    assert.deepEqual(loaded(result).machine.agentHooks, { guard: GUARD_HOOK, pushed: PUSHED_HOOK });
+  });
+
+  test("a station that names an undefined agent hook is refused", async () => {
+    /** The problem points at the name in the station's list. */
+    const result = await load({ global: configWithHooks({ guard: GUARD_HOOK }, ["guard", "gaurd"]) });
+    assert.deepEqual(placed(result), [["unknown-agent-hook", "/stations/implement/agentHooks/1"]]);
+  });
+
+  test("an undefined agent hook's problem names it", async () => {
+    /** The user can see which name is misspelled. */
+    const [problem] = problems(await load({ global: configWithHooks({ guard: GUARD_HOOK }, ["gaurd"]) }));
+    assert.match(problem?.message ?? "", /"gaurd"/);
+  });
+
+  test("an agent hook named like a built-in object property is still undefined", async () => {
+    /** Only names the config itself defines count. */
+    const result = await load({ global: configWithHooks({ guard: GUARD_HOOK }, ["toString"]) });
+    assert.deepEqual(placed(result), [["unknown-agent-hook", "/stations/implement/agentHooks/0"]]);
+  });
+
+  test("an agent hook the station's runner cannot run is refused", async () => {
+    /** The problem points at the hook in the station's list. */
+    const result = await load({ global: configWithHooks({ guard: GUARD_HOOK }), hookProblems: { claude: "no such event" } });
+    assert.deepEqual(placed(result), [["unsupported-agent-hook", "/stations/implement/agentHooks/0"]]);
+  });
+
+  test("an agent hook the station's rerun runner cannot run is refused", async () => {
+    /** A rerun would otherwise go on without the hook. */
+    const result = await load({
+      global: configWithHooks({ guard: GUARD_HOOK }, ["guard"], { rerunRunner: "codex" }),
+      hookProblems: { codex: "no hooks" },
+    });
+    assert.deepEqual(placed(result), [["unsupported-agent-hook", "/stations/implement/agentHooks/0"]]);
+  });
+
+  test("an unsupported agent hook's problem gives the runner's reason", async () => {
+    /** Only the runner knows what is wrong with the hook. */
+    const [problem] = problems(
+      await load({
+        global: configWithHooks({ guard: GUARD_HOOK }),
+        hookProblems: { claude: "it has no event PreTolUse" },
+      }),
+    );
+    assert.match(problem?.message ?? "", /it has no event PreTolUse/);
+  });
+
+  test("an agent hook no station lists is not held against the runner", async () => {
+    /** A hook meant for another runner may sit unused in the config. */
+    const result = await load({ global: configWithHooks({ guard: GUARD_HOOK }, []), hookProblems: { claude: "no hooks" } });
+    assert.deepEqual(loaded(result).machine.stations["implement"]?.agentHooks, []);
+  });
+
+  test("a station with an agent hook on a missing runner is still refused as not installed", async () => {
+    /** Checking hooks skips a runner the runner table lacks. */
+    const result = await load({
+      global: configWithHooks({ guard: GUARD_HOOK }),
+      installed: { codex: true },
+    });
+    assert.deepEqual(kinds(result), ["runner-not-installed"]);
+  });
+});
+
+describe("an agent hook written wrong", () => {
+  const cases: [what: string, source: Json, pointer: string][] = [
+    ["with no event", configWithHooks({ guard: { command: "guard.py" } }), "/agentHooks/guard"],
+    ["with no command", configWithHooks({ guard: { event: "Stop" } }), "/agentHooks/guard"],
+    ["with an empty event", configWithHooks({ guard: { ...GUARD_HOOK, event: "" } }), "/agentHooks/guard/event"],
+    ["with an empty command", configWithHooks({ guard: { ...GUARD_HOOK, command: "" } }), "/agentHooks/guard/command"],
+    ["with a matcher that is not text", configWithHooks({ guard: { ...GUARD_HOOK, matcher: ["Edit"] } }), "/agentHooks/guard/matcher"],
+    ["with a key the file does not accept", configWithHooks({ guard: { ...GUARD_HOOK, when: "now" } }), "/agentHooks/guard/when"],
+    ["that is only a path", configWithHooks({ guard: "guard.py" }), "/agentHooks/guard"],
+    ["as an empty name in a station's list", configWithHooks({ guard: GUARD_HOOK }, [""]), "/stations/implement/agentHooks/0"],
+  ];
+  for (const [what, source, pointer] of cases) {
+    test(`an agent hook ${what} is refused where it stands`, async () => {
+      /** The schema problem points at the value at fault, and there is no other. */
+      assert.deepEqual(placed(await load({ global: source })), [["schema", pointer]]);
+    });
+  }
 });
 
 // ---------------------------------------------------------------------------

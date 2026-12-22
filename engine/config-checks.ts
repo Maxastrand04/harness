@@ -1,5 +1,5 @@
 import { INPUT_NAME_PATTERN } from "./inputs.ts";
-import type { InputDeclaration, StationDefinition, ValidatorDefinition, ValidatorFailAction } from "./machine.ts";
+import type { AgentHook, InputDeclaration, StationDefinition, ValidatorDefinition, ValidatorFailAction } from "./machine.ts";
 
 /** One runner's entry in the global config, before its missing lists are filled in. */
 export interface RunnerSource {
@@ -30,6 +30,7 @@ export interface GlobalConfig {
   readonly stations: Readonly<Record<string, StationSource>>;
   readonly stateMachines: Readonly<Record<string, MachineSource>>;
   readonly keybindings?: Readonly<Record<string, string>>;
+  readonly agentHooks?: Readonly<Record<string, AgentHook>>;
   readonly onValidatorFail?: ValidatorFailAction;
   readonly stationRules?: readonly string[];
   readonly hosts?: Readonly<Record<string, unknown>>;
@@ -140,6 +141,12 @@ const runner = object({
   extra: false,
 });
 
+const agentHook = object({
+  required: ["event", "command"],
+  props: { event: nonEmptyText, matcher: anyText, command: nonEmptyText },
+  extra: false,
+});
+
 const station = object({
   required: ["skill", "runner", "model"],
   props: {
@@ -149,6 +156,7 @@ const station = object({
     rerunRunner: nonEmptyText,
     rerunModel: nonEmptyText,
     allow: names,
+    agentHooks: names,
     validators: names,
     onValidatorFail: validatorFailAction,
   },
@@ -185,6 +193,7 @@ export const checkGlobal: Check = object({
     runners: object({ extra: runner }),
     stations: object({ extra: station }),
     stateMachines: object({ extra: stateMachine }),
+    agentHooks: object({ extra: agentHook }),
     keybindings: object({ extra: anyText }),
     stationRules: names,
     onValidatorFail: validatorFailAction,

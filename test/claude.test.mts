@@ -2,6 +2,7 @@ import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 
 import type { RunnerSettings } from "../engine/config.ts";
+import type { AgentHook } from "../engine/machine.ts";
 import type { RunSnapshot } from "../engine/snapshot.ts";
 import type { Host, HostProcess } from "../host/host.ts";
 import { claudeRunner } from "../runner/claude/claude.ts";
@@ -141,7 +142,7 @@ function runnerOn(host: FakeHost, changes: Partial<RunnerSettings> = {}): Runner
 
 /** Run one station on a scripted session and give back its report. */
 function report(script: Script, changes: Partial<RunnerSettings> = {}, allow: string[] = []): Promise<StationReport> {
-  return runnerOn(new FakeHost(script), changes).run({ prompt: "Do it.", model: "sonnet", allow, commands: [] });
+  return runnerOn(new FakeHost(script), changes).run({ prompt: "Do it.", model: "sonnet", allow, commands: [], agentHooks: [] });
 }
 
 async function denied(script: Script, changes: Partial<RunnerSettings> = {}, allow: string[] = []): Promise<readonly DeniedCall[]> {
@@ -153,9 +154,10 @@ async function startArgs(
   changes: Partial<RunnerSettings> = {},
   allow: string[] = [],
   commands: string[] = [],
+  agentHooks: AgentHook[] = [],
 ): Promise<readonly string[]> {
   const host = new FakeHost(session());
-  await runnerOn(host, changes).run({ prompt: "Do it.", model: "sonnet", allow, commands });
+  await runnerOn(host, changes).run({ prompt: "Do it.", model: "sonnet", allow, commands, agentHooks });
   return host.started[0]?.args ?? [];
 }
 
@@ -164,9 +166,10 @@ async function resumeArgs(
   changes: Partial<RunnerSettings> = {},
   allow: string[] = [],
   commands: string[] = [],
+  agentHooks: AgentHook[] = [],
 ): Promise<readonly string[]> {
   const host = new FakeHost(session());
-  await runnerOn(host, changes).resume({ sessionId: SESSION, prompt: "Use Postgres.", model: "sonnet", allow, commands });
+  await runnerOn(host, changes).resume({ sessionId: SESSION, prompt: "Use Postgres.", model: "sonnet", allow, commands, agentHooks });
   return host.started[0]?.args ?? [];
 }
 
@@ -199,7 +202,7 @@ describe("starting a Claude session", () => {
   test("starts the claude command", async () => {
     /** A station runs in Claude Code. */
     const host = new FakeHost(session());
-    await runnerOn(host).run({ prompt: "Do it.", model: "sonnet", allow: [], commands: [] });
+    await runnerOn(host).run({ prompt: "Do it.", model: "sonnet", allow: [], commands: [], agentHooks: [] });
     assert.deepEqual(host.started.map((process) => process.command), ["claude"]);
   });
 
@@ -656,6 +659,11 @@ describe("the denied calls of a report", () => {
     const command = "git status & curl example.com";
     assert.deepEqual(await denied(refused(["Bash", { command }])), [{ tool: "Bash", target: command }]);
   });
+
+  test("leave out a refused StructuredOutput call", async () => {
+    /** A report refused by a Stop hook is not a denied call. */
+    assert.deepEqual(await denied(refused(["StructuredOutput", { result: "pass" }])), []);
+  });
 });
 
 describe("resuming a Claude session", () => {
@@ -689,7 +697,7 @@ describe("resuming a Claude session", () => {
   test("returns the resumed session's report", async () => {
     /** The engine gets the outcome the session reached after the answer. */
     const runner = runnerOn(new FakeHost(session({ ...PASS, reason: "used Postgres" })));
-    const resumed = await runner.resume({ sessionId: SESSION, prompt: "Use Postgres.", model: "sonnet", allow: [], commands: [] });
+    const resumed = await runner.resume({ sessionId: SESSION, prompt: "Use Postgres.", model: "sonnet", allow: [], commands: [], agentHooks: [] });
     assert.equal(resumed.reason, "used Postgres");
   });
 
@@ -703,14 +711,14 @@ describe("resuming a Claude session", () => {
       startup_failure_reason: "resume_target_not_found",
     });
     const runner = runnerOn(new FakeHost({ lines: [line, last], exit: 1 }));
-    const error = await failure(runner.resume({ sessionId: SESSION, prompt: "Go on.", model: "sonnet", allow: [], commands: [] }));
+    const error = await failure(runner.resume({ sessionId: SESSION, prompt: "Go on.", model: "sonnet", allow: [], commands: [], agentHooks: [] }));
     assert.equal(error.printed, line);
   });
 
   test("fails when Claude starts a different session", async () => {
     /** A fresh session's report never stands in for the one asked for (ADR-0013). */
     const runner = runnerOn(new FakeHost(session(PASS, {}, "11111111-1111-4111-8111-111111111111")));
-    await failure(runner.resume({ sessionId: SESSION, prompt: "Go on.", model: "sonnet", allow: [], commands: [] }));
+    await failure(runner.resume({ sessionId: SESSION, prompt: "Go on.", model: "sonnet", allow: [], commands: [], agentHooks: [] }));
   });
 });
 
@@ -718,7 +726,7 @@ describe("a model Claude rejects", () => {
   test("fails the session, naming the model", async () => {
     /** The user learns which model to fix in the config. */
     const runner = runnerOn(new FakeHost(modelRejected()));
-    const error = await failure(runner.run({ prompt: "Do it.", model: "no-such-model", allow: [], commands: [] }));
+    const error = await failure(runner.run({ prompt: "Do it.", model: "no-such-model", allow: [], commands: [], agentHooks: [] }));
     assert.match(error.message, /no-such-model/);
   });
 
@@ -856,4 +864,72 @@ describe("checking whether Claude is installed", () => {
     const host = new FakeHost({ lines: ["2.1.348 (Claude Code)"], exit: 0 });
     assert.equal(await runnerOn(host).installed(), true);
   });
+});
+
+describe("the agent hooks of a session", () => {
+  const guard: AgentHook = { event: "PreToolUse", matcher: "Edit|Write", command: "guard.py" };
+  const pushed: AgentHook = { event: "Stop", command: "check-pushed.sh" };
+
+  test("omits --settings when the station has no agent hooks", async () => {
+    assert.ok(!(await startArgs()).includes("--settings"));
+  });
+
+  test("passes the station's agent hooks through --settings in a new session", async () => {
+    const [raw = "null"] = valuesOf(await startArgs({}, [], [], [guard]), "--settings");
+    assert.deepEqual(JSON.parse(raw), {
+      hooks: { PreToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: "guard.py" }] }] },
+    });
+  });
+
+  test("passes the station's agent hooks through --settings in a resumed session", async () => {
+    const [raw = "null"] = valuesOf(await resumeArgs({}, [], [], [guard]), "--settings");
+    assert.deepEqual(JSON.parse(raw), {
+      hooks: { PreToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: "guard.py" }] }] },
+    });
+  });
+
+  test("maps a Stop agent hook to PreToolUse on StructuredOutput", async () => {
+    const [raw = "null"] = valuesOf(await startArgs({}, [], [], [pushed]), "--settings");
+    assert.deepEqual(JSON.parse(raw), {
+      hooks: { PreToolUse: [{ matcher: "StructuredOutput", hooks: [{ type: "command", command: "check-pushed.sh" }] }] },
+    });
+  });
+
+  test("replaces a matcher set on a Stop agent hook with StructuredOutput", async () => {
+    const withMatcher: AgentHook = { ...pushed, matcher: "Bash" };
+    const [raw = "null"] = valuesOf(await startArgs({}, [], [], [withMatcher]), "--settings");
+    assert.deepEqual(JSON.parse(raw), {
+      hooks: { PreToolUse: [{ matcher: "StructuredOutput", hooks: [{ type: "command", command: "check-pushed.sh" }] }] },
+    });
+  });
+});
+
+describe("which agent hooks the Claude runner can run", () => {
+  function claudeProblem(event: string): string | undefined {
+    return runnerOn(new FakeHost()).agentHookProblem({ event, command: "true" });
+  }
+
+  for (const event of [
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolBatch",
+    "Stop",
+    "Interrupt",
+    "SubagentStop",
+    "Setup",
+    "SessionStart",
+    "UserPromptSubmit",
+  ]) {
+    test(`Claude can run an agent hook on ${event}`, () => {
+      /** An event Claude Code has gives no problem. */
+      assert.equal(claudeProblem(event), undefined);
+    });
+  }
+
+  for (const event of ["PreTolUse", "preToolUse", "toString"]) {
+    test(`Claude cannot run an agent hook on ${event}, and the reason names it`, () => {
+      /** Claude Code itself drops an unknown event without a word. */
+      assert.match(claudeProblem(event) ?? "", new RegExp(event));
+    });
+  }
 });

@@ -8,6 +8,7 @@ import { MissingInputError } from "./errors/missing-input.ts";
 import { NoHaltedRunError } from "./errors/no-halted-run.ts";
 import { NoUnfinishedRunError } from "./errors/no-unfinished-run.ts";
 import { RunInProgressError } from "./errors/run-in-progress.ts";
+import { UnknownAgentHookError } from "./errors/unknown-agent-hook.ts";
 import { UnknownInputError } from "./errors/unknown-input.ts";
 import { UnknownRunnerError } from "./errors/unknown-runner.ts";
 import { UnknownStationError } from "./errors/unknown-station.ts";
@@ -16,7 +17,7 @@ import { INPUT_NAME_PATTERN, findInputClashes, inputEnvironment } from "./inputs
 import { LiveRun } from "./live.ts";
 import { messageOf } from "./message.ts";
 import { RESUME, stationNamed } from "./machine.ts";
-import type { Outcome, StateMachine } from "./machine.ts";
+import type { AgentHook, Outcome, StateMachine } from "./machine.ts";
 import { failureBlock, stationPrompt } from "./prompt.ts";
 import type { CarriedFailure, RunOutcome, RunSnapshot, SessionRef } from "./snapshot.ts";
 import { requireVersionControls, runValidators, validatorBriefs } from "./validator.ts";
@@ -101,6 +102,7 @@ export class Engine {
    * @throws {InputNameClashError} The machine declares two inputs that give the same environment variable.
    * @throws {UnknownStationError} The machine's `start` or a station's `next` names a station it does not define.
    * @throws {UnknownValidatorError} A station names a validator the machine does not define.
+   * @throws {UnknownAgentHookError} A station names an agent hook the machine does not define.
    * @throws {UnknownVersionControlError} A CI validator of the machine names a module the version control table lacks.
    */
   async start(request: StartRequest): Promise<ActiveRun> {
@@ -320,6 +322,7 @@ async function continueSession(run: RunSnapshot, { session, message }: Resume, w
       model: session.model,
       allow: stationNamed(run.machine, name).allow ?? [],
       commands: commandsFor(run, briefsFor(run, wiring)),
+      agentHooks: agentHooksFor(run),
     });
   } catch (error) {
     const question = `Station "${name}" could not resume session "${session.id}": ${messageOf(error)}`;
@@ -347,6 +350,7 @@ async function startSession(run: RunSnapshot, rerun: boolean, wiring: Wiring): P
       model,
       allow: station.allow ?? [],
       commands: commandsFor(run, briefs),
+      agentHooks: agentHooksFor(run),
     });
   } catch (error) {
     const question = `Station "${name}" could not start on runner "${runner}": ${messageOf(error)}`;
@@ -429,6 +433,19 @@ function commandsFor(run: RunSnapshot, briefs: readonly ValidatorBrief[]): strin
   return [...new Set([...briefs, ...carried].flatMap(({ commands }) => commands))];
 }
 
+/** The agent hooks the current station's session runs with, in the order the station lists them. */
+function agentHooksFor(run: RunSnapshot): AgentHook[] {
+  const listed = stationNamed(run.machine, run.current).agentHooks ?? [];
+  return listed.map((name) => agentHookNamed(run.machine, name));
+}
+
+/** The machine's agent hook with this name. Throws `UnknownAgentHookError` when it defines none. */
+function agentHookNamed({ agentHooks = {} }: StateMachine, name: string): AgentHook {
+  const hook = Object.hasOwn(agentHooks, name) ? agentHooks[name] : undefined;
+  if (hook === undefined) throw new UnknownAgentHookError(name);
+  return hook;
+}
+
 /** Enter the visit's station, and save and show the run there, unless the run was stopped meanwhile. */
 async function enter(visit: Visit, { host, live }: Pick<Wiring, "host" | "live">): Promise<RunSnapshot | undefined> {
   const now = await host.now();
@@ -500,6 +517,7 @@ function requireStartable({ machine, inputs, runners, versionControls }: StartRe
   requireRunners(machine, runners);
   requireStations(machine);
   requireValidators(machine);
+  requireAgentHooks(machine);
   requireVersionControls(machine, versionControls);
   requireInputNames(machine);
   requireInputs(machine, inputs);
@@ -529,6 +547,12 @@ function requireValidators(machine: StateMachine): void {
     for (const name of station.validators ?? []) {
       if (!Object.hasOwn(machine.validators, name)) throw new UnknownValidatorError(name);
     }
+  }
+}
+
+function requireAgentHooks(machine: StateMachine): void {
+  for (const station of Object.values(machine.stations)) {
+    for (const name of station.agentHooks ?? []) agentHookNamed(machine, name);
   }
 }
 

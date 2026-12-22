@@ -1,6 +1,6 @@
 import { MissingFileError } from "../host/host.ts";
 import type { Host } from "../host/host.ts";
-import type { RunnerTable } from "../runner/runner.ts";
+import type { Runner, RunnerTable } from "../runner/runner.ts";
 import type { VersionControlTable } from "../vc/vc.ts";
 import { checkGlobal, checkRepo, escapePointer } from "./config-checks.ts";
 import type {
@@ -54,6 +54,8 @@ export type ConfigProblemKind =
   | "unknown-runner"
   | "runner-not-installed"
   | "unknown-validator"
+  | "unknown-agent-hook"
+  | "unsupported-agent-hook"
   | "unknown-version-control"
   | "reserved-station-name"
   | "input-name-clash";
@@ -341,6 +343,7 @@ async function nameProblems(lookup: NameLookup): Promise<NameProblem[]> {
     }
     problems.push(...(await runnerProblems(name, station, lookup, askedRunners)));
     problems.push(...validatorProblems(name, station, validators));
+    problems.push(...agentHookProblems(name, station, lookup));
   }
   return problems;
 }
@@ -413,6 +416,40 @@ function validatorProblems(
   });
 }
 
+/** A runner of the runner table, with the name stations give it. */
+interface NamedRunner {
+  readonly runnerName: string;
+  readonly runner: Runner;
+}
+
+/** The station's runner and rerun runner, each once, without any the runner table lacks. */
+function runnersOf({ runner, rerunRunner = runner }: StationSource, { runners, host }: NameLookup): NamedRunner[] {
+  return [...new Set([runner, rerunRunner])].flatMap((runnerName) => {
+    const factory = ownValue(runners, runnerName);
+    return factory === undefined ? [] : [{ runnerName, runner: factory(host) }];
+  });
+}
+
+/** Check that every agent hook a station lists is defined, and that each of its runners can run it (ADR-0034). */
+function agentHookProblems(name: string, station: StationSource, lookup: NameLookup): NameProblem[] {
+  const defined = lookup.config.agentHooks ?? {};
+  const stationRunners = runnersOf(station, lookup);
+  return (station.agentHooks ?? []).flatMap((hookName, index): NameProblem[] => {
+    const pointer = `${stationPointer(name)}/agentHooks/${index}`;
+    const hook = ownValue(defined, hookName);
+    if (hook === undefined) {
+      const message = `Station "${name}" names the agent hook "${hookName}", which the agentHooks section does not define`;
+      return [{ kind: "unknown-agent-hook", pointer, message }];
+    }
+    return stationRunners.flatMap(({ runnerName, runner }): NameProblem[] => {
+      const reason = runner.agentHookProblem(hook);
+      if (reason === undefined) return [];
+      const message = `Runner "${runnerName}" cannot run agent hook "${hookName}" for station "${name}": ${reason}`;
+      return [{ kind: "unsupported-agent-hook", pointer, message }];
+    });
+  });
+}
+
 function unknownMachine(file: string, name: string, available: readonly string[]): ConfigProblem {
   const list = available.length > 0 ? `. Available state machines: ${available.join(", ")}` : "";
   const message =
@@ -446,7 +483,7 @@ function ownValue<T>(record: Readonly<Record<string, T>>, key: string): T | unde
 function buildMachine(
   name: string,
   source: MachineSource,
-  { stations, onValidatorFail, stationRules }: GlobalConfig,
+  { stations, agentHooks, onValidatorFail, stationRules }: GlobalConfig,
   validators: StateMachine["validators"],
 ): StateMachine {
   const built: Record<string, StationDefinition> = {};
@@ -463,6 +500,7 @@ function buildMachine(
     stations: built,
     inputs: { ...source.inputs },
     validators,
+    ...(agentHooks === undefined ? {} : { agentHooks }),
     ...(stationRules === undefined ? {} : { stationRules }),
   };
 }

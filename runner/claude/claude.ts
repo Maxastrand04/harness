@@ -1,4 +1,5 @@
 import type { RunnerSettings } from "../../engine/config.ts";
+import type { AgentHook } from "../../engine/machine.ts";
 import type { Host } from "../../host/host.ts";
 import { NO_SUCH_COMMAND } from "../../host/process.ts";
 import { SessionFailedError } from "../errors/session-failed.ts";
@@ -11,11 +12,47 @@ import type { Folders, Permissions } from "./permissions.ts";
 
 const COMMAND = "claude";
 
+/** The tool Claude Code uses to accept a session's `--json-schema` report (ADR-0035). */
+const REPORT_TOOL = "StructuredOutput";
+
+/** Hook events Claude Code recognizes. */
+const CLAUDE_HOOK_EVENTS: ReadonlySet<string> = new Set([
+  "PreToolUse",
+  "PostToolUse",
+  "PostToolBatch",
+  "PostToolUseFailure",
+  "PermissionRequest",
+  "UserPromptSubmit",
+  "Notification",
+  "Stop",
+  "StopFailure",
+  "Interrupt",
+  "SubagentStart",
+  "SubagentStop",
+  "PreCompact",
+  "PostCompact",
+  "Setup",
+  "SessionStart",
+  "SessionEnd",
+  "TeammateIdle",
+  "TaskCreated",
+  "TaskCompleted",
+  "ConfigChange",
+  "WorktreeCreate",
+  "WorktreeRemove",
+  "InstructionsLoaded",
+  "Elicitation",
+  "ElicitationResult",
+  "CwdChanged",
+  "FileChanged",
+  "PermissionDenied",
+]);
+
 /**
  * Make the runner that runs stations in headless Claude Code sessions. Call it
  * when building the runner table, with the settings `loadConfig` returned for
  * this runner. Before the config is loaded, pass empty settings, since
- * `installed` reads none. User and project settings still load.
+ * `installed` and `agentHookProblem` read none. User and project settings still load.
  *
  * @param settings The user's allow and deny rules, extra folders and budget, laid over `BASE_PERMISSIONS`.
  * @returns The factory the runner table holds, which builds the runner on a host.
@@ -27,6 +64,12 @@ export function claudeRunner(settings: RunnerSettings): RunnerFactory {
     async installed() {
       const process = host.startProcess(COMMAND, ["--version"]);
       return (await readSession(process)).exit === 0;
+    },
+    agentHookProblem(hook) {
+      if (!CLAUDE_HOOK_EVENTS.has(hook.event)) {
+        return `Claude Code has no hook event "${hook.event}"`;
+      }
+      return undefined;
     },
   });
 }
@@ -62,6 +105,27 @@ function guidance({ allow, deny, extraFolders }: Permissions): string {
   ].join("\n\n");
 }
 
+/** One entry under an event in the `hooks` section of Claude Code's settings. */
+interface ClaudeHookEntry {
+  readonly matcher: string | undefined;
+  readonly hooks: readonly { readonly type: "command"; readonly command: string }[];
+}
+
+/** Build the `--settings` JSON carrying the station's agent hooks, or `undefined` when there are none. */
+function hookSettingsFor(agentHooks: readonly AgentHook[]): string | undefined {
+  if (agentHooks.length === 0) return undefined;
+  const hooks = Object.create(null) as Record<string, ClaudeHookEntry[]>;
+  for (const { event, matcher, command } of agentHooks.map(asClaudeHook)) {
+    (hooks[event] ??= []).push({ matcher, hooks: [{ type: "command", command }] });
+  }
+  return JSON.stringify({ hooks });
+}
+
+/** The hook as Claude Code has to get it. A `Stop` hook moves to the call that hands in the report (ADR-0035). */
+function asClaudeHook(hook: AgentHook): AgentHook {
+  return hook.event === "Stop" ? { ...hook, event: "PreToolUse", matcher: REPORT_TOOL } : hook;
+}
+
 function argumentsFor(
   settings: RunnerSettings,
   permissions: Permissions,
@@ -71,6 +135,7 @@ function argumentsFor(
 ): string[] {
   const { allow, deny, extraFolders } = permissions;
   const listed = (flag: string, values: readonly string[]): string[] => (values.length > 0 ? [flag, ...values] : []);
+  const hookSettings = hookSettingsFor(request.agentHooks);
   return [
     "--print",
     "--output-format",
@@ -80,6 +145,7 @@ function argumentsFor(
     request.model,
     ...(settings.budget === undefined ? [] : ["--max-budget-usd", String(settings.budget)]),
     ...(resumed === undefined ? [] : ["--resume", resumed]),
+    ...(hookSettings === undefined ? [] : ["--settings", hookSettings]),
     "--strict-mcp-config",
     "--permission-mode",
     "dontAsk",
@@ -142,5 +208,7 @@ function usableSession(output: SessionOutput, model: string, resumed: string | u
 
 /** Each distinct refused call that neither list settles, in the order first asked. */
 function deniedCalls(output: SessionOutput, permissions: Permissions, folders: Folders): DeniedCall[] {
-  return distinctCalls(refusedCalls(output)).filter((call) => !covered(call, permissions, folders));
+  return distinctCalls(refusedCalls(output)).filter(
+    (call) => call.tool !== REPORT_TOOL && !covered(call, permissions, folders),
+  );
 }

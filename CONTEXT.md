@@ -44,6 +44,10 @@ _Avoid_: Job, execution, session (a session belongs to a runner)
 A named check the orchestrator runs after a station, either a shell command that passes on exit 0 or the CI checks a version control module reads, defined by a state machine or by a repo's repo config.
 _Avoid_: Gate, test step
 
+**Agent hook**:
+A named shell command the **Runner**'s CLI runs by itself at a set moment in a station's session, such as before a tool call or when the session tries to end, and which can refuse that step.
+_Avoid_: Hook (say which kind), validator (a validator is run by the harness, after the session)
+
 **Handler**:
 The harness's code for one kind of validator, which tells a station what its work has to meet and then judges that work.
 _Avoid_: Checker, adapter, validator (a validator is the named check, its handler is what runs it)
@@ -102,6 +106,7 @@ _Avoid_: Retry count, max loops
 - A **Host** runs many **Runs** over its life; a **Run** belongs to one **Host** and one **State machine**
 - A **Run** starts one **Runner** session per **Station** visit, except a visit that answers a station's own question or follows `resume`, which continues the earlier session
 - A **Validator** is named in a station definition and defined by the **State machine** or by the **Repo config** of the repo the run is in; the **Repo config**'s wins on a name clash
+- A **Station** lists zero or more **Agent hooks**, defined once in the **Global config**; the **Runner**'s CLI runs them and the harness never does
 - A **Validator** is run by exactly one **Handler**, and a **Version control module** gives the **Handler** for its service's CI checks
 - A CI **Validator** names exactly one **Version control module**; a **Run** with no CI **Validator** uses none
 - A project folder has at most one **Run** that has not ended

@@ -23,6 +23,11 @@
       "type": "object",
       "additionalProperties": { "$ref": "#/$defs/stateMachine" }
     },
+    "agentHooks": {
+      "description": "Every agent hook a station may name, keyed by the hook's name. The runner's CLI runs it during a session, never the engine (ADR-0034).",
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/agentHook" }
+    },
     "keybindings": {
       "description": "Action names mapped to chords, read by every host and never by the engine (ADR-0015).",
       "type": "object",
@@ -67,11 +72,22 @@
         "rerunRunner": { "type": "string", "minLength": 1, "description": "The runner after a fail. Defaults to `runner`." },
         "rerunModel": { "type": "string", "minLength": 1, "description": "The model after a fail. Defaults to `model`." },
         "allow": { "$ref": "#/$defs/names", "description": "Allow-list entries added to the runner's own list (ADR-0002)." },
+        "agentHooks": { "$ref": "#/$defs/names", "description": "Agent hook names, each a key in the top-level `agentHooks`. None when missing." },
         "validators": { "$ref": "#/$defs/names", "description": "Validator names, run in this order after the station passes." },
         "onValidatorFail": {
           "$ref": "#/$defs/validatorFailAction",
           "description": "What this station does when a validator fails. Defaults to the top-level `onValidatorFail`."
         }
+      }
+    },
+    "agentHook": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["event", "command"],
+      "properties": {
+        "event": { "type": "string", "minLength": 1, "description": "When the hook runs, in the runner's own spelling, such as `PreToolUse` or `Stop`. The loader refuses an event the station's runner does not have." },
+        "matcher": { "type": "string", "description": "What the event has to be about, in the runner's own syntax, such as `Edit|Write`. Defaults to everything." },
+        "command": { "type": "string", "minLength": 1, "description": "The shell command to run." }
       }
     },
     "stateMachine": {
