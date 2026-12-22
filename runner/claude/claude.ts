@@ -19,16 +19,19 @@ const REPORT_TOOL = "StructuredOutput";
 const CLAUDE_HOOK_EVENTS: ReadonlySet<string> = new Set([
   "PreToolUse",
   "PostToolUse",
+  "PostToolBatch",
   "PostToolUseFailure",
   "PermissionRequest",
   "UserPromptSubmit",
   "Notification",
   "Stop",
   "StopFailure",
+  "Interrupt",
   "SubagentStart",
   "SubagentStop",
   "PreCompact",
   "PostCompact",
+  "Setup",
   "SessionStart",
   "SessionEnd",
   "TeammateIdle",
@@ -49,7 +52,7 @@ const CLAUDE_HOOK_EVENTS: ReadonlySet<string> = new Set([
  * Make the runner that runs stations in headless Claude Code sessions. Call it
  * when building the runner table, with the settings `loadConfig` returned for
  * this runner. Before the config is loaded, pass empty settings, since
- * `installed` reads none. User and project settings still load.
+ * `installed` and `agentHookProblem` read none. User and project settings still load.
  *
  * @param settings The user's allow and deny rules, extra folders and budget, laid over `BASE_PERMISSIONS`.
  * @returns The factory the runner table holds, which builds the runner on a host.
@@ -111,7 +114,7 @@ interface ClaudeHookEntry {
 /** Build the `--settings` JSON carrying the station's agent hooks, or `undefined` when there are none. */
 function hookSettingsFor(agentHooks: readonly AgentHook[]): string | undefined {
   if (agentHooks.length === 0) return undefined;
-  const hooks: Record<string, ClaudeHookEntry[]> = {};
+  const hooks = Object.create(null) as Record<string, ClaudeHookEntry[]>;
   for (const { event, matcher, command } of agentHooks.map(asClaudeHook)) {
     (hooks[event] ??= []).push({ matcher, hooks: [{ type: "command", command }] });
   }

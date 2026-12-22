@@ -894,6 +894,14 @@ describe("the agent hooks of a session", () => {
       hooks: { PreToolUse: [{ matcher: "StructuredOutput", hooks: [{ type: "command", command: "check-pushed.sh" }] }] },
     });
   });
+
+  test("replaces a matcher set on a Stop agent hook with StructuredOutput", async () => {
+    const withMatcher: AgentHook = { ...pushed, matcher: "Bash" };
+    const [raw = "null"] = valuesOf(await startArgs({}, [], [], [withMatcher]), "--settings");
+    assert.deepEqual(JSON.parse(raw), {
+      hooks: { PreToolUse: [{ matcher: "StructuredOutput", hooks: [{ type: "command", command: "check-pushed.sh" }] }] },
+    });
+  });
 });
 
 describe("which agent hooks the Claude runner can run", () => {
@@ -901,7 +909,17 @@ describe("which agent hooks the Claude runner can run", () => {
     return runnerOn(new FakeHost()).agentHookProblem({ event, command: "true" });
   }
 
-  for (const event of ["PreToolUse", "PostToolUse", "Stop", "SubagentStop", "SessionStart", "UserPromptSubmit"]) {
+  for (const event of [
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolBatch",
+    "Stop",
+    "Interrupt",
+    "SubagentStop",
+    "Setup",
+    "SessionStart",
+    "UserPromptSubmit",
+  ]) {
     test(`Claude can run an agent hook on ${event}`, () => {
       /** An event Claude Code has gives no problem. */
       assert.equal(claudeProblem(event), undefined);

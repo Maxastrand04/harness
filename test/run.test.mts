@@ -2401,6 +2401,17 @@ describe("agent hooks in a run", () => {
     assert.deepEqual(calls[1]?.agentHooks, [GUARD_HOOK, PUSHED_HOOK]);
   });
 
+  test("a station with agent hooks still has its validators run after it passes", async () => {
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [pass()] });
+    const m: StateMachine = {
+      ...validated({ build: { agentHooks: ["guard"], validators: ["unit-checks"] } }),
+      agentHooks: { guard: GUARD_HOOK },
+    };
+    await runToStop(m, host, runners);
+    assert.deepEqual(host.commands, ["npm test"]);
+  });
+
   test("a run is refused when a station names an agent hook the machine does not define", async () => {
     /** A missing guard stops the run before any session starts. */
     const { runners } = fakeRunners({ fake: [pass()] });

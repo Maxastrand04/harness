@@ -174,21 +174,21 @@ function hookRequest(...agentHooks: AgentHook[]): StationRequest {
 describe("agent hooks during a Claude session", () => {
   test("an agent hook blocks a tool call before it runs", async (t) => {
     /** The call is on the allow list, so only the hook can stop it. */
-    const { runner, project } = await setUpWithSettings(t, {}, MAKE, report("done"));
+    const { runner, project } = await setUp(t, MAKE, report("done"));
     await runner.run(hookRequest(BLOCK_BASH));
     assert.equal(existsSync(join(project, "made.txt")), false);
   });
 
   test("the session is told what the agent hook that blocked its call printed", async (t) => {
     /** The agent can then do what the hook asks for. */
-    const { runner, api } = await setUpWithSettings(t, {}, MAKE, report("done"));
+    const { runner, api } = await setUp(t, MAKE, report("done"));
     await runner.run(hookRequest(BLOCK_BASH));
     assert.ok(JSON.stringify(api.requests[1]?.messages ?? "").includes(BLOCKED));
   });
 
   test("an agent hook runs only for the tools its matcher names", async (t) => {
     /** The session calls Bash and never Write. */
-    const { runner, project } = await setUpWithSettings(t, {}, MAKE, report("done"));
+    const { runner, project } = await setUp(t, MAKE, report("done"));
     const onBash: AgentHook = { event: "PreToolUse", matcher: "Bash", command: logged("bash") };
     const onWrite: AgentHook = { event: "PreToolUse", matcher: "Write", command: logged("write") };
     await runner.run(hookRequest(onBash, onWrite));
@@ -197,14 +197,14 @@ describe("agent hooks during a Claude session", () => {
 
   test("an agent hook on another event runs", async (t) => {
     /** A station can carry a hook for any event Claude Code has. */
-    const { runner, project } = await setUpWithSettings(t, {}, report("done"));
+    const { runner, project } = await setUp(t, report("done"));
     await runner.run(hookRequest({ event: "SessionStart", command: logged("started") }));
     assert.deepEqual(await loggedNames(project), ["started"]);
   });
 
   test("a resumed session runs its agent hooks", async (t) => {
     /** The first session has no hooks, so only the resumed one can block the call. */
-    const { runner, project } = await setUpWithSettings(t, {}, report("first"), MAKE, report("second"));
+    const { runner, project } = await setUp(t, report("first"), MAKE, report("second"));
     const { sessionId } = await runner.run(hookRequest());
     await runner.resume({ ...hookRequest(BLOCK_BASH), sessionId });
     assert.equal(existsSync(join(project, "made.txt")), false);
@@ -222,42 +222,42 @@ describe("agent hooks during a Claude session", () => {
 describe("agent hooks at the end of a Claude session", () => {
   test("a refused session keeps working, and its latest report counts", async (t) => {
     /** One call to the runner covers the refusal and the fix, so it is one station visit. */
-    const { runner } = await setUpWithSettings(t, {}, report("too early"), MAKE, report("fixed"));
+    const { runner } = await setUp(t, report("too early"), MAKE, report("fixed"));
     const { reason } = await runner.run(hookRequest(NEEDS_FILE));
     assert.equal(reason, "fixed");
   });
 
   test("a refused session is told what the agent hook printed", async (t) => {
     /** The same session learns what is left to do. */
-    const { runner, api } = await setUpWithSettings(t, {}, report("too early"), MAKE, report("fixed"));
+    const { runner, api } = await setUp(t, report("too early"), MAKE, report("fixed"));
     await runner.run(hookRequest(NEEDS_FILE));
     assert.ok(JSON.stringify(api.requests[1]?.messages ?? "").includes(UNPUSHED));
   });
 
   test("a refused report is not a denied call", async (t) => {
     /** No allow rule could have let the report through, so there is none to suggest. */
-    const { runner } = await setUpWithSettings(t, {}, report("too early"), MAKE, report("fixed"));
+    const { runner } = await setUp(t, report("too early"), MAKE, report("fixed"));
     const { reason, denied } = await runner.run(hookRequest(NEEDS_FILE));
     assert.deepEqual({ reason, denied }, { reason: "fixed", denied: [] });
   });
 
   test("a station halts when its agent hook refuses every report", async (t) => {
     /** Claude Code gives up by itself, well before the script's twenty reports run out. */
-    const { runner } = await setUpWithSettings(t, {}, ...Array.from({ length: 20 }, () => report("again")));
+    const { runner } = await setUp(t, ...Array.from({ length: 20 }, () => report("again")));
     const { result } = await runner.run(hookRequest(NEEDS_FILE));
     assert.equal(result, "halt");
   });
 
   test("the halt after too many refusals shows what the agent hook printed", async (t) => {
     /** The user can see what kept the station from ending. */
-    const { runner } = await setUpWithSettings(t, {}, ...Array.from({ length: 20 }, () => report("again")));
+    const { runner } = await setUp(t, ...Array.from({ length: 20 }, () => report("again")));
     const { question } = await runner.run(hookRequest(NEEDS_FILE));
     assert.match(question ?? "", new RegExp(UNPUSHED));
   });
 
   test("every end-of-session agent hook of the station runs", async (t) => {
     /** One hook does not take another's place. */
-    const { runner, project } = await setUpWithSettings(t, {}, report("done"));
+    const { runner, project } = await setUp(t, report("done"));
     await runner.run(hookRequest({ event: "Stop", command: logged("one") }, { event: "Stop", command: logged("two") }));
     assert.deepEqual(await loggedNames(project), ["one", "two"]);
   });
@@ -265,7 +265,7 @@ describe("agent hooks at the end of a Claude session", () => {
   for (const result of ["pass", "fail", "halt"]) {
     test(`an end-of-session agent hook runs when the station reports ${result}`, async (t) => {
       /** The hook decides for itself which outcomes to let through. */
-      const { runner, project } = await setUpWithSettings(t, {}, report("done", result));
+      const { runner, project } = await setUp(t, report("done", result));
       await runner.run(hookRequest({ event: "Stop", command: logged("end") }));
       assert.deepEqual(await loggedNames(project), ["end"]);
     });
