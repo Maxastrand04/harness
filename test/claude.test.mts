@@ -904,6 +904,13 @@ describe("the agent hooks of a session", () => {
   });
 });
 
+describe("how the Claude runner calls a skill", () => {
+  test("spells a skill call as its slash command", () => {
+    /** Claude Code loads the skill itself when a prompt starts this way. */
+    assert.equal(runnerOn(new FakeHost()).skillCall("do-it"), "/do-it");
+  });
+});
+
 describe("which agent hooks the Claude runner can run", () => {
   function claudeProblem(event: string): string | undefined {
     return runnerOn(new FakeHost()).agentHookProblem({ event, command: "true" });

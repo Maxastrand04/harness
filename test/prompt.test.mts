@@ -63,18 +63,19 @@ const BRIEF: ValidatorBrief = {
 
 describe("the station prompt", () => {
   test("gives each validator's requirement under its name", () => {
-    const prompt = stationPrompt(entered(machine({ build: {} }), "build"), [BRIEF]);
+    const prompt = stationPrompt(entered(machine({ build: {} }), "build"), [BRIEF], "/build-skill");
     assert.ok(prompt.split("\n").includes(`- pipeline: ${BRIEF.requirement}`), prompt);
   });
 
   test("has no validation block when nothing judges the station", () => {
-    assert.doesNotMatch(stationPrompt(entered(machine({ build: {} }), "build"), []), /Validation:|After you report pass/);
+    const prompt = stationPrompt(entered(machine({ build: {} }), "build"), [], "/build-skill");
+    assert.doesNotMatch(prompt, /Validation:|After you report pass/);
   });
 
   test("holds the failure block when a failure led to the station", () => {
     const carried = reported();
     const run = entered(machine({ fix: {} }), "fix", { carried });
-    assert.ok(stationPrompt(run, []).includes(failureBlock(carried)));
+    assert.ok(stationPrompt(run, [], "/fix-skill").includes(failureBlock(carried)));
   });
 });
 

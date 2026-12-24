@@ -15,15 +15,18 @@ export const HARNESS_RULES: readonly string[] = [
 
 /**
  * Build the full prompt for the station a run has just entered in a new
- * session: its skill, the run's inputs, the harness's rules and the user's, the
- * station's validators, and why the run came back if it did.
+ * session: the call of its skill with its option lines, the run's inputs, the
+ * harness's rules and the user's, the station's validators, and why the run
+ * came back if it did.
  *
  * @param run The run's snapshot, with the station as `current`.
  * @param validators What judges the station, as `validatorBriefs` gives it.
+ * @param skillCall The station's skill call, as its runner's `skillCall` spells it.
  * @returns The prompt to start the session with.
  */
-export function stationPrompt(run: RunSnapshot, validators: readonly ValidatorBrief[]): string {
-  const parts = [`Run the ${stationNamed(run.machine, run.current).skill} skill.`];
+export function stationPrompt(run: RunSnapshot, validators: readonly ValidatorBrief[], skillCall: string): string {
+  const { options = [] } = stationNamed(run.machine, run.current);
+  const parts = [[skillCall, ...options].join("\n")];
   const inputs = Object.entries(run.inputs).map(([key, value]) => `- ${key}: ${value}`);
   if (inputs.length > 0) parts.push(["Inputs:", ...inputs].join("\n"));
   const rules = [...HARNESS_RULES, ...(run.machine.stationRules ?? [])];

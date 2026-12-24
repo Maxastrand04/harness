@@ -71,6 +71,7 @@ export function claudeRunner(settings: RunnerSettings): RunnerFactory {
       }
       return undefined;
     },
+    skillCall: (skill) => `/${skill}`,
   });
 }
 

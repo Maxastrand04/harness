@@ -72,8 +72,11 @@ const anything: Check = () => [];
 
 const anyText: Check = (value, at) => (typeof value === "string" ? [] : wrong(at, "must be a string"));
 
-const nonEmptyText: Check = (value, at) =>
-  typeof value === "string" && value.length > 0 ? [] : wrong(at, "must be a non-empty string");
+function isNonEmptyText(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+const nonEmptyText: Check = (value, at) => (isNonEmptyText(value) ? [] : wrong(at, "must be a non-empty string"));
 
 const positiveNumber: Check = (value, at) =>
   typeof value === "number" && Number.isFinite(value) && value > 0 ? [] : wrong(at, "must be a number above 0");
@@ -83,10 +86,15 @@ const visitLimit: Check = (value, at) =>
 
 const trueOrFalse: Check = (value, at) => (typeof value === "boolean" ? [] : wrong(at, "must be true or false"));
 
-const names: Check = (value, at) => {
-  if (!Array.isArray(value)) return wrong(at, "must be a list of non-empty strings");
-  return value.flatMap((item, index) => nonEmptyText(item, `${at}/${index}`));
-};
+/** A list whose every item passes `item`. `items` names them for the user. */
+function list(items: string, item: Check): Check {
+  return (value, at) => {
+    if (!Array.isArray(value)) return wrong(at, `must be a list of ${items}`);
+    return value.flatMap((entry, index) => item(entry, `${at}/${index}`));
+  };
+}
+
+const names = list("non-empty strings", nonEmptyText);
 
 interface ObjectShape {
   /** Keys that must be present. */
@@ -147,10 +155,16 @@ const agentHook = object({
   extra: false,
 });
 
+const oneLine: Check = (value, at) =>
+  isNonEmptyText(value) && !/[\r\n]/.test(value) ? [] : wrong(at, "must be a non-empty string on one line");
+
+const optionLines = list("non-empty one-line strings", oneLine);
+
 const station = object({
   required: ["skill", "runner", "model"],
   props: {
     skill: nonEmptyText,
+    options: optionLines,
     runner: nonEmptyText,
     model: nonEmptyText,
     rerunRunner: nonEmptyText,

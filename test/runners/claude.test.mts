@@ -105,6 +105,19 @@ describe("the Claude runner on real Claude Code", () => {
     assert.ok(JSON.stringify(request.system).includes("What this session may and may not do."));
   });
 
+  test("loads the called skill itself, even one the model may not start", async (t) => {
+    /** The skill's text is in the first request, so no tool call of the model's put it there. */
+    const { runner, api, project } = await setUp(t, PASS);
+    const skill = join(project, ".claude", "skills", "user-only");
+    await mkdir(skill, { recursive: true });
+    const frontmatter = "---\nname: user-only\ndescription: Scripted skill.\ndisable-model-invocation: true\n---";
+    await writeFile(join(skill, "SKILL.md"), `${frontmatter}\n\nThe marker is harness-skill-body.\n`);
+    await runner.run({ ...REQUEST, prompt: `${runner.skillCall("user-only")}\nOption: orchestrated` });
+    const sent = JSON.stringify(api.requests[0]?.messages);
+    assert.ok(sent.includes("harness-skill-body"), sent);
+    assert.ok(sent.includes("Option: orchestrated"), sent);
+  });
+
   test("resumes a session by its id", async (t) => {
     /** The second session carries the first one's messages and keeps its id. */
     const { runner, api } = await setUp(t, PASS, PASS);

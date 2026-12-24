@@ -84,6 +84,7 @@ function fakeRunners(installed: Record<string, boolean>, hookProblems: Record<st
         return isInstalled;
       },
       agentHookProblem: () => hookProblems[name],
+      skillCall: (skill) => `/${skill}`,
     });
   }
   return runners;
@@ -320,6 +321,28 @@ describe("building the requested state machine", () => {
 
   test("a station gets its allow-list additions from the global stations section", async () => {
     assert.deepEqual(loaded(await load()).machine.stations["refactor"]?.allow, ["Bash(git mv *)"]);
+  });
+
+  test("a station gets its option lines from the global stations section", async () => {
+    const config = globalConfig();
+    config["stations"].implement.options = ["Option: orchestrated", "Option: brief"];
+    const { stations } = loaded(await load({ global: config })).machine;
+    assert.deepEqual(stations["implement"]?.options, ["Option: orchestrated", "Option: brief"]);
+  });
+
+  test("an empty option line is a config problem", async () => {
+    const config = globalConfig();
+    config["stations"].implement.options = [""];
+    assert.deepEqual(pointers(await load({ global: config })), ["/stations/implement/options/0"]);
+  });
+
+  test("an option that spans several lines is a config problem", async () => {
+    const config = globalConfig();
+    config["stations"].implement.options = ["Option: orchestrated\nOption: brief", "Option: a\rb"];
+    assert.deepEqual(pointers(await load({ global: config })), [
+      "/stations/implement/options/0",
+      "/stations/implement/options/1",
+    ]);
   });
 
   test("a station gets its validator names from the global stations section", async () => {
@@ -735,6 +758,7 @@ describe("a runner that is not installed", () => {
           throw new Error("spawn failed");
         },
         agentHookProblem: () => undefined,
+        skillCall: (skill) => `/${skill}`,
       }),
     };
     return problems(await loadConfig({ machine: "medium", repoRoot: REPO, host, runners, versionControls: VERSION_CONTROLS }));

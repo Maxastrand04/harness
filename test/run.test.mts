@@ -271,6 +271,7 @@ function fakeRunners(script: Record<string, Step[]>): { runners: RunnerTable; ca
         return true;
       },
       agentHookProblem: () => undefined,
+      skillCall: (skill) => `run:${skill}`,
     });
   }
   return { runners, calls };
@@ -471,6 +472,54 @@ describe("starting a run", () => {
     const { runners, calls } = fakeRunners({ fake: [pass()] });
     await runToStop(machine({ plan: { skill: "architect-ticket" } }), host, runners);
     assert.match(calls[0]?.prompt ?? "", /architect-ticket/);
+  });
+
+  test("the prompt opens with the skill call as the station's runner spells it", async () => {
+    /** Each runner starts skills its own way, so the engine takes the spelling from it. */
+    const host = new FakeHost();
+    const { runners, calls } = fakeRunners({ fake: [pass()] });
+    await runToStop(machine(ONE_STATION), host, runners);
+    assert.equal(calls[0]?.prompt.split("\n")[0], "run:plan-skill");
+  });
+
+  test("the option lines follow the skill call in config order, before the inputs and rules", async () => {
+    /** The options are the skill call's arguments, so nothing may come between them. */
+    const host = new FakeHost();
+    const { runners, calls } = fakeRunners({ fake: [pass()] });
+    const m = machine({ plan: { options: ["Option: orchestrated", "Option: brief"] } }, 5, { ticket: { required: true } });
+    await runToStop(m, host, runners, { ticket: "#42" });
+    const opening = "run:plan-skill\nOption: orchestrated\nOption: brief\n\nInputs:";
+    assert.equal(calls[0]?.prompt.slice(0, opening.length), opening);
+  });
+
+  test("a station with no option lines gets the skill call and no options", async () => {
+    /** The block after the call is the rules, with nothing in between. */
+    const host = new FakeHost();
+    const { runners, calls } = fakeRunners({ fake: [pass()] });
+    await runToStop(machine(ONE_STATION), host, runners);
+    assert.deepEqual(calls[0]?.prompt.split("\n").slice(0, 3), ["run:plan-skill", "", "Rules:"]);
+  });
+
+  test("a station entered again in a new session gets the same skill call and option lines", async () => {
+    /** A new session has loaded nothing, so it needs the whole opening again. */
+    const host = new FakeHost();
+    const { runners, calls } = fakeRunners({ fake: [fail("broken"), pass()] });
+    const m = machine({ build: { options: ["Option: orchestrated"], next: { fail: "build" } } });
+    await runToStop(m, host, runners);
+    const openings = calls.map((call) => call.prompt.split("\n\n")[0]);
+    assert.deepEqual(openings, Array(2).fill("run:build-skill\nOption: orchestrated"));
+  });
+
+  test("a resumed session gets only the new message", async () => {
+    /** Its skill is already loaded, so neither the call nor the options are sent again. */
+    const host = new FakeHost();
+    const { runners, calls } = fakeRunners({ fake: [halt("which db?"), pass()] });
+    const { id } = await runToStop(machine({ plan: { options: ["Option: orchestrated"] } }), host, runners);
+    await answerToStop(id, "postgres", host, runners);
+    assert.deepEqual(
+      [calls[0]?.prompt.split("\n\n")[0], calls[1]?.prompt],
+      ["run:plan-skill\nOption: orchestrated", "postgres"],
+    );
   });
 
   test("the prompt holds the first input's value", async () => {
