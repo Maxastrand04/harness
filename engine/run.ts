@@ -345,9 +345,9 @@ async function startSession(run: RunSnapshot, rerun: boolean, wiring: Wiring): P
   let report: StationReport;
   try {
     const briefs = briefsFor(run, wiring);
-    const started = runnerNamed(runner, wiring);
-    report = await started.run({
-      prompt: stationPrompt(run, briefs, started.skillCall(station.skill)),
+    const sessionRunner = runnerNamed(runner, wiring);
+    report = await sessionRunner.run({
+      prompt: stationPrompt(run, briefs, sessionRunner.skillCall(station.skill)),
       model,
       allow: station.allow ?? [],
       commands: commandsFor(run, briefs),
