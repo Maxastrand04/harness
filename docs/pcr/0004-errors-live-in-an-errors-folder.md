@@ -4,6 +4,6 @@
 
 **Reason:** Two alternatives lost. Declaring an error beside the code that throws it hides it in a file about something else. One `errors.ts` per top-level folder grows with every new error, and one file per class keeps each small and findable by name.
 
-**Consequence:** Code that catches an error imports it from the owning folder's `errors/`. One place predates this record and does not comply: `MissingFileError` in `host/host.ts`. It MUST be moved in a ticket of its own, never as a side change in another ticket's PR. A new error never joins it where it is.
+**Consequence:** Code that catches an error imports it from the owning folder's `errors/`. An error class declared anywhere else fails `test/errors.test.mts`.
 
-**Date:** 2026-12-16
+**Date:** 2026-12-24
