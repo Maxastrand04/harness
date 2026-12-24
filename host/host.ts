@@ -1,22 +1,5 @@
 import type { RunSnapshot } from "../engine/snapshot.ts";
 
-/** A file the host was asked to read does not exist. */
-export class MissingFileError extends Error {
-  /** The path no file exists at. */
-  readonly path: string;
-
-  /**
-   * Build the error for a missing file.
-   *
-   * @param path The path no file exists at.
-   */
-  constructor(path: string) {
-    super(`No file at "${path}"`);
-    this.name = "MissingFileError";
-    this.path = path;
-  }
-}
-
 /** A process the host started for a runner, with its output as it arrives. */
 export interface HostProcess {
   /** The process's stdout and stderr, one line per item, in the order the lines were finished. A line never mixes the two. */

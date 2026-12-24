@@ -1,4 +1,4 @@
-import { MissingFileError } from "../host/host.ts";
+import { MissingFileError } from "../host/errors/missing-file.ts";
 import type { Host } from "../host/host.ts";
 import type { Runner, RunnerTable } from "../runner/runner.ts";
 import type { VersionControlTable } from "../vc/vc.ts";

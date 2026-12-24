@@ -1,6 +1,6 @@
 import type { EngineInterface } from "claude-code";
 import type { RunSnapshot } from "../../engine/snapshot.ts";
-import { MissingFileError } from "../host.ts";
+import { MissingFileError } from "../errors/missing-file.ts";
 import type { Host } from "../host.ts";
 import { runMessage, tellMainAgent } from "./message.ts";
 import { isNotFound } from "./not-found.ts";
