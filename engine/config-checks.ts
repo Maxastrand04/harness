@@ -147,10 +147,19 @@ const agentHook = object({
   extra: false,
 });
 
+const oneLine: Check = (value, at) =>
+  typeof value === "string" && value.length > 0 && !/[\r\n]/.test(value) ? [] : wrong(at, "must be a non-empty string on one line");
+
+const optionLines: Check = (value, at) => {
+  if (!Array.isArray(value)) return wrong(at, "must be a list of one-line strings");
+  return value.flatMap((item, index) => oneLine(item, `${at}/${index}`));
+};
+
 const station = object({
   required: ["skill", "runner", "model"],
   props: {
     skill: nonEmptyText,
+    options: optionLines,
     runner: nonEmptyText,
     model: nonEmptyText,
     rerunRunner: nonEmptyText,

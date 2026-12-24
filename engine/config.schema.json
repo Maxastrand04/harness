@@ -66,7 +66,12 @@
       "additionalProperties": false,
       "required": ["skill", "runner", "model"],
       "properties": {
-        "skill": { "type": "string", "minLength": 1, "description": "The skill the station's prompt tells the runner to run." },
+        "skill": { "type": "string", "minLength": 1, "description": "The skill the station's prompt calls, by the name the runner knows it under." },
+        "options": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1, "pattern": "^[^\\r\\n]*$" },
+          "description": "Option lines given to the skill, one argument line each, in this order. None when missing."
+        },
         "runner": { "type": "string", "minLength": 1, "description": "The runner's name, a key in `runners`." },
         "model": { "type": "string", "minLength": 1, "description": "The model name, in the runner's own spelling." },
         "rerunRunner": { "type": "string", "minLength": 1, "description": "The runner after a fail. Defaults to `runner`." },

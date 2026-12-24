@@ -15,8 +15,10 @@ export const RESUME = "resume";
  * runs on, where each outcome goes next, and how often a run may enter it.
  */
 export interface StationDefinition {
-  /** The skill the station's prompt tells the runner to run. */
+  /** The skill the station's prompt calls, by the name the runner knows it under. */
   readonly skill: string;
+  /** Option lines given to the skill, one argument line each, in this order. None when missing. */
+  readonly options?: readonly string[];
   /** The runner's name, a key in the runner table the run is given. */
   readonly runner: string;
   /** The model name, in the runner's own spelling. */
