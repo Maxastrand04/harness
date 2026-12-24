@@ -1,5 +1,5 @@
 import { describe, expect, test } from "claude-code/testing";
-import { MissingFileError } from "../../host.ts";
+import { MissingFileError } from "../../errors/missing-file.ts";
 import type { Host } from "../../host.ts";
 import type { KeyPress } from "../../keybindings.ts";
 import { loadKeybindings } from "../keybindings.ts";

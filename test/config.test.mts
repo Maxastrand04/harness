@@ -1,7 +1,7 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 
-import { MissingFileError } from "../host/host.ts";
+import { MissingFileError } from "../host/errors/missing-file.ts";
 import type { Host, HostProcess } from "../host/host.ts";
 import type { RunSnapshot } from "../engine/snapshot.ts";
 import type { Runner, RunnerTable, StationReport } from "../runner/runner.ts";
