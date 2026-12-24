@@ -133,6 +133,16 @@ export interface Runner {
    * @returns What is wrong, in words for the user, or `undefined` when the runner can run it.
    */
   agentHookProblem(hook: AgentHook): string | undefined;
+
+  /**
+   * Spell the call that starts a skill in a new session, as this runner's CLI
+   * reads it at the start of a prompt. The engine puts the station's option
+   * lines and the rest of the prompt on the lines below it.
+   *
+   * @param skill The skill's name, as the global config gives it.
+   * @returns The first line of the station's prompt.
+   */
+  skillCall(skill: string): string;
 }
 
 /** Builds a runner on the host the engine runs in, so the runner can start its CLI. */
