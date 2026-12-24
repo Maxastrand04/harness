@@ -72,8 +72,11 @@ const anything: Check = () => [];
 
 const anyText: Check = (value, at) => (typeof value === "string" ? [] : wrong(at, "must be a string"));
 
-const nonEmptyText: Check = (value, at) =>
-  typeof value === "string" && value.length > 0 ? [] : wrong(at, "must be a non-empty string");
+function isNonEmptyText(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+const nonEmptyText: Check = (value, at) => (isNonEmptyText(value) ? [] : wrong(at, "must be a non-empty string"));
 
 const positiveNumber: Check = (value, at) =>
   typeof value === "number" && Number.isFinite(value) && value > 0 ? [] : wrong(at, "must be a number above 0");
@@ -153,7 +156,7 @@ const agentHook = object({
 });
 
 const oneLine: Check = (value, at) =>
-  typeof value === "string" && value.length > 0 && !/[\r\n]/.test(value) ? [] : wrong(at, "must be a non-empty string on one line");
+  isNonEmptyText(value) && !/[\r\n]/.test(value) ? [] : wrong(at, "must be a non-empty string on one line");
 
 const optionLines = list("non-empty one-line strings", oneLine);
 

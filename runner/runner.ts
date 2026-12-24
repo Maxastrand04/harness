@@ -64,7 +64,7 @@ export const REPORT_SCHEMA = {
 
 /** What a runner needs to start a station in a new session. */
 export interface StationRequest {
-  /** The full prompt: the skill, the run's inputs, and any carried reason. */
+  /** The full prompt: the skill call with its option lines, the run's inputs, and any carried reason. */
   readonly prompt: string;
   /** The model name, in the runner's own spelling. */
   readonly model: string;
