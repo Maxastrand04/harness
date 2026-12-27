@@ -11,8 +11,8 @@ import type { Host } from "../host.ts";
 
 /**
  * The one way into the engine for everything in the mod that starts, answers,
- * retries or ends a run, such as the slash command, the agent tools and the pane. Holds
- * the session's one engine (ADR-0024).
+ * retries or ends a run, such as the slash command, the agent tools and the
+ * pane. Holds the session's one engine (ADR-0024).
  */
 export class Runs {
   private readonly host: Host;
@@ -135,7 +135,7 @@ export class Runs {
     return loaded.config;
   }
 
-  /** Tell the main agent when the run breaks. A halt or an end is reported through the host's progress instead. */
+  /** Tell the main agent when the run breaks. A halt, a pause or an end is reported through the host's progress instead. */
   private watch(finished: Promise<unknown>): void {
     void finished.catch((error) => {
       void this.tell(`Run failed because its state could not be saved: ${messageOf(error)}`).catch(() => {});

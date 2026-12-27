@@ -101,7 +101,7 @@ export function keepTimerTicking($: EngineInterface): void {
   });
 }
 
-/** What the user is doing in the pane when no run is working or halted. */
+/** What the user is doing in the pane when no run is working, halted or paused. */
 type Screen = { readonly kind: "idle" } | { readonly kind: "list" } | { readonly kind: "form"; readonly machine: string };
 
 /**
@@ -111,13 +111,13 @@ type Screen = { readonly kind: "idle" } | { readonly kind: "list" } | { readonly
 export class PaneControl {
   /** The session's way into the engine, set once the session starts. */
   runs: Runs | undefined;
-  /** The screen shown while no run is working or halted. */
+  /** The screen shown while no run is working, halted or paused. */
   screen: Screen = { kind: "idle" };
   /** What the user typed in the start form, keyed by input name. */
   values: Record<string, string> = {};
   /** What the user typed as an answer. */
   answer = "";
-  /** Why the last start or answer was refused, or `undefined`. */
+  /** Why the last start, answer, retry or end was refused, or `undefined`. */
   refusal: string | undefined;
   /** The chord of every action that is on. Empty until the session starts. */
   chords: ResolvedKeybindings["chords"] = {};
@@ -127,7 +127,7 @@ export class PaneControl {
   private drawn: string | undefined;
   /** Every warning already shown about a chord Claude Code binds, so none is shown twice. */
   readonly shownWarnings = new Set<string>();
-  /** Whether a start or answer request from the pane is currently in flight. */
+  /** Whether a start, answer, retry or end request from the pane is currently in flight. */
   busy = false;
 
   /**
@@ -146,8 +146,8 @@ export class PaneControl {
 
   /**
    * Forget the screen, everything typed, the last refusal and the focused
-   * control. Call it when a run starts, is answered or ends, whether from the
-   * pane or the chat.
+   * control. Call it when a run starts, is answered, is retried or ends, whether
+   * from the pane or the chat.
    *
    * @returns Nothing.
    */
@@ -162,8 +162,9 @@ export class PaneControl {
 
 /**
  * Draw the pane. A working run shows its stations, a halted one its question
- * with a field to answer in, and otherwise the pane lists the state machines
- * to start. Claude Code calls it whenever the pane needs drawing.
+ * with a field to answer in, and a paused one its problem with buttons to retry
+ * or end it. Otherwise the pane lists the state machines to start. Claude Code
+ * calls it whenever the pane needs drawing.
  *
  * @param $ The drawing hook's mod interface.
  * @param e What Claude Code asks to have drawn, and on which surface.
@@ -236,7 +237,7 @@ interface ListedProps extends PartProps {
   readonly listed: ListResult;
 }
 
-/** Start or answer a run and draw the pane again, remembering why when it is refused. */
+/** Act on a run and draw the pane again, remembering why when it is refused. */
 async function attempt({ control, redraw }: PartProps, work: () => Promise<unknown> | undefined): Promise<void> {
   if (control.busy) return;
   control.busy = true;
@@ -332,7 +333,7 @@ function Problems({ elements, problems }: { elements: Elements; problems: readon
   );
 }
 
-/** Why the last start or answer was refused, or nothing. */
+/** Why the last start, answer, retry or end was refused, or nothing. */
 function Refusal({ elements, control }: Pick<PartProps, "elements" | "control">): RenderElement | null {
   return control.refusal === undefined ? null : <elements.Text color={PROBLEM_COLOUR}>{control.refusal}</elements.Text>;
 }

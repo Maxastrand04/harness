@@ -1,5 +1,5 @@
 import type { EngineInterface } from "claude-code";
-import type { ProblemStep, RunSnapshot } from "../../engine/snapshot.ts";
+import type { ProblemStep, RunProblem, RunSnapshot } from "../../engine/snapshot.ts";
 import type { DeniedCall } from "../../runner/runner.ts";
 
 /**
@@ -44,30 +44,31 @@ const STEP_DESCRIPTIONS: Readonly<Record<ProblemStep, string>> = {
   validators: "running the validators",
 };
 
+/** From this many breaks in a row on, the main agent asks the user instead of trying another fix. */
+const BREAKS_BEFORE_ASKING = 3;
+
+const START_OVER_LINE =
+  "If the session cannot be resumed, pass startOver: true to mcp__harness__retry only after the user has agreed.";
+
 function problemLines(run: RunSnapshot): string[] {
   const { problem } = run;
   const station = problem?.station ?? run.current;
   const step = problem === undefined ? "an unknown step" : STEP_DESCRIPTIONS[problem.step];
-  const printed = problem?.printed ?? "No output was captured.";
-  const lines = [
+  return [
     `Run ${run.id} (${run.machine.name}) paused on a problem at station "${station}" while ${step}.`,
-    printed,
+    problem?.printed ?? "No output was captured.",
+    whoFixesLine(problem),
+    "Ask the user first if the fix changes the spec, changes a project record, or is destructive.",
+    ...(problem?.step === "resume" ? [START_OVER_LINE] : []),
+    `When ready, call mcp__harness__retry with run "${run.id}".`,
   ];
-  if (problem !== undefined && problem.timesInARow >= 3) {
-    lines.push(
-      `This step has broken ${problem.timesInARow} times in a row. Ask the user how to proceed before retrying again.`,
-    );
-  } else {
-    lines.push("You may fix practical issues yourself, then tell the user what you did.");
-  }
-  lines.push("Ask the user first if the fix changes the spec, changes a project record, or is destructive.");
-  if (problem?.step === "resume") {
-    lines.push(
-      "If the session cannot be resumed, pass startOver: true to mcp__harness__retry only after the user has agreed.",
-    );
-  }
-  lines.push(`When ready, call mcp__harness__retry with run "${run.id}".`);
-  return lines;
+}
+
+/** Whether the main agent may fix the problem itself, or has tried often enough to ask. */
+function whoFixesLine(problem: RunProblem | undefined): string {
+  const breaks = problem?.timesInARow ?? 1;
+  if (breaks < BREAKS_BEFORE_ASKING) return "You may fix practical issues yourself, then tell the user what you did.";
+  return `This step has broken ${breaks} times in a row. Ask the user how to proceed before retrying again.`;
 }
 
 function endLines(run: RunSnapshot): string[] {

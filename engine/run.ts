@@ -168,7 +168,11 @@ export class Engine {
       if (run?.status !== "paused" || run.problem === undefined) throw new NoPausedRunError(request.id);
       requireRunners(run.machine, request.runners);
       requireVersionControls(run.machine, this.versionControls);
-      return this.launchRetry(run, run.problem, request.startOver, request.runners);
+
+      const wiring = this.wiringFor(run, request.runners, run.problem);
+      const retried = retriedSnapshot(run, run.problem, request.startOver);
+      await record(retried, wiring.host);
+      return this.track(run.id, repeatStep(retried, run.problem, wiring), wiring.live);
     });
   }
 
@@ -200,37 +204,24 @@ export class Engine {
   /** Save the visit's first snapshot, then leave its station working in the background. */
   private async launch(visit: Visit, runners: RunnerTable): Promise<ActiveRun> {
     const { id } = visit.run;
-    const live = new LiveRun();
-    const host = live.viewOf(this.host, inputEnvironment(visit.run.machine, visit.run.inputs));
-    const wiring: Wiring = { host, runners, versionControls: this.versionControls, live, prior: undefined };
+    const wiring = this.wiringFor(visit.run, runners, undefined);
     if (atVisitLimit(visit)) return { id, finished: Promise.resolve(await endAtVisitLimit(visit, wiring)) };
 
     const entered = await enter(visit, wiring);
     if (entered === undefined) return { id, finished: Promise.resolve(stoppedEnd(visit.run)) };
-    const finished = work(entered, wiring).finally(() => this.working.delete(id));
-    allowUnheard(finished);
-    this.working.set(id, {
-      async stop() {
-        await Promise.allSettled([live.stop(), finished]);
-      },
-    });
-    return { id, finished };
+    return this.track(id, work(entered, wiring), wiring.live);
   }
 
-  /** Save the retried snapshot, then repeat the broken step in the background. */
-  private async launchRetry(
-    run: RunSnapshot,
-    problem: RunProblem,
-    startOver: boolean,
-    runners: RunnerTable,
-  ): Promise<ActiveRun> {
-    const { id } = run;
+  /** What the run is driven through from here on, with a live run of its own. */
+  private wiringFor({ machine, inputs }: RunSnapshot, runners: RunnerTable, prior: RunProblem | undefined): Wiring {
     const live = new LiveRun();
-    const host = live.viewOf(this.host, inputEnvironment(run.machine, run.inputs));
-    const wiring: Wiring = { host, runners, versionControls: this.versionControls, live, prior: problem };
-    const retried = retriedSnapshot(run, problem, startOver);
-    await record(retried, host);
-    const finished = repeatStep(retried, problem, wiring).finally(() => this.working.delete(id));
+    const host = live.viewOf(this.host, inputEnvironment(machine, inputs));
+    return { host, runners, versionControls: this.versionControls, live, prior };
+  }
+
+  /** Hold on to a run for as long as it works, so `end` can stop it. */
+  private track(id: string, ending: Promise<RunEnd>, live: LiveRun): ActiveRun {
+    const finished = ending.finally(() => this.working.delete(id));
     allowUnheard(finished);
     this.working.set(id, {
       async stop() {
@@ -365,7 +356,7 @@ function stoppedEnd(run: RunSnapshot): RunEnd {
   return { outcome: "stopped", station: run.current, question: undefined };
 }
 
-/** Enter a station, and drive the run on from there until it ends, halts or is stopped. */
+/** Enter a station, and drive the run on from there until it ends, halts, pauses or is stopped. */
 async function visitStation(visit: Visit, wiring: Wiring): Promise<RunEnd> {
   if (wiring.live.stopped) return stoppedEnd(visit.run);
   if (atVisitLimit(visit)) return endAtVisitLimit(visit, wiring);
@@ -415,15 +406,7 @@ async function continueSession(run: RunSnapshot, { session, message }: Resume, w
       agentHooks: agentHooksFor(run),
     });
   } catch (error) {
-    if (error instanceof SessionDiedError) {
-      const died: RunSnapshot = {
-        ...run,
-        session: { ...session, id: error.sessionId },
-        denied: deniedAfter(run, error.denied),
-      };
-      return pause(died, "session", printedOf(error), wiring);
-    }
-    return pause(run, "resume", printedOf(error), wiring);
+    return pauseOnError({ run, step: "resume", error, runsOn: session }, wiring);
   }
   if (report.sessionId !== session.id) {
     const message = `Station "${name}" asked to resume session "${session.id}" but the runner reported "${report.sessionId}"`;
@@ -452,15 +435,7 @@ async function startSession(run: RunSnapshot, wiring: Wiring): Promise<RunEnd> {
       agentHooks: agentHooksFor(run),
     });
   } catch (error) {
-    if (error instanceof SessionDiedError) {
-      const died: RunSnapshot = {
-        ...run,
-        session: { id: error.sessionId, runner, model },
-        denied: deniedAfter(run, error.denied),
-      };
-      return pause(died, "session", printedOf(error), wiring);
-    }
-    return pause(run, "start", printedOf(error), wiring);
+    return pauseOnError({ run, step: "start", error, runsOn: { runner, model } }, wiring);
   }
   wiring.prior = undefined;
   return follow(run, report, { id: report.sessionId, runner, model }, wiring);
@@ -518,6 +493,21 @@ async function validate(run: RunSnapshot, session: SessionRef, wiring: Wiring): 
   }
   const failure: StationFailure = { reason: undefined, validators: failures, answer: undefined };
   return visitStation(visitAfterFailure(run, failure, session), wiring);
+}
+
+/** A session that gave no report, and the step to blame unless the session had already got going. */
+interface BrokenSession {
+  readonly run: RunSnapshot;
+  readonly step: "start" | "resume";
+  readonly error: unknown;
+  readonly runsOn: Omit<SessionRef, "id">;
+}
+
+/** Pause because a session gave no report. One that died is kept in the snapshot, so a retry can resume it. */
+function pauseOnError({ run, step, error, runsOn }: BrokenSession, wiring: Wiring): Promise<RunEnd> {
+  if (!(error instanceof SessionDiedError)) return pause(run, step, printedOf(error), wiring);
+  const session: SessionRef = { id: error.sessionId, runner: runsOn.runner, model: runsOn.model };
+  return pause({ ...run, session, denied: deniedAfter(run, error.denied) }, "session", printedOf(error), wiring);
 }
 
 /** Pause in the current station until the problem is fixed and retried. */
@@ -621,7 +611,7 @@ function end(run: RunSnapshot, outcome: Outcome, question: string | undefined, w
 }
 
 /** Save and report where the run came to a stop, unless the user stopped it before it got there. */
-async function stopMoving(run: RunSnapshot, outcome: RunOutcome | "paused", { host, live }: Wiring): Promise<RunEnd> {
+async function stopMoving(run: RunSnapshot, outcome: RunEnd["outcome"], { host, live }: Wiring): Promise<RunEnd> {
   if (live.stopped) return stoppedEnd(run);
   await record(run, host);
   return { outcome, station: run.current, question: run.question };

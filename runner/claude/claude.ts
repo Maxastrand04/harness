@@ -187,7 +187,7 @@ async function runSession(
 }
 
 /**
- * The session an answer can resume.
+ * The session an answer or a retry can resume.
  *
  * @throws {SessionFailedError} There is none, or it is not the one asked for, or Claude rejected the model.
  */
