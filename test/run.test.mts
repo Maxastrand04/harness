@@ -320,9 +320,8 @@ function start(
   m: StateMachine,
   runners: RunnerTable,
   inputs: Record<string, string> = {},
-  versionControls: VersionControlTable = hub(),
 ): Promise<ActiveRun> {
-  return engine.start({ machine: m, inputs, runners, versionControls });
+  return engine.start({ machine: m, inputs, runners });
 }
 
 /** Start a run and wait until it ends or halts. */
@@ -333,7 +332,7 @@ async function runToStop(
   inputs: Record<string, string> = {},
   versionControls: VersionControlTable = hub(),
 ): Promise<RunEnd & { readonly id: string }> {
-  const active = await start(new Engine(host), m, runners, inputs, versionControls);
+  const active = await start(new Engine(host, versionControls), m, runners, inputs);
   return { id: active.id, ...(await active.finished) };
 }
 
@@ -342,9 +341,8 @@ function answer(
   id: string,
   text: string,
   runners: RunnerTable,
-  versionControls: VersionControlTable = hub(),
 ): Promise<ActiveRun> {
-  return engine.answer({ id, answer: text, runners, versionControls });
+  return engine.answer({ id, answer: text, runners });
 }
 
 /** Give a halted run an answer and wait until it stops again. */
@@ -355,7 +353,7 @@ async function answerToStop(
   runners: RunnerTable,
   versionControls: VersionControlTable = hub(),
 ): Promise<RunEnd> {
-  const active = await answer(new Engine(host), id, text, runners, versionControls);
+  const active = await answer(new Engine(host, versionControls), id, text, runners);
   return active.finished;
 }
 
@@ -371,9 +369,8 @@ async function haltedRun(
   engine: Engine,
   runners: RunnerTable,
   m: StateMachine = machine(ONE_STATION),
-  versionControls: VersionControlTable = hub(),
 ): Promise<string> {
-  const run = await start(engine, m, runners, {}, versionControls);
+  const run = await start(engine, m, runners);
   assert.equal((await run.finished).outcome, "halt");
   return run.id;
 }
@@ -403,19 +400,19 @@ function names(errorClass: new (id: string) => Error & { readonly id: string }, 
 describe("starting a run", () => {
   test("runs to its end in a folder with no version control", async () => {
     const { runners } = fakeRunners({ fake: [pass(), pass()] });
-    const run = await start(new Engine(new FakeHost()), machine(TWO_STATIONS), runners, {}, {});
+    const run = await start(new Engine(new FakeHost(), {}), machine(TWO_STATIONS), runners);
     assert.deepEqual(await run.finished, { outcome: "pass", station: "build", question: undefined });
   });
 
   test("hands over the id while the first station still works", async () => {
     const host = new FakeHost();
     const { runners } = fakeRunners({ fake: [working()] });
-    const run = await start(new Engine(host), machine(ONE_STATION), runners);
+    const run = await start(new Engine(host, hub()), machine(ONE_STATION), runners);
     assert.equal(stored(host, run.id).status, "running");
   });
 
   test("gives every run an id of its own", async () => {
-    const engine = new Engine(new FakeHost());
+    const engine = new Engine(new FakeHost(), hub());
     const { runners } = fakeRunners({ fake: [pass(), pass()] });
     const first = await start(engine, machine(ONE_STATION), runners);
     await first.finished;
@@ -426,7 +423,7 @@ describe("starting a run", () => {
   test("stores every transition under the run's id", async () => {
     const host = new FakeHost();
     const { runners } = fakeRunners({ fake: [pass(), pass()] });
-    const run = await start(new Engine(host), machine(TWO_STATIONS), runners);
+    const run = await start(new Engine(host, hub()), machine(TWO_STATIONS), runners);
     await run.finished;
     assert.deepEqual(
       host.saves.map(({ id, current, status }) => [id, current, status]),
@@ -441,7 +438,7 @@ describe("starting a run", () => {
   test("names the run by its id in every progress update", async () => {
     const host = new FakeHost();
     const { runners } = fakeRunners({ fake: [pass()] });
-    const run = await start(new Engine(host), machine(ONE_STATION), runners);
+    const run = await start(new Engine(host, hub()), machine(ONE_STATION), runners);
     await run.finished;
     assert.deepEqual(host.progress.map(({ id }) => id), [run.id, run.id]);
   });
@@ -560,7 +557,7 @@ describe("starting a run", () => {
   });
 
   test("is allowed once the folder's earlier run has ended", async () => {
-    const engine = new Engine(new FakeHost());
+    const engine = new Engine(new FakeHost(), hub());
     const { runners } = fakeRunners({ fake: [fail("red"), pass()] });
     await (await start(engine, machine(ONE_STATION), runners)).finished;
     const run = await start(engine, machine(ONE_STATION), runners);
@@ -634,7 +631,7 @@ describe("a fail", () => {
 describe("a halt", () => {
   test("reports the question when a station halts", async () => {
     const { runners } = fakeRunners({ fake: [halt("which db?")] });
-    const run = await start(new Engine(new FakeHost()), machine(ONE_STATION), runners);
+    const run = await start(new Engine(new FakeHost(), hub()), machine(ONE_STATION), runners);
     assert.deepEqual(await run.finished, { outcome: "halt", station: "plan", question: "which db?" });
   });
 
@@ -680,7 +677,7 @@ describe("a halt", () => {
 
 describe("answering a halted run", () => {
   test("sends the answer into the session that asked", async () => {
-    const engine = new Engine(new FakeHost());
+    const engine = new Engine(new FakeHost(), hub());
     const { runners, calls } = fakeRunners({ fake: [halt("which db?"), pass()] });
     const id = await haltedRun(engine, runners);
     await (await answer(engine, id, "postgres", runners)).finished;
@@ -689,7 +686,7 @@ describe("answering a halted run", () => {
   });
 
   test("drives the run on to its end", async () => {
-    const engine = new Engine(new FakeHost());
+    const engine = new Engine(new FakeHost(), hub());
     const { runners } = fakeRunners({ fake: [halt("which db?"), pass(), pass()] });
     const id = await haltedRun(engine, runners, machine(TWO_STATIONS));
     const run = await answer(engine, id, "postgres", runners);
@@ -697,7 +694,7 @@ describe("answering a halted run", () => {
   });
 
   test("keeps the run's id", async () => {
-    const engine = new Engine(new FakeHost());
+    const engine = new Engine(new FakeHost(), hub());
     const { runners } = fakeRunners({ fake: [halt("which db?"), pass()] });
     const id = await haltedRun(engine, runners);
     assert.equal((await answer(engine, id, "postgres", runners)).id, id);
@@ -705,7 +702,7 @@ describe("answering a halted run", () => {
 
   test("returns while the station works again", async () => {
     const host = new FakeHost();
-    const engine = new Engine(host);
+    const engine = new Engine(host, hub());
     const { runners } = fakeRunners({ fake: [halt("which db?"), working()] });
     const id = await haltedRun(engine, runners);
     await answer(engine, id, "postgres", runners);
@@ -713,7 +710,7 @@ describe("answering a halted run", () => {
   });
 
   test("works again when the run halts a second time", async () => {
-    const engine = new Engine(new FakeHost());
+    const engine = new Engine(new FakeHost(), hub());
     const { runners } = fakeRunners({ fake: [halt("which db?"), halt("which port?"), pass()] });
     const id = await haltedRun(engine, runners);
     await (await answer(engine, id, "postgres", runners)).finished;
@@ -724,15 +721,15 @@ describe("answering a halted run", () => {
   test("works after the host restarted", async () => {
     const host = new FakeHost();
     const { runners } = fakeRunners({ fake: [halt("which db?"), pass()] });
-    const id = await haltedRun(new Engine(host), runners);
-    const run = await answer(new Engine(host), id, "postgres", runners);
+    const id = await haltedRun(new Engine(host, hub()), runners);
+    const run = await answer(new Engine(host, hub()), id, "postgres", runners);
     assert.equal((await run.finished).outcome, "pass");
   });
 
   test("works after the user committed by hand during the halt", async () => {
     const host = new FakeHost();
     host.git = "commit-before";
-    const engine = new Engine(host);
+    const engine = new Engine(host, hub());
     const { runners } = fakeRunners({ fake: [halt("which db?"), pass()] });
     const id = await haltedRun(engine, runners);
     host.git = "commit-by-hand";
@@ -776,19 +773,19 @@ describe("answering a halted run", () => {
 
 describe("refusing an answer", () => {
   test("names an id no run has", async () => {
-    const engine = new Engine(new FakeHost());
+    const engine = new Engine(new FakeHost(), hub());
     await assert.rejects(answer(engine, "ghost", "postgres", fakeRunners({}).runners), names(NoHaltedRunError, "ghost"));
   });
 
   test("names an empty id", async () => {
-    const engine = new Engine(new FakeHost());
+    const engine = new Engine(new FakeHost(), hub());
     const { runners } = fakeRunners({ fake: [halt("which db?"), pass()] });
     await haltedRun(engine, runners);
     await assert.rejects(answer(engine, "", "postgres", runners), names(NoHaltedRunError, ""));
   });
 
   test("when the run has ended", async () => {
-    const engine = new Engine(new FakeHost());
+    const engine = new Engine(new FakeHost(), hub());
     const { runners } = fakeRunners({ fake: [pass()] });
     const run = await start(engine, machine(ONE_STATION), runners);
     await run.finished;
@@ -797,14 +794,14 @@ describe("refusing an answer", () => {
 
   test("when the run's station is working", async () => {
     const host = new FakeHost();
-    const engine = new Engine(host);
+    const engine = new Engine(host, hub());
     const { runners } = fakeRunners({ fake: [working()] });
     const { id } = await workingRun(engine, host, runners);
     await assert.rejects(answer(engine, id, "postgres", runners), names(NoHaltedRunError, id));
   });
 
   test("when the user ended the halted run", async () => {
-    const engine = new Engine(new FakeHost());
+    const engine = new Engine(new FakeHost(), hub());
     const { runners } = fakeRunners({ fake: [halt("which db?"), pass()] });
     const id = await haltedRun(engine, runners);
     await engine.end(id);
@@ -812,7 +809,7 @@ describe("refusing an answer", () => {
   });
 
   test("lets only one of two answers at the same moment through", async () => {
-    const engine = new Engine(new FakeHost());
+    const engine = new Engine(new FakeHost(), hub());
     const { runners } = fakeRunners({ fake: [halt("which db?"), working(), working()] });
     const id = await haltedRun(engine, runners);
     const answers = await Promise.allSettled([
@@ -824,22 +821,20 @@ describe("refusing an answer", () => {
   });
 
   test("when the runner table lacks a station's runner", async () => {
-    const engine = new Engine(new FakeHost());
+    const engine = new Engine(new FakeHost(), hub());
     const id = await haltedRun(engine, fakeRunners({ fake: [halt("which db?")] }).runners);
     await assert.rejects(answer(engine, id, "postgres", {}), UnknownRunnerError);
   });
 
   test("when the version control table lacks a CI validator's module", async () => {
-    const engine = new Engine(new FakeHost());
+    const host = new FakeHost();
     const { runners } = fakeRunners({ fake: [halt("which db?"), pass()] });
-    const m = validated(ONE_STATION);
-    const run = await start(engine, m, runners, {}, hub());
-    await run.finished;
-    await assert.rejects(answer(engine, run.id, "postgres", runners, {}), UnknownVersionControlError);
+    const id = await haltedRun(new Engine(host, hub()), runners, validated(ONE_STATION));
+    await assert.rejects(answer(new Engine(host, {}), id, "postgres", runners), UnknownVersionControlError);
   });
 
   test("leaves the run waiting for its answer", async () => {
-    const engine = new Engine(new FakeHost());
+    const engine = new Engine(new FakeHost(), hub());
     const { runners } = fakeRunners({ fake: [halt("which db?"), pass()] });
     const id = await haltedRun(engine, runners);
     await answer(engine, id, "postgres", {}).catch(() => {});
@@ -855,7 +850,7 @@ describe("refusing an answer", () => {
 describe("ending a halted run", () => {
   test("saves it as stopped", async () => {
     const host = new FakeHost();
-    const engine = new Engine(host);
+    const engine = new Engine(host, hub());
     const id = await haltedRun(engine, fakeRunners({ fake: [halt("which db?")] }).runners);
     await engine.end(id);
     assert.deepEqual([stored(host, id).status, stored(host, id).outcome], ["ended", "stopped"]);
@@ -863,7 +858,7 @@ describe("ending a halted run", () => {
 
   test("leaves no question waiting", async () => {
     const host = new FakeHost();
-    const engine = new Engine(host);
+    const engine = new Engine(host, hub());
     const id = await haltedRun(engine, fakeRunners({ fake: [halt("which db?")] }).runners);
     await engine.end(id);
     assert.equal(stored(host, id).question, undefined);
@@ -871,14 +866,14 @@ describe("ending a halted run", () => {
 
   test("keeps the station's own halt", async () => {
     const host = new FakeHost();
-    const engine = new Engine(host);
+    const engine = new Engine(host, hub());
     const id = await haltedRun(engine, fakeRunners({ fake: [halt("which db?")] }).runners);
     await engine.end(id);
     assert.equal(stored(host, id).stations["plan"], "halt");
   });
 
   test("frees the folder for a new run", async () => {
-    const engine = new Engine(new FakeHost());
+    const engine = new Engine(new FakeHost(), hub());
     const { runners } = fakeRunners({ fake: [halt("which db?"), pass()] });
     await engine.end(await haltedRun(engine, runners));
     const run = await start(engine, machine(ONE_STATION), runners);
@@ -887,7 +882,7 @@ describe("ending a halted run", () => {
 
   test("sends a progress update", async () => {
     const host = new FakeHost();
-    const engine = new Engine(host);
+    const engine = new Engine(host, hub());
     const id = await haltedRun(engine, fakeRunners({ fake: [halt("which db?")] }).runners);
     await engine.end(id);
     assert.deepEqual([host.progress.at(-1)?.id, host.progress.at(-1)?.outcome], [id, "stopped"]);
@@ -897,7 +892,7 @@ describe("ending a halted run", () => {
 describe("ending a run whose station is working", () => {
   test("stops the station's process", async () => {
     const host = new FakeHost();
-    const engine = new Engine(host);
+    const engine = new Engine(host, hub());
     const { id } = await workingRun(engine, host, fakeRunners({ fake: [working()] }).runners);
     await engine.end(id);
     assert.equal(host.processes[0]?.stopped, true);
@@ -905,7 +900,7 @@ describe("ending a run whose station is working", () => {
 
   test("stops the station of a run that was answered", async () => {
     const host = new FakeHost();
-    const engine = new Engine(host);
+    const engine = new Engine(host, hub());
     const { runners } = fakeRunners({ fake: [halt("which db?"), working()] });
     const id = await haltedRun(engine, runners);
     await answer(engine, id, "postgres", runners);
@@ -916,7 +911,7 @@ describe("ending a run whose station is working", () => {
 
   test("tells whoever started the run that it was stopped", async () => {
     const host = new FakeHost();
-    const engine = new Engine(host);
+    const engine = new Engine(host, hub());
     const run = await workingRun(engine, host, fakeRunners({ fake: [working()] }).runners);
     await engine.end(run.id);
     assert.deepEqual(await run.finished, { outcome: "stopped", station: "plan", question: undefined });
@@ -926,7 +921,7 @@ describe("ending a run whose station is working", () => {
     const host = new FakeHost();
     const exit = gate();
     host.exitGate = exit.opened;
-    const engine = new Engine(host);
+    const engine = new Engine(host, hub());
     const { id } = await workingRun(engine, host, fakeRunners({ fake: [working()] }).runners);
     let ended = false;
     const ending = engine.end(id).then(() => {
@@ -941,7 +936,7 @@ describe("ending a run whose station is working", () => {
 
   test("marks the cut-off station as stopped", async () => {
     const host = new FakeHost();
-    const engine = new Engine(host);
+    const engine = new Engine(host, hub());
     const { id } = await workingRun(engine, host, fakeRunners({ fake: [working()] }).runners);
     await engine.end(id);
     assert.equal(stored(host, id).stations["plan"], "stopped");
@@ -949,7 +944,7 @@ describe("ending a run whose station is working", () => {
 
   test("keeps the run stopped when the cut-off session still reports", async () => {
     const host = new FakeHost();
-    const engine = new Engine(host);
+    const engine = new Engine(host, hub());
     const { id } = await workingRun(engine, host, fakeRunners({ fake: [working(halt("the session ended early"))] }).runners);
     await engine.end(id);
     await settle();
@@ -958,7 +953,7 @@ describe("ending a run whose station is working", () => {
 
   test("keeps the run stopped when the cut-off session fails", async () => {
     const host = new FakeHost();
-    const engine = new Engine(host);
+    const engine = new Engine(host, hub());
     const { id } = await workingRun(engine, host, fakeRunners({ fake: [working(new Error("the process was killed"))] }).runners);
     await engine.end(id);
     await settle();
@@ -967,7 +962,7 @@ describe("ending a run whose station is working", () => {
 
   test("starts no further station", async () => {
     const host = new FakeHost();
-    const engine = new Engine(host);
+    const engine = new Engine(host, hub());
     const { runners, calls } = fakeRunners({ fake: [working(pass()), pass()] });
     const { id } = await workingRun(engine, host, runners, machine(TWO_STATIONS));
     await engine.end(id);
@@ -977,7 +972,7 @@ describe("ending a run whose station is working", () => {
 
   test("leaves no process behind when the station was about to start one", async () => {
     const host = new FakeHost();
-    const engine = new Engine(host);
+    const engine = new Engine(host, hub());
     const ready = gate();
     const late: Step = async (request, onHost) => {
       await ready.opened;
@@ -994,7 +989,7 @@ describe("ending a run whose station is working", () => {
 
   test("frees the folder for a new run", async () => {
     const host = new FakeHost();
-    const engine = new Engine(host);
+    const engine = new Engine(host, hub());
     const { runners } = fakeRunners({ fake: [working(), pass()] });
     const { id } = await workingRun(engine, host, runners);
     await engine.end(id);
@@ -1007,7 +1002,7 @@ describe("ending a run whose validators are working", () => {
   test("stops the validator's command", async () => {
     const host = new FakeHost();
     host.shellStaysRunning = true;
-    const engine = new Engine(host);
+    const engine = new Engine(host, hub());
     const m = validated({ plan: { validators: ["unit-checks"] } });
     const { id } = await workingRun(engine, host, fakeRunners({ fake: [pass()] }).runners, m);
     await engine.end(id);
@@ -1017,9 +1012,9 @@ describe("ending a run whose validators are working", () => {
   test("does not wait for CI checks that never appear", async () => {
     const host = new FakeHost();
     host.waitHangs = true;
-    const engine = new Engine(host);
+    const engine = new Engine(host, hub("wait"));
     const m = validated({ plan: { validators: ["pipeline"] } });
-    const run = await start(engine, m, fakeRunners({ fake: [pass()] }).runners, {}, hub("wait"));
+    const run = await start(engine, m, fakeRunners({ fake: [pass()] }).runners);
     await settle();
     await engine.end(run.id);
     assert.equal((await run.finished).outcome, "stopped");
@@ -1036,7 +1031,7 @@ describe("ending a run while the host still saves its last move", () => {
   ): Promise<{ readonly run: ActiveRun; readonly ending: PromiseSettledResult<void> }> {
     const saved = gate();
     host.saveWaits = (snapshot) => (held(snapshot) ? saved.opened : undefined);
-    const engine = new Engine(host);
+    const engine = new Engine(host, hub());
     const run = await start(engine, m, runners);
     await settle();
     const ending = Promise.allSettled([engine.end(run.id)]);
@@ -1073,16 +1068,16 @@ describe("ending a run while the host still saves its last move", () => {
 describe("ending a run whose process died with the host", () => {
   test("saves it as stopped", async () => {
     const host = new FakeHost();
-    const { id } = await workingRun(new Engine(host), host, fakeRunners({ fake: [working()] }).runners);
-    await new Engine(host).end(id);
+    const { id } = await workingRun(new Engine(host, hub()), host, fakeRunners({ fake: [working()] }).runners);
+    await new Engine(host, hub()).end(id);
     assert.deepEqual([stored(host, id).status, stored(host, id).outcome], ["ended", "stopped"]);
   });
 
   test("frees the folder for a new run", async () => {
     const host = new FakeHost();
     const { runners } = fakeRunners({ fake: [working(), pass()] });
-    const { id } = await workingRun(new Engine(host), host, runners);
-    const restarted = new Engine(host);
+    const { id } = await workingRun(new Engine(host, hub()), host, runners);
+    const restarted = new Engine(host, hub());
     await restarted.end(id);
     const run = await start(restarted, machine(ONE_STATION), runners);
     assert.equal((await run.finished).outcome, "pass");
@@ -1091,19 +1086,19 @@ describe("ending a run whose process died with the host", () => {
 
 describe("refusing to end a run", () => {
   test("names an id no run has", async () => {
-    const engine = new Engine(new FakeHost());
+    const engine = new Engine(new FakeHost(), hub());
     await assert.rejects(engine.end("ghost"), names(NoUnfinishedRunError, "ghost"));
   });
 
   test("when the run ended by itself", async () => {
-    const engine = new Engine(new FakeHost());
+    const engine = new Engine(new FakeHost(), hub());
     const run = await start(engine, machine(ONE_STATION), fakeRunners({ fake: [pass()] }).runners);
     await run.finished;
     await assert.rejects(engine.end(run.id), names(NoUnfinishedRunError, run.id));
   });
 
   test("when the user already ended it", async () => {
-    const engine = new Engine(new FakeHost());
+    const engine = new Engine(new FakeHost(), hub());
     const id = await haltedRun(engine, fakeRunners({ fake: [halt("which db?")] }).runners);
     await engine.end(id);
     await assert.rejects(engine.end(id), names(NoUnfinishedRunError, id));
@@ -1113,7 +1108,7 @@ describe("refusing to end a run", () => {
     const host = new FakeHost();
     const exit = gate();
     host.exitGate = exit.opened;
-    const engine = new Engine(host);
+    const engine = new Engine(host, hub());
     const { id } = await workingRun(engine, host, fakeRunners({ fake: [working()] }).runners);
     const first = engine.end(id);
     const second = engine.end(id);
@@ -1125,7 +1120,7 @@ describe("refusing to end a run", () => {
 
   test("leaves the folder's working run alone", async () => {
     const host = new FakeHost();
-    const engine = new Engine(host);
+    const engine = new Engine(host, hub());
     await workingRun(engine, host, fakeRunners({ fake: [working()] }).runners);
     await engine.end("ghost").catch(() => {});
     assert.equal(host.processes[0]?.stopped, false);
@@ -1135,7 +1130,7 @@ describe("refusing to end a run", () => {
 describe("an answer and an end at the same moment", () => {
   test("refuses the answer when the end came first", async () => {
     /** A run the user ended is not brought back by an answer that overlaps the end. */
-    const engine = new Engine(new FakeHost());
+    const engine = new Engine(new FakeHost(), hub());
     const { runners } = fakeRunners({ fake: [halt("which db?"), pass()] });
     const id = await haltedRun(engine, runners);
     const [, answered] = await Promise.allSettled([engine.end(id), answer(engine, id, "postgres", runners)]);
@@ -1144,7 +1139,7 @@ describe("an answer and an end at the same moment", () => {
 
   test("does not resume the session when the end came first", async () => {
     /** The agent of an ended run does not go back to work. */
-    const engine = new Engine(new FakeHost());
+    const engine = new Engine(new FakeHost(), hub());
     const { runners, calls } = fakeRunners({ fake: [halt("which db?"), pass()] });
     const id = await haltedRun(engine, runners);
     await Promise.allSettled([engine.end(id), answer(engine, id, "postgres", runners)]);
@@ -1155,7 +1150,7 @@ describe("an answer and an end at the same moment", () => {
   test("leaves the run stopped when the answer came first", async () => {
     /** An end that overlaps an answer stops the run the answer continued. */
     const host = new FakeHost();
-    const engine = new Engine(host);
+    const engine = new Engine(host, hub());
     const { runners } = fakeRunners({ fake: [halt("which db?"), working()] });
     const id = await haltedRun(engine, runners);
     await Promise.allSettled([answer(engine, id, "postgres", runners), engine.end(id)]);
@@ -1166,7 +1161,7 @@ describe("an answer and an end at the same moment", () => {
   test("leaves no process behind when the answer came first", async () => {
     /** The session the answer resumed does not outlive the end. */
     const host = new FakeHost();
-    const engine = new Engine(host);
+    const engine = new Engine(host, hub());
     const { runners } = fakeRunners({ fake: [halt("which db?"), working()] });
     const id = await haltedRun(engine, runners);
     await Promise.allSettled([answer(engine, id, "postgres", runners), engine.end(id)]);
@@ -1179,7 +1174,7 @@ describe("a snapshot the host cannot save", () => {
   test("does not hold the folder when it is a new run's first", async () => {
     /** Once saving works again, a new run can start. */
     const host = new FakeHost();
-    const engine = new Engine(host);
+    const engine = new Engine(host, hub());
     const { runners } = fakeRunners({ fake: [pass()] });
     host.saveFails = () => true;
     await start(engine, machine(ONE_STATION), runners).catch(() => {});
@@ -1191,7 +1186,7 @@ describe("a snapshot the host cannot save", () => {
   test("leaves the run waiting when it is an answer's first", async () => {
     /** Once saving works again, the same question can be answered. */
     const host = new FakeHost();
-    const engine = new Engine(host);
+    const engine = new Engine(host, hub());
     const { runners } = fakeRunners({ fake: [halt("which db?"), pass()] });
     const id = await haltedRun(engine, runners);
     host.saveFails = () => true;
@@ -1206,7 +1201,7 @@ describe("a snapshot the host cannot save", () => {
     const host = new FakeHost();
     host.saveFails = ({ status }) => status === "ended";
     const { runners } = fakeRunners({ fake: [pass()] });
-    const run = await start(new Engine(host), machine(ONE_STATION), runners);
+    const run = await start(new Engine(host, hub()), machine(ONE_STATION), runners);
     const ending = await Promise.race([run.finished.catch((error: unknown) => error), settle()]);
     assert.ok(ending instanceof Error && ending.message === SAVE_ERROR);
   });
@@ -1215,7 +1210,7 @@ describe("a snapshot the host cannot save", () => {
     /** The stored run still says running, and ending it frees the folder. */
     const host = new FakeHost();
     host.saveFails = ({ status }) => status === "ended";
-    const engine = new Engine(host);
+    const engine = new Engine(host, hub());
     const { runners } = fakeRunners({ fake: [pass(), pass()] });
     const { id } = await start(engine, machine(ONE_STATION), runners);
     await settle();
@@ -1228,7 +1223,7 @@ describe("a snapshot the host cannot save", () => {
   test("lets the user end the run again when it is the end's own", async () => {
     /** An end that could not be saved is not the last chance to free the folder. */
     const host = new FakeHost();
-    const engine = new Engine(host);
+    const engine = new Engine(host, hub());
     const { id } = await workingRun(engine, host, fakeRunners({ fake: [working()] }).runners);
     host.saveFails = () => true;
     await engine.end(id).catch(() => {});
@@ -1240,7 +1235,7 @@ describe("a snapshot the host cannot save", () => {
   test("still tells whoever started the run it was stopped when it is the end's own", async () => {
     /** The station is stopped even though the host could not write that down. */
     const host = new FakeHost();
-    const engine = new Engine(host);
+    const engine = new Engine(host, hub());
     const run = await workingRun(engine, host, fakeRunners({ fake: [working()] }).runners);
     host.saveFails = () => true;
     await engine.end(run.id).catch(() => {});
@@ -1452,7 +1447,7 @@ describe("re-entering a station", () => {
 
 describe("refusing to start a run", () => {
   test("names the halted run the folder already has", async () => {
-    const engine = new Engine(new FakeHost());
+    const engine = new Engine(new FakeHost(), hub());
     const { runners } = fakeRunners({ fake: [halt("which db?"), pass()] });
     const id = await haltedRun(engine, runners);
     await assert.rejects(start(engine, machine(ONE_STATION), runners), names(RunInProgressError, id));
@@ -1460,7 +1455,7 @@ describe("refusing to start a run", () => {
 
   test("names the working run the folder already has", async () => {
     const host = new FakeHost();
-    const engine = new Engine(host);
+    const engine = new Engine(host, hub());
     const { runners } = fakeRunners({ fake: [working(), pass()] });
     const { id } = await workingRun(engine, host, runners);
     await assert.rejects(start(engine, machine(ONE_STATION), runners), names(RunInProgressError, id));
@@ -1469,12 +1464,12 @@ describe("refusing to start a run", () => {
   test("names the unfinished run from before the host restarted", async () => {
     const host = new FakeHost();
     const { runners } = fakeRunners({ fake: [halt("which db?"), pass()] });
-    const id = await haltedRun(new Engine(host), runners);
-    await assert.rejects(start(new Engine(host), machine(ONE_STATION), runners), names(RunInProgressError, id));
+    const id = await haltedRun(new Engine(host, hub()), runners);
+    await assert.rejects(start(new Engine(host, hub()), machine(ONE_STATION), runners), names(RunInProgressError, id));
   });
 
   test("lets only one of two starts at the same moment through", async () => {
-    const engine = new Engine(new FakeHost());
+    const engine = new Engine(new FakeHost(), hub());
     const { runners } = fakeRunners({ fake: [working(), working()] });
     const starts = await Promise.allSettled([
       start(engine, machine(ONE_STATION), runners),
@@ -1485,7 +1480,7 @@ describe("refusing to start a run", () => {
   });
 
   test("names the halted run to both of two starts at the same moment", async () => {
-    const engine = new Engine(new FakeHost());
+    const engine = new Engine(new FakeHost(), hub());
     const { runners } = fakeRunners({ fake: [halt("which db?")] });
     const id = await haltedRun(engine, runners);
     const results = await Promise.allSettled([
@@ -1498,7 +1493,7 @@ describe("refusing to start a run", () => {
 
   test("leaves the unfinished run as it was", async () => {
     const host = new FakeHost();
-    const engine = new Engine(host);
+    const engine = new Engine(host, hub());
     const { runners } = fakeRunners({ fake: [halt("which db?"), pass()] });
     const id = await haltedRun(engine, runners);
     const before = structuredClone(stored(host, id));
@@ -1507,7 +1502,7 @@ describe("refusing to start a run", () => {
   });
 
   test("when the runner table lacks a station's runner", async () => {
-    const engine = new Engine(new FakeHost());
+    const engine = new Engine(new FakeHost(), hub());
     await assert.rejects(start(engine, machine(ONE_STATION), {}), UnknownRunnerError);
   });
 
@@ -1525,7 +1520,7 @@ describe("refusing to start a run", () => {
   });
 
   test("when a required input has no value", async () => {
-    const engine = new Engine(new FakeHost());
+    const engine = new Engine(new FakeHost(), hub());
     const m = machine(ONE_STATION, 5, { ticket: { required: true } });
     await assert.rejects(start(engine, m, fakeRunners({ fake: [pass()] }).runners), MissingInputError);
   });
@@ -1538,7 +1533,7 @@ describe("refusing to start a run", () => {
   });
 
   test("when an input is not declared", async () => {
-    const engine = new Engine(new FakeHost());
+    const engine = new Engine(new FakeHost(), hub());
     const refused = start(engine, machine(ONE_STATION), fakeRunners({ fake: [pass()] }).runners, { colour: "red" });
     await assert.rejects(refused, UnknownInputError);
   });
@@ -1643,7 +1638,7 @@ describe("refusing to start a run", () => {
   });
 
   test("when a transition names an unknown station", async () => {
-    const engine = new Engine(new FakeHost());
+    const engine = new Engine(new FakeHost(), hub());
     const m = machine({ plan: { next: { pass: "ghost" } } });
     await assert.rejects(start(engine, m, fakeRunners({ fake: [pass()] }).runners), UnknownStationError);
   });
@@ -1656,19 +1651,19 @@ describe("refusing to start a run", () => {
   });
 
   test("when a station names an unknown validator", async () => {
-    const engine = new Engine(new FakeHost());
+    const engine = new Engine(new FakeHost(), hub());
     const m = machine({ plan: { validators: ["ghost"] } });
     await assert.rejects(start(engine, m, fakeRunners({ fake: [pass()] }).runners), UnknownValidatorError);
   });
 
   test("when a CI validator names an unknown version control module", async () => {
-    const engine = new Engine(new FakeHost());
+    const engine = new Engine(new FakeHost(), {});
     const m = { ...machine(ONE_STATION), validators: { ci: { ci: "ghost" } } };
-    await assert.rejects(start(engine, m, fakeRunners({ fake: [pass()] }).runners, {}, {}), UnknownVersionControlError);
+    await assert.rejects(start(engine, m, fakeRunners({ fake: [pass()] }).runners), UnknownVersionControlError);
   });
 
   test("does not hold the folder", async () => {
-    const engine = new Engine(new FakeHost());
+    const engine = new Engine(new FakeHost(), hub());
     const { runners } = fakeRunners({ fake: [pass()] });
     await start(engine, machine(ONE_STATION), {}).catch(() => {});
     const run = await start(engine, machine(ONE_STATION), runners);
@@ -2394,12 +2389,11 @@ describe("recording when a station started", () => {
       };
     });
     const { runners } = fakeRunners({ fake: [pass(), pass()] });
-    const engine = new Engine(host);
+    const engine = new Engine(host, hub());
     const { id, finished } = await engine.start({
       machine: machine(TWO_STATIONS),
       inputs: {},
       runners,
-      versionControls: {},
     });
     await pausedInNow;
     const ending = engine.end(id);
@@ -2464,19 +2458,19 @@ describe("agent hooks in a run", () => {
   test("a run is refused when a station names an agent hook the machine does not define", async () => {
     /** A missing guard stops the run before any session starts. */
     const { runners } = fakeRunners({ fake: [pass()] });
-    const run = start(new Engine(new FakeHost()), machineWithHooks({ build: { agentHooks: ["gaurd"] } }), runners);
+    const run = start(new Engine(new FakeHost(), hub()), machineWithHooks({ build: { agentHooks: ["gaurd"] } }), runners);
     await assert.rejects(run, UnknownAgentHookError);
   });
 
   test("a run is refused when a station names an agent hook like an inherited object property", async () => {
     const { runners } = fakeRunners({ fake: [pass()] });
-    const run = start(new Engine(new FakeHost()), machineWithHooks({ build: { agentHooks: ["toString"] } }), runners);
+    const run = start(new Engine(new FakeHost(), hub()), machineWithHooks({ build: { agentHooks: ["toString"] } }), runners);
     await assert.rejects(run, UnknownAgentHookError);
   });
 
   test("a run is refused when a later station names an unknown agent hook", async () => {
     const { runners } = fakeRunners({ fake: [pass(), pass()] });
     const m = machineWithHooks({ plan: { next: { pass: "build" } }, build: { agentHooks: ["gaurd"] } });
-    await assert.rejects(start(new Engine(new FakeHost()), m, runners), UnknownAgentHookError);
+    await assert.rejects(start(new Engine(new FakeHost(), hub()), m, runners), UnknownAgentHookError);
   });
 });

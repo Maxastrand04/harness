@@ -17,7 +17,7 @@ export const PANE_COMMAND: CommandSpec = {
 export const START_TOOL: ToolSpec = {
   name: "start",
   description:
-    "Start a run of a state machine from the user's harness config in this project folder. Returns the run's id at once, while its stations work in the background. A message tells you when the run halts with a question or ends, so do not wait or poll for it.",
+    "Start a run of a state machine from the user's harness config in this project folder. Returns the run's id at once, while its stations work in the background. A message tells you when the run halts with a question, pauses on a problem or ends, so do not wait or poll for it.",
   inputSchema: {
     type: "object",
     additionalProperties: false,
@@ -49,11 +49,31 @@ export const ANSWER_TOOL: ToolSpec = {
   },
 };
 
+/** The tool the main agent retries a paused run with. Claude Code lists it as `mcp__harness__retry`. */
+export const RETRY_TOOL: ToolSpec = {
+  name: "retry",
+  description:
+    "Repeat the step a paused run broke on, once you have fixed the problem, so the run carries on. Tell the user what you did. For a run that halted with a question, use answer instead.",
+  inputSchema: {
+    type: "object",
+    additionalProperties: false,
+    required: ["run"],
+    properties: {
+      run: { type: "string", description: "The run's id, as the problem message gave it." },
+      startOver: {
+        type: "boolean",
+        description:
+          "Run the station again in a new session instead of repeating the step. It can redo work already done, so set it only after the user has agreed. Defaults to false.",
+      },
+    },
+  },
+};
+
 /** The tool the main agent ends an unfinished run with. Claude Code lists it as `mcp__harness__end`. */
 export const END_TOOL: ToolSpec = {
   name: "end",
   description:
-    "End a run the user no longer wants, whether it is working or halted. Stops its station. A message with the run's outcome and denied calls follows.",
+    "End a run the user no longer wants, whether it is working, halted or paused. Stops its station. A message with the run's outcome and denied calls follows.",
   inputSchema: {
     type: "object",
     additionalProperties: false,

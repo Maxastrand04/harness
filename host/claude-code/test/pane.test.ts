@@ -90,6 +90,7 @@ function runWith(stations: Record<string, StationState>, changes: Partial<RunSna
     haltedOn: [],
     answers: {},
     question: undefined,
+    problem: undefined,
     outcome: undefined,
     session: undefined,
     denied: {},

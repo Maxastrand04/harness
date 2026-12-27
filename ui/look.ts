@@ -30,5 +30,6 @@ export const STATION_LOOKS: Readonly<Record<StationState, StationLook>> = {
   pass: { symbols: ["✓"], colour: GREEN, word: "done" },
   fail: { symbols: ["✗"], colour: RED, word: "failed" },
   halt: { symbols: ["✗"], colour: RED, word: "halted" },
+  paused: { symbols: ["‖"], colour: YELLOW, word: "paused" },
   stopped: { symbols: ["■"], colour: YELLOW, word: "stopped" },
 };

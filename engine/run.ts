@@ -25,8 +25,11 @@ import type { ValidatorBrief, ValidatorFailure } from "./validator.ts";
 
 /** Where a run stopped moving, as the engine reports it. */
 export interface RunEnd {
-  /** How the run stopped. `halt` means it waits for an answer, or hit a visit limit. */
-  readonly outcome: RunOutcome;
+  /**
+   * How the run stopped. `halt` means it waits for an answer, or hit a visit
+   * limit. `paused` means it waits for a retry.
+   */
+  readonly outcome: RunOutcome | "paused";
   /** The station the run stopped in. */
   readonly station: string;
   /** The question for the user, when `outcome` is `halt`. */
@@ -44,8 +47,6 @@ export interface StartRequest {
   readonly inputs: Readonly<Record<string, string>>;
   /** Every runner a station may name. */
   readonly runners: RunnerTable;
-  /** Every version control module a CI validator may name. */
-  readonly versionControls: VersionControlTable;
 }
 
 /** What `Engine.answer` needs to continue a halted run. */
@@ -56,15 +57,26 @@ export interface AnswerRequest {
   readonly answer: string;
   /** Every runner a station may name. */
   readonly runners: RunnerTable;
-  /** Every version control module a CI validator may name. */
-  readonly versionControls: VersionControlTable;
+}
+
+/** What `Engine.retry` needs to continue a paused run. */
+export interface RetryRequest {
+  /** The id of the paused run. */
+  readonly id: string;
+  /**
+   * `false` repeats the step that broke. `true` runs the station again in a new
+   * session, which may redo work, so pass it only once the user has agreed (ADR-0008).
+   */
+  readonly startOver: boolean;
+  /** Every runner a station may name. */
+  readonly runners: RunnerTable;
 }
 
 /** A run on its way, as the engine hands it over while its stations still work. */
 export interface ActiveRun {
   /** The run's id, which names it wherever it is stored, answered, ended or reported. */
   readonly id: string;
-  /** Resolves once the run ends, halts or is stopped. Rejects when the host could not save a transition. */
+  /** Resolves once the run ends, halts, pauses or is stopped. Rejects when the host could not save a transition. */
   readonly finished: Promise<RunEnd>;
 }
 
@@ -74,17 +86,20 @@ export interface ActiveRun {
  */
 export class Engine {
   private readonly host: Host;
+  private readonly versionControls: VersionControlTable;
   private readonly working = new Map<string, WorkingRun>();
-  /** Settles once the latest `start`, `answer` or `end` is done. */
+  /** Settles once the latest `start`, `answer`, `retry` or `end` is done. */
   private lastTurn: Promise<unknown> = Promise.resolve();
 
   /**
    * Build the engine for a host. Call it once, when the host loads.
    *
    * @param host The host every run saves, reports progress and starts processes through.
+   * @param versionControls Every version control module a CI validator may name.
    */
-  constructor(host: Host) {
+  constructor(host: Host, versionControls: VersionControlTable) {
     this.host = host;
+    this.versionControls = versionControls;
   }
 
   /**
@@ -92,7 +107,7 @@ export class Engine {
    * every new run. Saves the run's first snapshot, then drives the run on in
    * the background, saving and sending progress at every transition.
    *
-   * @param request The machine, its inputs, the runner table and the version control table.
+   * @param request The machine, its inputs and the runner table.
    * @returns The run's id and a promise of where the run stops, while its first station still works.
    * @throws {UnknownRunnerError} A station's runner or rerun runner is not in the runner table.
    * @throws {RunInProgressError} The project folder has a run that has not ended. It holds that run's id.
@@ -103,14 +118,14 @@ export class Engine {
    * @throws {UnknownStationError} The machine's `start` or a station's `next` names a station it does not define.
    * @throws {UnknownValidatorError} A station names a validator the machine does not define.
    * @throws {UnknownAgentHookError} A station names an agent hook the machine does not define.
-   * @throws {UnknownVersionControlError} A CI validator of the machine names a module the version control table lacks.
+   * @throws {UnknownVersionControlError} A CI validator of the machine names a module the engine was not given.
    */
   async start(request: StartRequest): Promise<ActiveRun> {
-    requireStartable(request);
+    requireStartable(request, this.versionControls);
     return this.inTurn(async () => {
       const unfinished = await this.host.loadUnfinished();
       if (unfinished !== undefined) throw new RunInProgressError(unfinished.id);
-      return this.launch(firstVisit(crypto.randomUUID(), request), request);
+      return this.launch(firstVisit(crypto.randomUUID(), request), request.runners);
     });
   }
 
@@ -119,21 +134,36 @@ export class Engine {
    * question the run halted with. Drives the run on in the background, saving
    * and sending progress at every transition.
    *
-   * @param request The run's id, the answer, the runner table and the version control table.
+   * @param request The run's id, the answer and the runner table.
    * @returns The run's id and a promise of where the run stops next, while its station works again.
    * @throws {NoHaltedRunError} No run has this id, or it is not waiting for an answer.
    * @throws {UnknownRunnerError} A station's runner or rerun runner is not in the runner table.
-   * @throws {UnknownVersionControlError} A CI validator of the machine names a module the version control table lacks.
+   * @throws {UnknownVersionControlError} A CI validator of the machine names a module the engine was not given.
    */
   async answer(request: AnswerRequest): Promise<ActiveRun> {
     return this.inTurn(async () => {
       if (this.working.has(request.id)) throw new NoHaltedRunError(request.id);
-      return this.launch(await visitAfterAnswer(request, this.host), request);
+      return this.launch(await visitAfterAnswer(request, this.host, this.versionControls), request.runners);
     });
   }
 
   /**
-   * End a run the user no longer wants, whether it is running or halted. Stops
+   * Repeat the step a paused run broke on. Call it once the problem is fixed.
+   * Drives the run on in the background, saving and sending progress at every
+   * transition.
+   *
+   * @param request The run's id, whether to start the station over, and the runner table.
+   * @returns The run's id and a promise of where the run stops next, while the step runs again.
+   * @throws {NoPausedRunError} No run has this id, or it is not paused.
+   * @throws {UnknownRunnerError} A station's runner or rerun runner is not in the runner table.
+   * @throws {UnknownVersionControlError} A CI validator of the machine names a module the engine was not given.
+   */
+  async retry(request: RetryRequest): Promise<ActiveRun> {
+    throw new Error("not implemented");
+  }
+
+  /**
+   * End a run the user no longer wants, whether it is running, halted or paused. Stops
    * every process the run has going, and saves the run as stopped, so a new one
    * can start in the project folder.
    *
@@ -150,7 +180,7 @@ export class Engine {
     });
   }
 
-  /** Let one `start`, `answer` or `end` through at a time, so each one sees the runs as the one before it left them. */
+  /** Let one `start`, `answer`, `retry` or `end` through at a time, so each one sees the runs as the one before it left them. */
   private inTurn<T>(work: () => Promise<T>): Promise<T> {
     const turn = this.lastTurn.then(work);
     this.lastTurn = turn.catch(() => {});
@@ -158,11 +188,11 @@ export class Engine {
   }
 
   /** Save the visit's first snapshot, then leave its station working in the background. */
-  private async launch(visit: Visit, { runners, versionControls }: Tables): Promise<ActiveRun> {
+  private async launch(visit: Visit, runners: RunnerTable): Promise<ActiveRun> {
     const { id } = visit.run;
     const live = new LiveRun();
     const host = live.viewOf(this.host, inputEnvironment(visit.run.machine, visit.run.inputs));
-    const wiring: Wiring = { host, runners, versionControls, live };
+    const wiring: Wiring = { host, runners, versionControls: this.versionControls, live };
     if (atVisitLimit(visit)) return { id, finished: Promise.resolve(await endAtVisitLimit(visit, wiring)) };
 
     const entered = await enter(visit, wiring);
@@ -189,12 +219,11 @@ function allowUnheard(promise: Promise<unknown>): void {
   promise.catch(() => {});
 }
 
-/** The runners and version control modules a run may use. */
-type Tables = Pick<StartRequest, "runners" | "versionControls">;
-
 /** What a run is driven through. */
-interface Wiring extends Tables {
+interface Wiring {
   readonly host: Host;
+  readonly runners: RunnerTable;
+  readonly versionControls: VersionControlTable;
   readonly live: LiveRun;
 }
 
@@ -231,6 +260,7 @@ function firstVisit(id: string, { machine, inputs }: Pick<StartRequest, "machine
     haltedOn: [],
     answers: {},
     question: undefined,
+    problem: undefined,
     outcome: undefined,
     session: undefined,
     denied: {},
@@ -242,8 +272,12 @@ function firstVisit(id: string, { machine, inputs }: Pick<StartRequest, "machine
  * Where the user's answer takes a halted run. A station's own question resumes
  * its session (ADR-0013), and a validator halt follows its fail transition (ADR-0020).
  */
-async function visitAfterAnswer(request: AnswerRequest, host: Host): Promise<Visit> {
-  const { id, answer, runners, versionControls } = request;
+async function visitAfterAnswer(
+  request: AnswerRequest,
+  host: Host,
+  versionControls: VersionControlTable,
+): Promise<Visit> {
+  const { id, answer, runners } = request;
   const run = await host.loadSnapshot(id);
   if (run?.status !== "halted" || run.session === undefined) throw new NoHaltedRunError(id);
   requireRunners(run.machine, runners);
@@ -514,7 +548,10 @@ function runnerNamed(name: string, wiring: Wiring): Runner {
 }
 
 /** Refuse a run whose machine, inputs and tables do not fit together. */
-function requireStartable({ machine, inputs, runners, versionControls }: StartRequest): void {
+function requireStartable(
+  { machine, inputs, runners }: StartRequest,
+  versionControls: VersionControlTable,
+): void {
   requireRunners(machine, runners);
   requireStations(machine);
   requireValidators(machine);

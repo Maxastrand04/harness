@@ -33,7 +33,7 @@ One key with any modifiers held, such as `ctrl+h`, or a sequence of those presse
 _Avoid_: Hotkey, shortcut, keystroke
 
 **Main agent**:
-The agent the user chats with in the host, which can start, answer and end runs and is told when one halts or ends.
+The agent the user chats with in the host, which can start, answer, retry and end runs and is told when one halts, pauses or ends.
 _Avoid_: Orchestrator, chat agent, station (a station is a session the engine started)
 
 **Run**:
@@ -78,7 +78,23 @@ _Avoid_: Result, status
 
 **Halt**:
 An outcome where the run stops to ask the user something, either the station's own question, whose answer resumes the session that asked, or a **Validator halt**.
-_Avoid_: Escalation, pause
+_Avoid_: Escalation, pause (a **Paused** run waits on a **Problem**, not a question)
+
+**Problem**:
+Anything that stops a run other than a station's **Outcome**, a validator's verdict or the **Visit limit**, such as a session that can't start, holding the step that broke and what it printed.
+_Avoid_: Error, failure (a failure is a station's or validator's `fail`), halt
+
+**Paused**:
+Where a run stands while it waits on a **Problem**, until someone retries the step that broke or ends the run.
+_Avoid_: Halted, broken, crashed
+
+**Retry**:
+Repeating only the step a paused run broke on, after which the run carries on; not counted as a station visit.
+_Avoid_: Rerun, answer, restart
+
+**Start over**:
+A **Retry** that runs the station in a new session instead of the one it had, done only once the user has agreed.
+_Avoid_: Restart, reset
 
 **Stopped**:
 How a run ended when the user ended it, instead of a station's **Outcome** ending it.
@@ -114,7 +130,9 @@ _Avoid_: Retry count, max loops
 - A **Run** has one id, made when it starts, which names it wherever it is stored, answered, ended or reported
 - A **State machine** declares zero or more **Inputs**; a **Run** gets a value for every required one and for none the **State machine** does not declare
 - A **Run** reads one **Global config** and the **Repo config** of the repo it runs in; its **State machine** stays as it was at the start, while the **Runner** settings are read again at every answer
-- A **Host** tells the **Main agent** when a **Run** halts or ends
+- A **Host** tells the **Main agent** when a **Run** halts, pauses or ends
+- A **Problem** goes to the **Main agent**, which may fix it and **Retry**; a **Halt**'s question goes to the user, and the **Main agent** only passes the answer on
+- A **Paused** run has exactly one **Problem**
 - An **Action** has at most one **Chord** in a given **Host**, from the **Global config** or else that host's own default
 - The **Pane** shows one or more **Sections**; a **Section** describes what to show, and the **Host** draws it
 

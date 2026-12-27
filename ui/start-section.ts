@@ -8,6 +8,9 @@ export const PANE_LABELS = {
   start: "Start",
   answer: "Answer",
   sendAnswer: "Send answer",
+  retry: "Retry",
+  startOver: "Start over",
+  end: "End run",
 } as const;
 
 /** One state machine the user can pick, as the pane lists it (ADR-0030). */
@@ -34,6 +37,18 @@ export interface HaltView {
   readonly station: string;
   /** What it asks. */
   readonly question: string;
+}
+
+/** What the pane shows of a paused run. */
+export interface ProblemView {
+  /** The station the run paused in. */
+  readonly station: string;
+  /** What broke, in words for the user, such as that the session could not start. */
+  readonly summary: string;
+  /** What was printed as it broke. */
+  readonly printed: string;
+  /** Whether to offer starting the station over, beside retrying and ending the run. */
+  readonly offersStartOver: boolean;
 }
 
 /**
@@ -75,4 +90,14 @@ export function formFields(machine: MachineSummary): readonly FormField[] {
  */
 export function haltView(run: RunSnapshot): HaltView {
   return { station: run.current, question: run.question ?? "No question was provided." };
+}
+
+/**
+ * Say what the pane shows of a paused run.
+ *
+ * @param run A run whose status is `paused`.
+ * @returns The station, what broke, what was printed, and whether to offer starting over.
+ */
+export function problemView(run: RunSnapshot): ProblemView {
+  throw new Error("not implemented");
 }

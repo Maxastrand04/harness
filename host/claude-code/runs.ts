@@ -9,8 +9,8 @@ import { ConfigProblemsError } from "../errors/config-problems.ts";
 import type { Host } from "../host.ts";
 
 /**
- * The one way into the engine for everything in the mod that starts, answers or
- * ends a run, such as the slash command, the agent tools and the pane. Holds
+ * The one way into the engine for everything in the mod that starts, answers,
+ * retries or ends a run, such as the slash command, the agent tools and the pane. Holds
  * the session's one engine (ADR-0024).
  */
 export class Runs {
@@ -30,7 +30,7 @@ export class Runs {
     this.host = host;
     this.projectFolder = projectFolder;
     this.tell = tell;
-    this.engine = new Engine(host);
+    this.engine = new Engine(host, VERSION_CONTROLS);
   }
 
   /**
@@ -52,7 +52,6 @@ export class Runs {
       machine: config.machine,
       inputs,
       runners: runnerTable(config.runners),
-      versionControls: VERSION_CONTROLS,
     });
     this.watch(active.finished);
     return active.id;
@@ -76,13 +75,26 @@ export class Runs {
       id,
       answer,
       runners: runnerTable(config.runners),
-      versionControls: VERSION_CONTROLS,
     });
     this.watch(active.finished);
   }
 
   /**
-   * End a run the user no longer wants, whether it is working or halted.
+   * Repeat the step a paused run broke on. Reads the runner settings from the
+   * config again (ADR-0027), then leaves the run working in the background.
+   *
+   * @param id The paused run's id.
+   * @param startOver Whether to run the station in a new session, which the user has to have agreed to.
+   * @returns Resolves once the run is working again.
+   * @throws {NoPausedRunError} No run has this id, or it is not paused.
+   * @throws {ConfigProblemsError} The config has problems, or no longer defines the run's state machine.
+   */
+  async retry(id: string, startOver: boolean): Promise<void> {
+    throw new Error("not implemented");
+  }
+
+  /**
+   * End a run the user no longer wants, whether it is working, halted or paused.
    *
    * @param id The run's id.
    * @returns Resolves once the run's processes have exited and it is saved as stopped.

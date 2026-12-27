@@ -16,14 +16,16 @@ export async function tellMainAgent($: EngineInterface, text: string): Promise<v
 }
 
 /**
- * Write what the main agent is told when a run halts or ends. A halt gives the
- * station, the question and how to answer. An end gives the outcome and every
- * denied call per station.
+ * Write what the main agent is told when a run halts, pauses or ends. A halt
+ * gives the station, the question and how to answer. A pause gives the station,
+ * the step, what was printed, how to retry and what the main agent may decide
+ * itself. An end gives the outcome and every denied call per station.
  *
- * @param run The run's snapshot, halted or ended.
+ * @param run The run's snapshot, halted, paused or ended.
  * @returns The message's text.
  */
 export function runMessage(run: RunSnapshot): string {
+  if (run.status === "paused") return problemLines(run).join("\n");
   return (run.status === "halted" ? haltLines(run) : endLines(run)).join("\n");
 }
 
@@ -33,6 +35,10 @@ function haltLines(run: RunSnapshot): string[] {
     run.question ?? "No question was provided.",
     `Ask the user, then call mcp__harness__answer with run "${run.id}" and their answer.`,
   ];
+}
+
+function problemLines(run: RunSnapshot): string[] {
+  throw new Error("not implemented");
 }
 
 function endLines(run: RunSnapshot): string[] {

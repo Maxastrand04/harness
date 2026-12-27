@@ -1,4 +1,4 @@
-/** A runner's session failed in a way no answer can resume, so the run has to end. */
+/** A runner has no session to go on with, because it could not start or resume one. */
 export class SessionFailedError extends Error {
   /** What the runner's CLI printed, empty when it printed nothing. */
   readonly printed: string;
