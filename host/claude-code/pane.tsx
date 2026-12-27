@@ -5,7 +5,7 @@ import type { RunSnapshot } from "../../engine/snapshot.ts";
 import { PROBLEM_COLOUR, STATION_LOOKS } from "../../ui/look.ts";
 import { runSection } from "../../ui/run-section.ts";
 import type { Row } from "../../ui/section.ts";
-import { PANE_LABELS, formFields, haltView, machineChoices } from "../../ui/start-section.ts";
+import { PANE_LABELS, formFields, haltView, machineChoices, problemView } from "../../ui/start-section.ts";
 import type { Action, ResolvedKeybindings } from "../keybindings.ts";
 import type { Runs } from "./runs.ts";
 import { currentRun } from "./state.ts";
@@ -191,6 +191,15 @@ export async function drawPane(
       <Box flexDirection="column">
         {progress}
         <HaltForm {...part} run={run} />
+      </Box>
+    );
+  }
+  if (run?.status === "paused") {
+    control.showing("paused", "retry");
+    return (
+      <Box flexDirection="column">
+        {progress}
+        <ProblemForm {...part} run={run} />
       </Box>
     );
   }
@@ -437,6 +446,30 @@ function HaltForm({ run, ...part }: PartProps & { run: RunSnapshot }): RenderEle
         hotkey={hotkeyOf(control, "pane.sendAnswer")}
         onPress={() => void send()}
       />
+    </Box>
+  );
+}
+
+/** The paused station's problem, and the buttons to retry, start over or end the run. */
+function ProblemForm({ run, ...part }: PartProps & { run: RunSnapshot }): RenderElement {
+  const { elements, control } = part;
+  const { Box, Text, Button } = elements;
+  const view = problemView(run);
+  const retry = (startOver: boolean): Promise<void> => attempt(part, () => control.runs?.retry(run.id, startOver));
+  const end = (): Promise<void> => attempt(part, () => control.runs?.end(run.id));
+  return (
+    <Box flexDirection="column">
+      <Text bold>{`${view.station} ${STATION_LOOKS.paused.word}`}</Text>
+      <Text>{view.summary}</Text>
+      {view.printed === "" ? null : <Text>{view.printed}</Text>}
+      <Refusal elements={elements} control={control} />
+      <Box gap={1}>
+        <Button key="retry" label={PANE_LABELS.retry} autoFocus onPress={() => void retry(false)} />
+        {view.offersStartOver ? (
+          <Button key="start-over" label={PANE_LABELS.startOver} onPress={() => void retry(true)} />
+        ) : null}
+        <Button key="end-run" label={PANE_LABELS.end} onPress={() => void end()} />
+      </Box>
     </Box>
   );
 }

@@ -216,11 +216,12 @@ function mountPane($: Engine) {
 }
 
 /** Press a button the pane draws. A missing button fails the test rather than erroring. */
-async function press($: Engine, key: string): Promise<void> {
+async function press($: Engine, key: string) {
   const pane = await mountPane($);
   expect(await pane.find({ key })).toBeDefined();
   await pane.press({ key });
   await settle($);
+  return pane;
 }
 
 // ---------------------------------------------------------------------------
@@ -416,8 +417,7 @@ describe("a paused run in the pane", () => {
     /** A press that did nothing says what is in the way. */
     const it = await runOf($, on, cannotStart());
     it.config = "{";
-    await press($, "retry");
-    const pane = await mountPane($);
+    const pane = await press($, "retry");
     expect((await pane.find({}))?.text ?? "").toContain("JSON");
   });
 });

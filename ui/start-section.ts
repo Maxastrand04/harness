@@ -1,5 +1,5 @@
 import type { MachineSummary } from "../engine/config.ts";
-import type { RunSnapshot } from "../engine/snapshot.ts";
+import type { ProblemStep, RunSnapshot } from "../engine/snapshot.ts";
 
 /** What the pane's buttons and its answer field are called. */
 export const PANE_LABELS = {
@@ -92,6 +92,13 @@ export function haltView(run: RunSnapshot): HaltView {
   return { station: run.current, question: run.question ?? "No question was provided." };
 }
 
+const PROBLEM_SUMMARIES: Readonly<Record<ProblemStep, string>> = {
+  start: "The station's session could not start.",
+  resume: "The station's session could not be resumed.",
+  session: "The station's session ended before it reported.",
+  validators: "The station's validators could not run.",
+};
+
 /**
  * Say what the pane shows of a paused run.
  *
@@ -99,5 +106,11 @@ export function haltView(run: RunSnapshot): HaltView {
  * @returns The station, what broke, what was printed, and whether to offer starting over.
  */
 export function problemView(run: RunSnapshot): ProblemView {
-  throw new Error("not implemented");
+  const { problem } = run;
+  return {
+    station: problem?.station ?? run.current,
+    summary: problem === undefined ? "A problem paused the run." : PROBLEM_SUMMARIES[problem.step],
+    printed: problem?.printed ?? "",
+    offersStartOver: problem?.step === "resume",
+  };
 }

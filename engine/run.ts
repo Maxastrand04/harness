@@ -1,4 +1,6 @@
 import type { Host } from "../host/host.ts";
+import { SessionDiedError } from "../runner/errors/session-died.ts";
+import { SessionFailedError } from "../runner/errors/session-failed.ts";
 import { distinctCalls } from "../runner/runner.ts";
 import type { DeniedCall, Runner, RunnerTable, StationReport } from "../runner/runner.ts";
 import type { VersionControlTable } from "../vc/vc.ts";
@@ -6,6 +8,7 @@ import { InputNameClashError } from "./errors/input-name-clash.ts";
 import { InvalidInputNameError } from "./errors/invalid-input-name.ts";
 import { MissingInputError } from "./errors/missing-input.ts";
 import { NoHaltedRunError } from "./errors/no-halted-run.ts";
+import { NoPausedRunError } from "./errors/no-paused-run.ts";
 import { NoUnfinishedRunError } from "./errors/no-unfinished-run.ts";
 import { RunInProgressError } from "./errors/run-in-progress.ts";
 import { UnknownAgentHookError } from "./errors/unknown-agent-hook.ts";
@@ -19,7 +22,7 @@ import { messageOf } from "./message.ts";
 import { RESUME, stationNamed } from "./machine.ts";
 import type { AgentHook, Outcome, StateMachine } from "./machine.ts";
 import { failureBlock, stationPrompt } from "./prompt.ts";
-import type { CarriedFailure, RunOutcome, RunSnapshot, SessionRef } from "./snapshot.ts";
+import type { CarriedFailure, ProblemStep, RunOutcome, RunProblem, RunSnapshot, SessionRef } from "./snapshot.ts";
 import { requireVersionControls, runValidators, validatorBriefs } from "./validator.ts";
 import type { ValidatorBrief, ValidatorFailure } from "./validator.ts";
 
@@ -159,7 +162,14 @@ export class Engine {
    * @throws {UnknownVersionControlError} A CI validator of the machine names a module the engine was not given.
    */
   async retry(request: RetryRequest): Promise<ActiveRun> {
-    throw new Error("not implemented");
+    return this.inTurn(async () => {
+      if (this.working.has(request.id)) throw new NoPausedRunError(request.id);
+      const run = await this.host.loadSnapshot(request.id);
+      if (run?.status !== "paused" || run.problem === undefined) throw new NoPausedRunError(request.id);
+      requireRunners(run.machine, request.runners);
+      requireVersionControls(run.machine, this.versionControls);
+      return this.launchRetry(run, run.problem, request.startOver, request.runners);
+    });
   }
 
   /**
@@ -192,12 +202,41 @@ export class Engine {
     const { id } = visit.run;
     const live = new LiveRun();
     const host = live.viewOf(this.host, inputEnvironment(visit.run.machine, visit.run.inputs));
-    const wiring: Wiring = { host, runners, versionControls: this.versionControls, live };
+    const wiring: Wiring = { host, runners, versionControls: this.versionControls, live, prior: undefined };
     if (atVisitLimit(visit)) return { id, finished: Promise.resolve(await endAtVisitLimit(visit, wiring)) };
 
     const entered = await enter(visit, wiring);
     if (entered === undefined) return { id, finished: Promise.resolve(stoppedEnd(visit.run)) };
     const finished = work(entered, visit, wiring).finally(() => this.working.delete(id));
+    allowUnheard(finished);
+    this.working.set(id, {
+      async stop() {
+        await Promise.allSettled([live.stop(), finished]);
+      },
+    });
+    return { id, finished };
+  }
+
+  /** Save the retried snapshot, then repeat the broken step in the background. */
+  private async launchRetry(
+    run: RunSnapshot,
+    problem: RunProblem,
+    startOver: boolean,
+    runners: RunnerTable,
+  ): Promise<ActiveRun> {
+    const { id } = run;
+    const live = new LiveRun();
+    const host = live.viewOf(this.host, inputEnvironment(run.machine, run.inputs));
+    const wiring: Wiring = { host, runners, versionControls: this.versionControls, live, prior: problem };
+    const retrying: RunSnapshot = {
+      ...run,
+      status: "running",
+      stations: { ...run.stations, [run.current]: "running" },
+      problem: undefined,
+      session: startOver ? undefined : run.session,
+    };
+    await record(retrying, host);
+    const finished = retryStep(retrying, problem, startOver, wiring).finally(() => this.working.delete(id));
     allowUnheard(finished);
     this.working.set(id, {
       async stop() {
@@ -225,6 +264,8 @@ interface Wiring {
   readonly runners: RunnerTable;
   readonly versionControls: VersionControlTable;
   readonly live: LiveRun;
+  /** The problem this retry is repeating, cleared once the step succeeds. */
+  prior: RunProblem | undefined;
 }
 
 /** A station the run is about to enter. */
@@ -322,6 +363,7 @@ function stoppedSnapshot(run: RunSnapshot): RunSnapshot {
     stations: cutOff ? { ...run.stations, [run.current]: "stopped" } : run.stations,
     outcome: "stopped",
     question: undefined,
+    problem: undefined,
   };
 }
 
@@ -345,6 +387,40 @@ async function work(entered: RunSnapshot, { run, station, resume }: Visit, wirin
   return startSession(entered, run.stations[station] === "fail", wiring);
 }
 
+/** Repeat the step a paused run broke on, or start the station over in a new session. */
+async function retryStep(
+  run: RunSnapshot,
+  problem: RunProblem,
+  startOver: boolean,
+  wiring: Wiring,
+): Promise<RunEnd> {
+  if (wiring.live.stopped) return stoppedEnd(run);
+  if (startOver || problem.step === "start") {
+    return startSession(run, run.carried?.station === run.current, wiring);
+  }
+  if (problem.step === "validators") {
+    if (run.session === undefined) return startSession(run, run.carried?.station === run.current, wiring);
+    return validate(run, run.session, wiring);
+  }
+  if (run.session === undefined) return startSession(run, run.carried?.station === run.current, wiring);
+  const message =
+    problem.step === "session"
+      ? "Continue where you left off and finish reporting your outcome."
+      : resumeMessageFor(run);
+  return continueSession(run, { session: run.session, message }, wiring);
+}
+
+/** Rebuild the message to send when retrying a failed resume. */
+function resumeMessageFor(run: RunSnapshot): string {
+  const lastAnswer = run.answers[run.current]?.at(-1);
+  if (run.carried?.station === run.current) {
+    if (lastAnswer === undefined || run.carried.answer === lastAnswer) return failureBlock(run.carried);
+  }
+  if (lastAnswer !== undefined) return lastAnswer;
+  if (run.carried !== undefined) return failureBlock(run.carried);
+  return "Continue where you left off and finish reporting your outcome.";
+}
+
 /** Send a message into an earlier session of the current station, and act on its report. */
 async function continueSession(run: RunSnapshot, { session, message }: Resume, wiring: Wiring): Promise<RunEnd> {
   const name = run.current;
@@ -359,13 +435,21 @@ async function continueSession(run: RunSnapshot, { session, message }: Resume, w
       agentHooks: agentHooksFor(run),
     });
   } catch (error) {
-    const question = `Station "${name}" could not resume session "${session.id}": ${messageOf(error)}`;
-    return end(run, "halt", question, wiring);
+    if (error instanceof SessionDiedError) {
+      const died: RunSnapshot = {
+        ...run,
+        session: { ...session, id: error.sessionId },
+        denied: deniedAfter(run, error.denied),
+      };
+      return pause(died, "session", printedOf(error), wiring);
+    }
+    return pause(run, "resume", printedOf(error), wiring);
   }
   if (report.sessionId !== session.id) {
-    const question = `Station "${name}" asked to resume session "${session.id}" but the runner reported "${report.sessionId}"`;
-    return end(run, "halt", question, wiring);
+    const message = `Station "${name}" asked to resume session "${session.id}" but the runner reported "${report.sessionId}"`;
+    return pause(run, "resume", message, wiring);
   }
+  wiring.prior = undefined;
   return follow(run, report, session, wiring);
 }
 
@@ -388,9 +472,17 @@ async function startSession(run: RunSnapshot, rerun: boolean, wiring: Wiring): P
       agentHooks: agentHooksFor(run),
     });
   } catch (error) {
-    const question = `Station "${name}" could not start on runner "${runner}": ${messageOf(error)}`;
-    return end(run, "halt", question, wiring);
+    if (error instanceof SessionDiedError) {
+      const died: RunSnapshot = {
+        ...run,
+        session: { id: error.sessionId, runner, model },
+        denied: deniedAfter(run, error.denied),
+      };
+      return pause(died, "session", printedOf(error), wiring);
+    }
+    return pause(run, "start", printedOf(error), wiring);
   }
+  wiring.prior = undefined;
   return follow(run, report, { id: report.sessionId, runner, model }, wiring);
 }
 
@@ -430,14 +522,15 @@ async function validate(run: RunSnapshot, session: SessionRef, wiring: Wiring): 
   try {
     failures = await runValidators({ machine: run.machine, station: run.current, host, versionControls });
   } catch (error) {
-    const question = `Station "${run.current}" passed, but its validators could not run: ${messageOf(error)}`;
-    return end(run, "halt", question, wiring);
+    return pause(run, "validators", messageOf(error), wiring);
   }
+  wiring.prior = undefined;
   const station = stationNamed(run.machine, run.current);
   if (failures.length === 0) {
+    const passed: RunSnapshot = { ...run, stations: { ...run.stations, [run.current]: "pass" } };
     const next = station.next.pass;
-    if (next === undefined) return end(run, "pass", undefined, wiring);
-    return visitStation({ run: { ...run, carried: undefined }, station: next, resume: undefined }, wiring);
+    if (next === undefined) return end(passed, "pass", undefined, wiring);
+    return visitStation({ run: { ...passed, carried: undefined }, station: next, resume: undefined }, wiring);
   }
   if (station.onValidatorFail === "halt") {
     const stations = { ...run.stations, [run.current]: "halt" as const };
@@ -445,6 +538,28 @@ async function validate(run: RunSnapshot, session: SessionRef, wiring: Wiring): 
   }
   const failure: StationFailure = { reason: undefined, validators: failures, answer: undefined };
   return visitStation(visitAfterFailure(run, failure, session), wiring);
+}
+
+/** Pause in the current station until the problem is fixed and retried. */
+function pause(run: RunSnapshot, step: ProblemStep, printed: string, wiring: Wiring): Promise<RunEnd> {
+  const { prior } = wiring;
+  const same = prior !== undefined && prior.station === run.current && prior.step === step;
+  const problem: RunProblem = {
+    station: run.current,
+    step,
+    printed,
+    timesInARow: same ? prior.timesInARow + 1 : 1,
+  };
+  const stations = { ...run.stations, [run.current]: "paused" as const };
+  return stopMoving({ ...run, status: "paused", stations, problem, question: undefined }, "paused", wiring);
+}
+
+/** What a runner error printed, or its message when nothing was printed. */
+function printedOf(error: unknown): string {
+  if ((error instanceof SessionFailedError || error instanceof SessionDiedError) && error.printed !== "") {
+    return error.printed;
+  }
+  return messageOf(error);
 }
 
 /** Stop in the current station until the user answers. */
@@ -524,7 +639,7 @@ function end(run: RunSnapshot, outcome: Outcome, question: string | undefined, w
 }
 
 /** Save and report where the run came to a stop, unless the user stopped it before it got there. */
-async function stopMoving(run: RunSnapshot, outcome: Outcome, { host, live }: Wiring): Promise<RunEnd> {
+async function stopMoving(run: RunSnapshot, outcome: RunOutcome | "paused", { host, live }: Wiring): Promise<RunEnd> {
   if (live.stopped) return stoppedEnd(run);
   await record(run, host);
   return { outcome, station: run.current, question: run.question };

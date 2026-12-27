@@ -2,6 +2,7 @@ import type { RunnerSettings } from "../../engine/config.ts";
 import type { AgentHook } from "../../engine/machine.ts";
 import type { Host } from "../../host/host.ts";
 import { NO_SUCH_COMMAND } from "../../host/process.ts";
+import { SessionDiedError } from "../errors/session-died.ts";
 import { SessionFailedError } from "../errors/session-failed.ts";
 import { REPORT_SCHEMA, distinctCalls } from "../runner.ts";
 import type { DeniedCall, Runner, RunnerFactory, StationReport, StationRequest } from "../runner.ts";
@@ -182,7 +183,7 @@ async function runSession(
   const reason = finished(output)
     ? "Claude's final message does not match the report schema"
     : `Claude's session ended early with exit code ${output.exit}`;
-  return { result: "halt", reason, question: `${reason}:\n${printedBy(output)}`, sessionId, denied };
+  throw new SessionDiedError(reason, sessionId, printedBy(output), denied);
 }
 
 /**

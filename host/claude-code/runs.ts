@@ -1,6 +1,7 @@
 import { listMachines, loadConfig } from "../../engine/config.ts";
 import type { ListResult, LoadedConfig } from "../../engine/config.ts";
 import { NoHaltedRunError } from "../../engine/errors/no-halted-run.ts";
+import { NoPausedRunError } from "../../engine/errors/no-paused-run.ts";
 import { messageOf } from "../../engine/message.ts";
 import { Engine } from "../../engine/run.ts";
 import { runnerTable } from "../../runner/table.ts";
@@ -90,7 +91,15 @@ export class Runs {
    * @throws {ConfigProblemsError} The config has problems, or no longer defines the run's state machine.
    */
   async retry(id: string, startOver: boolean): Promise<void> {
-    throw new Error("not implemented");
+    const run = await this.host.loadSnapshot(id);
+    if (run?.status !== "paused") throw new NoPausedRunError(id);
+    const config = await this.configFor(run.machine.name);
+    const active = await this.engine.retry({
+      id,
+      startOver,
+      runners: runnerTable(config.runners),
+    });
+    this.watch(active.finished);
   }
 
   /**

@@ -7,7 +7,7 @@ import { tellMainAgent } from "./message.ts";
 import { PANE_ID, PaneControl, drawPane, keepTimerTicking, openPane } from "./pane.tsx";
 import { parseRunCommand } from "./run-command.ts";
 import { Runs } from "./runs.ts";
-import { ANSWER_TOOL, END_TOOL, PANE_COMMAND, RUN_COMMAND, START_TOOL } from "./tools.ts";
+import { ANSWER_TOOL, END_TOOL, PANE_COMMAND, RETRY_TOOL, RUN_COMMAND, START_TOOL } from "./tools.ts";
 
 const NOT_STARTED = "Harness session has not started";
 
@@ -38,6 +38,7 @@ export const register: Register = (on) => {
     await $.command.register(PANE_COMMAND);
     await $.tool.register(START_TOOL);
     await $.tool.register(ANSWER_TOOL);
+    await $.tool.register(RETRY_TOOL);
     await $.tool.register(END_TOOL);
     return result;
   });
@@ -76,6 +77,15 @@ export const register: Register = (on) => {
     toolResult(runs, async (started) => {
       const { run, answer } = e as unknown as { run: string; answer: string };
       await started.answer(run, answer);
+      control.reset();
+      return { ok: true };
+    }),
+  );
+
+  on("tool.call", { tool: "mcp__harness__retry" }, (_, e) =>
+    toolResult(runs, async (started) => {
+      const { run, startOver = false } = e as unknown as { run: string; startOver?: boolean };
+      await started.retry(run, startOver);
       control.reset();
       return { ok: true };
     }),
