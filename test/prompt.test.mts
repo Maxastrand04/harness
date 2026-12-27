@@ -78,6 +78,26 @@ describe("the station prompt", () => {
     const run = entered(machine({ fix: {} }), "fix", { carried });
     assert.ok(stationPrompt(run, [], "/fix-skill").includes(failureBlock(carried)));
   });
+
+  test("includes earlier questions and answers for the current station in order", () => {
+    const run = entered(machine({ plan: {} }), "plan", {
+      answers: {
+        plan: [
+          { question: "Which db?", answer: "postgres" },
+          { question: "Which version?", answer: "17" },
+        ],
+      },
+    });
+    const prompt = stationPrompt(run, [], "/plan-skill");
+    assert.match(prompt, /Answers:[\s\S]*Which db\?[\s\S]*postgres[\s\S]*Which version\?[\s\S]*17/);
+  });
+
+  test("has no answers block when only another station has answers", () => {
+    const run = entered(machine({ plan: {}, build: {} }), "build", {
+      answers: { plan: [{ question: "Which db?", answer: "postgres" }] },
+    });
+    assert.doesNotMatch(stationPrompt(run, [], "/build-skill"), /Answers:/);
+  });
 });
 
 describe("the failure block", () => {

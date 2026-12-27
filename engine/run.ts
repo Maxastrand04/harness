@@ -22,7 +22,7 @@ import { messageOf } from "./message.ts";
 import { RESUME, stationNamed } from "./machine.ts";
 import type { AgentHook, Outcome, StateMachine } from "./machine.ts";
 import { failureBlock, stationPrompt } from "./prompt.ts";
-import type { CarriedFailure, ProblemStep, RunOutcome, RunProblem, RunSnapshot, SessionRef } from "./snapshot.ts";
+import type { AnsweredQuestion, CarriedFailure, ProblemStep, RunOutcome, RunProblem, RunSnapshot, SessionRef } from "./snapshot.ts";
 import { requireVersionControls, runValidators, validatorBriefs } from "./validator.ts";
 import type { ValidatorBrief, ValidatorFailure } from "./validator.ts";
 
@@ -310,9 +310,11 @@ async function visitAfterAnswer(
   requireVersionControls(run.machine, versionControls);
 
   const { session, haltedOn } = run;
-  const answered = withAnswer(run, answer);
-  if (haltedOn.length === 0) return { run: answered, station: run.current, resume: { session, message: answer } };
-  return visitAfterFailure({ ...answered, haltedOn: [] }, { reason: undefined, validators: haltedOn, answer }, session);
+  if (haltedOn.length === 0) {
+    return { run: withAnswer(run, answer), station: run.current, resume: { session, message: answer } };
+  }
+  const cleared: RunSnapshot = { ...run, question: undefined, haltedOn: [] };
+  return visitAfterFailure(cleared, { reason: undefined, validators: haltedOn, answer }, session);
 }
 
 /** Where the current station's fail transition takes the run. A missing one means the same session (ADR-0020). */
@@ -324,12 +326,13 @@ function visitAfterFailure(run: RunSnapshot, failure: StationFailure, session: S
   return { run: failed, station: run.current, resume: { session, message: failureBlock(carried) } };
 }
 
-/** The halted snapshot with the answer stored under the station that asked, and its question cleared. */
+/** The halted snapshot with the question and answer stored under the station that asked, and its question cleared. */
 function withAnswer(run: RunSnapshot, answer: string): RunSnapshot {
   const name = run.current;
+  const answered: AnsweredQuestion = { question: run.question ?? "", answer };
   return {
     ...run,
-    answers: { ...run.answers, [name]: [...(run.answers[name] ?? []), answer] },
+    answers: { ...run.answers, [name]: [...(run.answers[name] ?? []), answered] },
     question: undefined,
   };
 }
@@ -339,9 +342,10 @@ function withFailure(run: RunSnapshot, carried: CarriedFailure): RunSnapshot {
   return { ...run, carried, stations: { ...run.stations, [run.current]: "fail" } };
 }
 
-/** The snapshot ended by the user. A station that was still working counts as stopped too. */
+/** The snapshot ended by the user. A station that was running or paused counts as stopped too. */
 function stoppedSnapshot(run: RunSnapshot): RunSnapshot {
-  const cutOff = run.stations[run.current] === "running";
+  const state = run.stations[run.current];
+  const cutOff = state === "running" || state === "paused";
   return {
     ...run,
     status: "ended",

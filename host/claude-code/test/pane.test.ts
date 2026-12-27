@@ -783,7 +783,7 @@ describe("answering a halt from the pane", () => {
     const pane = await mountPane($);
     await fill($, pane, "answer", "yes");
     await press($, pane, "send-answer");
-    expect(storedRun(it).answers).toEqual({ build: ["yes"] });
+    expect(storedRun(it).answers).toEqual({ build: [{ question: "Keep it?", answer: "yes" }] });
   });
 
   test("resumes the halted run once the answer is sent", async ($, on) => {
@@ -923,7 +923,7 @@ describe("a paused run in the pane", () => {
     /** The user can give up on the run right there. */
     const { it, pane } = await pausedAtStart($, on);
     await press($, pane, "end-run");
-    expect(storedRun(it).outcome).toBe("stopped");
+    expect([storedRun(it).outcome, storedRun(it).stations["build"]]).toEqual(["stopped", "stopped"]);
   });
 
   test("starts a new session when the user presses start over", async ($, on) => {

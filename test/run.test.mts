@@ -760,7 +760,10 @@ describe("answering a halted run", () => {
     const { id } = await runToStop(machine(ONE_STATION), host, runners);
     await answerToStop(id, "postgres", host, runners);
     await answerToStop(id, "17", host, runners);
-    assert.deepEqual(stored(host, id).answers["plan"], ["postgres", "17"]);
+    assert.deepEqual(stored(host, id).answers["plan"], [
+      { question: "which db?", answer: "postgres" },
+      { question: "which version?", answer: "17" },
+    ]);
   });
 
   test("resumes on the runner and model the halted session ran on", async () => {
@@ -2812,6 +2815,26 @@ describe("starting a station over", () => {
     await retryToStop(id, host, runners, true);
     assert.deepEqual(stored(host, id).visits, visits);
   });
+
+  test("includes the station's earlier questions and answers in the new session's prompt", async () => {
+    /** A fresh session replacing a lost one still knows what the user already decided. */
+    const { host, runners, calls, id } = await pausedAtResume(pass());
+    await retryToStop(id, host, runners, true);
+    assert.match(calls[2]?.prompt ?? "", /Which database\?[\s\S]*postgres/);
+  });
+
+  test("does not duplicate a validator halt's answer in the new session's prompt", async () => {
+    /** A validator halt's answer already travels in the carried failure block. */
+    const host = new FakeHost();
+    const vc = hub({ passed: false, reason: "Lint is red", commands: [] }, { passed: true });
+    const { runners, calls } = fakeRunners({ fake: [pass(), cannotResume(), pass()] });
+    const m = validated({ plan: { validators: ["pipeline"], onValidatorFail: "halt" } });
+    const { id } = await runToStop(m, host, runners, {}, vc);
+    await answerToStop(id, "fix the lint error", host, runners, vc);
+    await retryToStop(id, host, runners, true, vc);
+    const matches = (calls[2]?.prompt ?? "").match(/fix the lint error/g) ?? [];
+    assert.equal(matches.length, 1);
+  });
 });
 
 describe("a step that breaks again", () => {
@@ -2857,6 +2880,14 @@ describe("ending a paused run", () => {
     await new Engine(host, hub()).end(id);
     const { status, outcome } = stored(host, id);
     assert.deepEqual([status, outcome], ["ended", "stopped"]);
+  });
+
+  test("marks the paused station as stopped and clears the problem", async () => {
+    /** An ended run leaves no station waiting on a problem. */
+    const { host, id } = await pausedAtStart();
+    await new Engine(host, hub()).end(id);
+    const run = stored(host, id);
+    assert.deepEqual([run.stations["plan"], run.problem], ["stopped", undefined]);
   });
 });
 
