@@ -1,0 +1,76 @@
+import { describe, test } from "node:test";
+import assert from "node:assert/strict";
+
+import type { ProblemStep, RunSnapshot } from "../engine/snapshot.ts";
+import { problemView } from "../ui/start-section.ts";
+
+const PRINTED = "You are not logged in";
+
+/** A run paused on this step, or without a problem record when `step` is omitted. */
+function pausedOn(step?: ProblemStep): RunSnapshot {
+  return {
+    id: "run-1",
+    machine: {
+      name: "full",
+      start: "plan",
+      defaultVisitLimit: 3,
+      stations: { plan: { skill: "plan-skill", runner: "claude", model: "opus", next: {} } },
+      inputs: {},
+      validators: {},
+    },
+    inputs: {},
+    status: "paused",
+    current: "plan",
+    enteredAt: 0,
+    stations: { plan: "paused" },
+    visits: { plan: 1 },
+    carried: undefined,
+    haltedOn: [],
+    answers: {},
+    question: undefined,
+    problem: step === undefined ? undefined : { station: "plan", step, printed: PRINTED, timesInARow: 1 },
+    outcome: undefined,
+    session: undefined,
+    denied: {},
+  };
+}
+
+describe("the pane's view of a paused run", () => {
+  test("names the station", () => {
+    /** The user sees where the run stands. */
+    assert.equal(problemView(pausedOn("start")).station, "plan");
+  });
+
+  test("shows what was printed", () => {
+    /** The user sees the problem itself. */
+    assert.equal(problemView(pausedOn("start")).printed, PRINTED);
+  });
+
+  test("says what broke in different words for each step", () => {
+    /** The four steps read as four different problems. */
+    const steps: ProblemStep[] = ["start", "resume", "session", "validators"];
+    assert.equal(new Set(steps.map((step) => problemView(pausedOn(step)).summary)).size, 4);
+  });
+
+  test("offers starting over when the session cannot be resumed", () => {
+    /** With the session gone, a new one may be the only way on. */
+    assert.equal(problemView(pausedOn("resume")).offersStartOver, true);
+  });
+
+  for (const step of ["start", "session", "validators"] as const) {
+    test(`does not offer starting over on the ${step} step`, () => {
+      /** Repeating the step loses no work, so there is nothing to agree to. */
+      assert.equal(problemView(pausedOn(step)).offersStartOver, false);
+    });
+  }
+
+  test("falls back to the current station when the problem record is missing", () => {
+    /** A paused snapshot without a problem record still renders safely. */
+    assert.deepEqual(problemView(pausedOn()), {
+      station: "plan",
+      summary: "A problem paused the run.",
+      printed: "",
+      offersStartOver: false,
+    });
+  });
+});

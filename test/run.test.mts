@@ -4,7 +4,7 @@ import { setImmediate as turn } from "node:timers/promises";
 
 import type { Host, HostProcess, ProcessEnvironment } from "../host/host.ts";
 import type { AgentHook, StateMachine, StationDefinition } from "../engine/machine.ts";
-import type { RunSnapshot } from "../engine/snapshot.ts";
+import type { RunProblem, RunSnapshot } from "../engine/snapshot.ts";
 import type {
   DeniedCall,
   ResumeRequest,
@@ -21,6 +21,7 @@ import { InputNameClashError } from "../engine/errors/input-name-clash.ts";
 import { InvalidInputNameError } from "../engine/errors/invalid-input-name.ts";
 import { MissingInputError } from "../engine/errors/missing-input.ts";
 import { NoHaltedRunError } from "../engine/errors/no-halted-run.ts";
+import { NoPausedRunError } from "../engine/errors/no-paused-run.ts";
 import { NoUnfinishedRunError } from "../engine/errors/no-unfinished-run.ts";
 import { RunInProgressError } from "../engine/errors/run-in-progress.ts";
 import { UnknownAgentHookError } from "../engine/errors/unknown-agent-hook.ts";
@@ -29,6 +30,8 @@ import { UnknownRunnerError } from "../engine/errors/unknown-runner.ts";
 import { UnknownStationError } from "../engine/errors/unknown-station.ts";
 import { UnknownValidatorError } from "../engine/errors/unknown-validator.ts";
 import { UnknownVersionControlError } from "../engine/errors/unknown-version-control.ts";
+import { SessionDiedError } from "../runner/errors/session-died.ts";
+import { SessionFailedError } from "../runner/errors/session-failed.ts";
 import { NoBranchError } from "../vc/errors/no-branch.ts";
 import type { VersionControlTable } from "../vc/vc.ts";
 
@@ -297,19 +300,21 @@ const ONE_STATION = { plan: {} };
 const TWO_STATIONS = { plan: { next: { pass: "build" } }, build: {} };
 const HUB_REQUIREMENT = "Every hub pipeline must be green, so upload your work.";
 
-/** A table whose one version control module, `hub`, gives this verdict, fails with this error, or waits for checks. */
-function hub(verdict: Verdict | Error | "wait" = { passed: true }): VersionControlTable {
+/** A table whose one version control module, `hub`, gives these verdicts in turn, repeating the last. */
+function hub(...verdicts: (Verdict | Error | "wait")[]): VersionControlTable {
+  const queue = verdicts.length === 0 ? [{ passed: true } as Verdict] : [...verdicts];
   return {
     hub: (host) => ({
       requirement: HUB_REQUIREMENT,
       commands: ["hub status"],
       async judge() {
+        const verdict = queue.length > 1 ? queue.shift() : queue[0];
         if (verdict === "wait") {
           await host.wait(1000);
           return { passed: true };
         }
         if (verdict instanceof Error) throw verdict;
-        return verdict;
+        return verdict ?? { passed: true };
       },
     }),
   };
@@ -354,6 +359,18 @@ async function answerToStop(
   versionControls: VersionControlTable = hub(),
 ): Promise<RunEnd> {
   const active = await answer(new Engine(host, versionControls), id, text, runners);
+  return active.finished;
+}
+
+/** Retry a paused run and wait until it stops again. */
+async function retryToStop(
+  id: string,
+  host: FakeHost,
+  runners: RunnerTable,
+  startOver = false,
+  versionControls: VersionControlTable = hub(),
+): Promise<RunEnd> {
+  const active = await new Engine(host, versionControls).retry({ id, startOver, runners });
   return active.finished;
 }
 
@@ -1245,54 +1262,54 @@ describe("a snapshot the host cannot save", () => {
 });
 
 describe("a resume the runner cannot continue", () => {
-  test("ends the run as a halt when the resume throws", async () => {
+  test("pauses the run when the resume throws", async () => {
     const host = new FakeHost();
     const { runners } = fakeRunners({ fake: [halt("which db?"), new Error("No conversation found")] });
     const { id } = await runToStop(machine(ONE_STATION), host, runners);
     const end = await answerToStop(id, "postgres", host, runners);
-    assert.deepEqual([end.outcome, end.station], ["halt", "plan"]);
+    assert.deepEqual([end.outcome, end.station], ["paused", "plan"]);
   });
 
-  test("ends the run as a halt when the resume reports a different session id", async () => {
+  test("pauses the run when the resume reports a different session id", async () => {
     const host = new FakeHost();
     const { runners } = fakeRunners({ fake: [halt("which db?"), { ...pass(), sessionId: "fresh-session" }] });
     const { id } = await runToStop(machine(TWO_STATIONS), host, runners);
     const end = await answerToStop(id, "postgres", host, runners);
-    assert.deepEqual([end.outcome, end.station], ["halt", "plan"]);
+    assert.deepEqual([end.outcome, end.station], ["paused", "plan"]);
   });
 
-  test("the halt for a resume that throws says the session could not resume", async () => {
+  test("the problem for a resume that throws carries the error's message", async () => {
     const host = new FakeHost();
     const { runners } = fakeRunners({ fake: [halt("which db?"), new Error("No conversation found")] });
     const { id } = await runToStop(machine(ONE_STATION), host, runners);
-    const end = await answerToStop(id, "postgres", host, runners);
-    assert.match(end.question ?? "", /resume.*fake-1/);
+    await answerToStop(id, "postgres", host, runners);
+    assert.match(stored(host, id).problem?.printed ?? "", /No conversation found/);
   });
 
-  test("the halt for a resume with a different session id says so", async () => {
+  test("the problem for a resume with a different session id says so", async () => {
     const host = new FakeHost();
     const { runners } = fakeRunners({ fake: [halt("which db?"), { ...pass(), sessionId: "fresh-session" }] });
     const { id } = await runToStop(machine(TWO_STATIONS), host, runners);
-    const end = await answerToStop(id, "postgres", host, runners);
-    assert.match(end.question ?? "", /fresh-session/);
+    await answerToStop(id, "postgres", host, runners);
+    assert.match(stored(host, id).problem?.printed ?? "", /fresh-session/);
   });
 
-  test("the halt carries what the resume rejected with when it is not an Error", async () => {
+  test("the problem carries what the resume rejected with when it is not an Error", async () => {
     const host = new FakeHost();
     const { runners } = fakeRunners({
       fake: [halt("which db?"), () => Promise.reject("session pruned")],
     });
     const { id } = await runToStop(machine(ONE_STATION), host, runners);
-    const end = await answerToStop(id, "postgres", host, runners);
-    assert.match(end.question ?? "", /session pruned/);
+    await answerToStop(id, "postgres", host, runners);
+    assert.match(stored(host, id).problem?.printed ?? "", /session pruned/);
   });
 
-  test("leaves the run ended, so it takes no further answer", async () => {
+  test("leaves the run paused, so it takes no further answer", async () => {
     const host = new FakeHost();
     const { runners } = fakeRunners({ fake: [halt("which db?"), new Error("No conversation found")] });
     const { id } = await runToStop(machine(ONE_STATION), host, runners);
     await answerToStop(id, "postgres", host, runners);
-    assert.equal(stored(host, id).status, "ended");
+    assert.equal(stored(host, id).status, "paused");
   });
 });
 
@@ -1690,26 +1707,25 @@ describe("starting a run with declared inputs", () => {
 });
 
 describe("a new session the runner cannot start", () => {
-  test("ends the run as a halt in that station", async () => {
+  test("pauses the run in that station", async () => {
     const host = new FakeHost();
     const { runners } = fakeRunners({ fake: [new Error("claude: command not found")] });
     const end = await runToStop(machine(ONE_STATION), host, runners);
-    assert.deepEqual([end.outcome, end.station], ["halt", "plan"]);
+    assert.deepEqual([end.outcome, end.station], ["paused", "plan"]);
   });
 
-  test("says in the halt that the station could not start", async () => {
+  test("says in the problem that the station could not start", async () => {
     const host = new FakeHost();
     const { runners } = fakeRunners({ fake: [new Error("claude: command not found")] });
-    const end = await runToStop(machine(ONE_STATION), host, runners);
-    assert.match(end.question ?? "", /claude: command not found/);
+    const { id } = await runToStop(machine(ONE_STATION), host, runners);
+    assert.match(stored(host, id).problem?.printed ?? "", /claude: command not found/);
   });
 
-  test("leaves the run ended, so a new run can start in the folder", async () => {
+  test("leaves the run paused, so no new run can start in the folder", async () => {
     const host = new FakeHost();
     const { runners } = fakeRunners({ fake: [new Error("claude: command not found"), pass()] });
     await runToStop(machine(ONE_STATION), host, runners);
-    const end = await runToStop(machine(ONE_STATION), host, runners);
-    assert.equal(end.outcome, "pass");
+    await assert.rejects(runToStop(machine(ONE_STATION), host, runners), RunInProgressError);
   });
 });
 
@@ -1823,14 +1839,14 @@ describe("a station that reports pass", () => {
     assert.deepEqual([end.outcome, host.commands], ["pass", ["npm test", "npm run lint"]]);
   });
 
-  test("ends the run as a halt when its validators cannot run", async () => {
+  test("pauses the run when its validators cannot run", async () => {
     const host = new FakeHost();
     host.startProcess = () => {
       throw new Error("no shell");
     };
     const { runners } = fakeRunners({ fake: [pass()] });
     const end = await runToStop(validated({ build: { validators: ["unit-checks"] } }), host, runners);
-    assert.deepEqual([end.outcome, end.question?.includes("no shell")], ["halt", true]);
+    assert.deepEqual([end.outcome, stored(host, end.id).problem?.printed.includes("no shell")], ["paused", true]);
   });
 });
 
@@ -2022,17 +2038,27 @@ describe("a CI validator", () => {
   });
 
   test("judges only the stations that name a CI validator", async () => {
+    const host = new FakeHost();
     const { runners } = fakeRunners({ fake: [pass(), pass()] });
     const m = validated({ draft: { next: { pass: "build" } }, build: judged });
-    const end = await runToStop(m, new FakeHost(), runners, {}, hub(new NoBranchError("made-up cause")));
-    assert.deepEqual([end.outcome, end.station, end.question?.includes("made-up cause")], ["halt", "build", true]);
+    const end = await runToStop(m, host, runners, {}, hub(new NoBranchError("made-up cause")));
+    assert.deepEqual([end.outcome, end.station, stored(host, end.id).problem?.printed.includes("made-up cause")], [
+      "paused",
+      "build",
+      true,
+    ]);
   });
 
-  test("stops for the user when there is no branch, whatever the fail transition", async () => {
+  test("pauses when there is no branch, whatever the fail transition", async () => {
+    const host = new FakeHost();
     const { runners, calls } = fakeRunners({ fake: [pass(), pass()] });
     const m = withFixer({ ...judged, onValidatorFail: "fail" });
-    const end = await runToStop(m, new FakeHost(), runners, {}, hub(new NoBranchError("made-up cause")));
-    assert.deepEqual([end.outcome, calls.length, end.question?.includes("made-up cause")], ["halt", 1, true]);
+    const end = await runToStop(m, host, runners, {}, hub(new NoBranchError("made-up cause")));
+    assert.deepEqual([end.outcome, calls.length, stored(host, end.id).problem?.printed.includes("made-up cause")], [
+      "paused",
+      1,
+      true,
+    ]);
   });
 });
 
@@ -2472,5 +2498,421 @@ describe("agent hooks in a run", () => {
     const { runners } = fakeRunners({ fake: [pass(), pass()] });
     const m = machineWithHooks({ plan: { next: { pass: "build" } }, build: { agentHooks: ["gaurd"] } });
     await assert.rejects(start(new Engine(new FakeHost(), hub()), m, runners), UnknownAgentHookError);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Pausing on a problem, retrying and starting over
+// ---------------------------------------------------------------------------
+
+const PROBLEM_PRINTED = "You are not logged in";
+const PROBLEM_DENIED: DeniedCall = { tool: "Bash", target: "curl a.example" };
+const NO_BRANCH = "The folder is on no branch";
+const cannotStart = (): Error => new SessionFailedError("Claude ended without a session", PROBLEM_PRINTED);
+const cannotResume = (): Error => new SessionFailedError('Claude has no session "fake-1"', "");
+const sessionDied = (): Error =>
+  new SessionDiedError("The session ended early with exit code 134", "fake-1", "out of memory", [PROBLEM_DENIED]);
+
+const JUDGED = validated({ plan: { validators: ["unit-checks", "pipeline"], next: { pass: "build" } }, build: {} });
+
+/** The problem a paused run holds, failing the test if the run is not paused. */
+function problemOf(host: FakeHost, id: string): RunProblem {
+  const run = stored(host, id);
+  assert.equal(run.status, "paused");
+  assert.ok(run.problem, "expected a paused run to hold its problem");
+  return run.problem;
+}
+
+/** A run paused because its first session could not start. */
+async function pausedAtStart(m: StateMachine = machine(ONE_STATION), ...after: Step[]) {
+  const host = new FakeHost();
+  const { runners, calls } = fakeRunners({ fake: [cannotStart(), ...after] });
+  const { id } = await runToStop(m, host, runners);
+  problemOf(host, id);
+  return { host, runners, calls, id };
+}
+
+/** A run paused because the answer to its question could not resume the session. */
+async function pausedAtResume(...after: Step[]) {
+  const host = new FakeHost();
+  const { runners, calls } = fakeRunners({ fake: [halt("Which database?"), cannotResume(), ...after] });
+  const { id } = await runToStop(machine(ONE_STATION), host, runners);
+  await answerToStop(id, "postgres", host, runners);
+  problemOf(host, id);
+  return { host, runners, calls, id };
+}
+
+/** A run paused because a validator could not run. */
+async function pausedAtValidators(vc: VersionControlTable, m: StateMachine, ...after: Step[]) {
+  const host = new FakeHost();
+  const { runners, calls } = fakeRunners({ fake: [pass(), ...after] });
+  const { id } = await runToStop(m, host, runners, {}, vc);
+  problemOf(host, id);
+  return { host, runners, calls, id, vc };
+}
+
+describe("a step that breaks", () => {
+  test("names the station the run paused in", async () => {
+    /** The problem says which station the run was in. */
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [pass(), cannotStart()] });
+    const { id } = await runToStop(machine(TWO_STATIONS), host, runners);
+    assert.equal(problemOf(host, id).station, "build");
+  });
+
+  test("shows the station as paused", async () => {
+    /** The station that broke is neither running nor halted. */
+    const { host, id } = await pausedAtStart();
+    assert.equal(stored(host, id).stations["plan"], "paused");
+  });
+
+  test("keeps what was printed", async () => {
+    /** The problem holds what the runner printed as it broke. */
+    const { host, id } = await pausedAtStart();
+    assert.match(problemOf(host, id).printed, new RegExp(PROBLEM_PRINTED));
+  });
+
+  test("keeps the error's message when nothing was printed", async () => {
+    /** A step that printed nothing still says what went wrong. */
+    const { host, id } = await pausedAtResume();
+    assert.match(problemOf(host, id).printed, /no session "fake-1"/);
+  });
+
+  test("is the start step when a session cannot start", async () => {
+    /** A new session that can't start broke the start step. */
+    const { host, id } = await pausedAtStart();
+    assert.equal(problemOf(host, id).step, "start");
+  });
+
+  test("is the resume step when a session cannot be resumed", async () => {
+    /** An earlier session that can't go on broke the resume step. */
+    const { host, id } = await pausedAtResume();
+    assert.equal(problemOf(host, id).step, "resume");
+  });
+
+  test("is the resume step when another session answers", async () => {
+    /** A fresh session in place of the one asked for counts as a failed resume (ADR-0013). */
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [halt("Which database?"), { ...pass(), sessionId: "stranger" }] });
+    const { id } = await runToStop(machine(ONE_STATION), host, runners);
+    await answerToStop(id, "postgres", host, runners);
+    assert.equal(problemOf(host, id).step, "resume");
+  });
+
+  test("is the session step when a session dies before it reports", async () => {
+    /** A session that started and died is a problem of its own kind, since it can be resumed. */
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [sessionDied()] });
+    const { id } = await runToStop(machine(ONE_STATION), host, runners);
+    assert.equal(problemOf(host, id).step, "session");
+  });
+
+  test("is the validators step when a validator cannot run", async () => {
+    /** A validator that can't run at all pauses the run, and is no verdict on the work. */
+    const { host, id } = await pausedAtValidators(hub(new NoBranchError(NO_BRANCH)), JUDGED);
+    assert.equal(problemOf(host, id).step, "validators");
+  });
+
+  test("keeps the denied calls of a session that died", async () => {
+    /** Calls refused before the session died are still listed under its station. */
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [sessionDied()] });
+    const { id } = await runToStop(machine(ONE_STATION), host, runners);
+    assert.deepEqual(stored(host, id).denied, { plan: [PROBLEM_DENIED] });
+  });
+});
+
+describe("retrying a paused run", () => {
+  test("starts the session again and carries on", async () => {
+    /** Once the start works, the run goes through its remaining stations. */
+    const { host, runners, id } = await pausedAtStart(machine(TWO_STATIONS), pass(), pass());
+    const end = await retryToStop(id, host, runners);
+    assert.deepEqual([end.outcome, end.station], ["pass", "build"]);
+  });
+
+  test("starts the session with the same prompt", async () => {
+    /** The retried start gives the station what the first try would have. */
+    const { host, runners, calls, id } = await pausedAtStart(machine(ONE_STATION), pass());
+    await retryToStop(id, host, runners);
+    assert.equal(calls[1]?.prompt, calls[0]?.prompt);
+  });
+
+  test("starts on the rerun runner when that is what broke", async () => {
+    /** A station entered again after it failed keeps its rerun settings over a retry. */
+    const host = new FakeHost();
+    const m = machine({ plan: { rerunRunner: "other", next: { fail: "plan" } } });
+    const { runners, calls } = fakeRunners({ fake: [fail("broken")], other: [cannotStart(), pass()] });
+    const { id } = await runToStop(m, host, runners);
+    await retryToStop(id, host, runners);
+    assert.deepEqual(
+      calls.map(({ runner }) => runner),
+      ["fake", "other", "other"],
+    );
+  });
+
+  test("resumes a session that died", async () => {
+    /** A dead session goes on where it was, and is not replaced by a new one. */
+    const host = new FakeHost();
+    const { runners, calls } = fakeRunners({ fake: [sessionDied(), pass()] });
+    const { id } = await runToStop(machine(ONE_STATION), host, runners);
+    await retryToStop(id, host, runners);
+    assert.deepEqual([calls[1]?.kind, calls[1]?.sessionId], ["resume", "fake-1"]);
+  });
+
+  test("sends the user's answer again when the resume broke", async () => {
+    /** The answer the user gave is not lost with the resume that failed. */
+    const { host, runners, calls, id } = await pausedAtResume(pass());
+    await retryToStop(id, host, runners);
+    assert.deepEqual([calls[2]?.runner, calls[2]?.kind, calls[2]?.prompt, calls[2]?.sessionId], [
+      "fake",
+      "resume",
+      "postgres",
+      "fake-1",
+    ]);
+  });
+
+  test("starts on the rerun runner after another station made the fix", async () => {
+    /** A station that failed earlier keeps its rerun settings, though the failure itself is settled by now. */
+    const host = new FakeHost();
+    const m = machine({ review: { rerunRunner: "other", next: { fail: "fix" } }, fix: { next: { pass: "review" } } });
+    const { runners, calls } = fakeRunners({ fake: [fail("broken"), pass()], other: [cannotStart(), pass()] });
+    const { id } = await runToStop(m, host, runners);
+    await retryToStop(id, host, runners);
+    assert.deepEqual(
+      calls.map(({ runner }) => runner),
+      ["fake", "fake", "other", "other"],
+    );
+  });
+
+  test("sends the failure again, not an earlier answer, when the resume broke", async () => {
+    /** The session is told what it was about to be told (ADR-0013). */
+    const host = new FakeHost();
+    const vc = hub({ passed: false, reason: "Lint is red", commands: [] }, { passed: true });
+    const { runners, calls } = fakeRunners({ fake: [halt("Which database?"), pass(), cannotResume(), pass()] });
+    const { id } = await runToStop(validated({ plan: { validators: ["pipeline"] } }), host, runners, {}, vc);
+    await answerToStop(id, "postgres", host, runners, vc);
+    await retryToStop(id, host, runners, false, vc);
+    assert.deepEqual([/Lint is red/.test(calls[2]?.prompt ?? ""), calls[3]?.prompt === calls[2]?.prompt], [true, true]);
+  });
+
+  test("does not send an answer again that the dead session already got", async () => {
+    /** The session died after the answer reached it, so a later retry repeats only the words to go on. */
+    const host = new FakeHost();
+    const { runners, calls } = fakeRunners({ fake: [halt("Which database?"), sessionDied(), cannotResume(), pass()] });
+    const { id } = await runToStop(machine(ONE_STATION), host, runners);
+    await answerToStop(id, "postgres", host, runners);
+    await retryToStop(id, host, runners);
+    await retryToStop(id, host, runners);
+    assert.deepEqual([calls[2]?.prompt !== "postgres", calls[3]?.prompt === calls[2]?.prompt], [true, true]);
+  });
+
+  test("does not run the session again when a validator broke", async () => {
+    /** The station's work is done, so only the judging is repeated. */
+    const vc = hub(new NoBranchError(NO_BRANCH), { passed: true });
+    const { host, runners, calls, id } = await pausedAtValidators(vc, validated({ plan: { validators: ["pipeline"] } }));
+    await retryToStop(id, host, runners, false, vc);
+    assert.equal(calls.length, 1);
+  });
+
+  test("runs every validator of the station again", async () => {
+    /** The fix may have changed files, so earlier passes no longer count. */
+    const vc = hub(new NoBranchError(NO_BRANCH), { passed: true });
+    const { host, runners, id } = await pausedAtValidators(vc, JUDGED, pass());
+    await retryToStop(id, host, runners, false, vc);
+    assert.deepEqual(host.commands, ["npm test", "npm test"]);
+  });
+
+  test("goes on to the next station once the validators pass", async () => {
+    /** The run carries on as if the validator had never broken. */
+    const vc = hub(new NoBranchError(NO_BRANCH), { passed: true });
+    const { host, runners, id } = await pausedAtValidators(vc, JUDGED, pass());
+    const end = await retryToStop(id, host, runners, false, vc);
+    assert.deepEqual([end.outcome, end.station], ["pass", "build"]);
+  });
+
+  test("follows the fail transition when a validator then rejects the work", async () => {
+    /** A verdict after a retry is a verdict like any other (ADR-0020). */
+    const vc = hub(new NoBranchError(NO_BRANCH), { passed: false, reason: "Lint is red", commands: [] });
+    const m = validated({ plan: { validators: ["pipeline"], next: { fail: "fix" } }, fix: {} });
+    const { host, runners, id } = await pausedAtValidators(vc, m, pass());
+    assert.equal((await retryToStop(id, host, runners, false, vc)).station, "fix");
+  });
+
+  test("follows the fail transition when the station then reports fail", async () => {
+    /** A station's own fail follows the state machine, retry or not. */
+    const m = machine({ plan: { next: { fail: "fix" } }, fix: {} });
+    const { host, runners, id } = await pausedAtStart(m, fail("broken"), pass());
+    assert.equal((await retryToStop(id, host, runners)).station, "fix");
+  });
+
+  test("halts on the station's own question", async () => {
+    /** A question after a retry waits for the user, and is no problem. */
+    const { host, runners, id } = await pausedAtStart(machine(ONE_STATION), halt("Which database?"));
+    await retryToStop(id, host, runners);
+    assert.equal(stored(host, id).status, "halted");
+  });
+
+  test("does not count as a station visit", async () => {
+    /** The station was entered once, however often its step was repeated. */
+    const { host, runners, id } = await pausedAtStart(machine(ONE_STATION), pass());
+    await retryToStop(id, host, runners);
+    assert.deepEqual(stored(host, id).visits, { plan: 1 });
+  });
+
+  test("is allowed on a station at its visit limit", async () => {
+    /** A visit limit counts entries, so it never blocks a retry. */
+    const { host, runners, id } = await pausedAtStart(machine({ plan: { visitLimit: 1 } }), pass());
+    assert.equal((await retryToStop(id, host, runners)).outcome, "pass");
+  });
+
+  test("leaves the visit limit to end the run", async () => {
+    /** A station that reaches its limit after a retry ends the run, and does not pause it. */
+    const m = machine({ plan: { visitLimit: 1, next: { fail: RESUME } } });
+    const { host, runners, id } = await pausedAtStart(m, fail("broken"));
+    await retryToStop(id, host, runners);
+    const run = stored(host, id);
+    assert.deepEqual([run.status, run.outcome], ["ended", "halt"]);
+  });
+
+  test("clears the problem", async () => {
+    /** A run that carried on holds no problem any more. */
+    const { host, runners, id } = await pausedAtStart(machine(ONE_STATION), pass());
+    await retryToStop(id, host, runners);
+    assert.equal(stored(host, id).problem, undefined);
+  });
+
+  test("works after the host restarted", async () => {
+    /** A new engine that only has the stored run can still retry it. */
+    const { host, runners, calls, id } = await pausedAtResume(pass());
+    const restarted = new Engine(host, hub());
+    await (await restarted.retry({ id, startOver: false, runners })).finished;
+    assert.equal(calls[2]?.prompt, "postgres");
+  });
+});
+
+describe("starting a station over", () => {
+  test("runs the station in a new session", async () => {
+    /** With the user's agreement, a station whose session is gone begins again. */
+    const { host, runners, calls, id } = await pausedAtResume(pass());
+    await retryToStop(id, host, runners, true);
+    assert.equal(calls[2]?.kind, "run");
+  });
+
+  test("gives the new session the station's full prompt", async () => {
+    /** The new session knows nothing, so it gets what the first one got. */
+    const { host, runners, calls, id } = await pausedAtResume(pass());
+    await retryToStop(id, host, runners, true);
+    assert.match(calls[2]?.prompt ?? "", /^run:plan-skill/);
+  });
+
+  test("does not count as a station visit", async () => {
+    /** Starting over is a retry, so it costs no visit either. */
+    const { host, runners, id } = await pausedAtResume(pass());
+    const { visits } = stored(host, id);
+    await retryToStop(id, host, runners, true);
+    assert.deepEqual(stored(host, id).visits, visits);
+  });
+});
+
+describe("a step that breaks again", () => {
+  test("pauses the run again", async () => {
+    /** A retry that breaks leaves the run waiting for the next one. */
+    const { host, runners, id } = await pausedAtStart(machine(ONE_STATION), cannotStart());
+    assert.equal((await retryToStop(id, host, runners)).outcome, "paused");
+  });
+
+  test("counts the first time as one", async () => {
+    /** The count includes the break it is saved with. */
+    const { host, id } = await pausedAtStart();
+    assert.equal(problemOf(host, id).timesInARow, 1);
+  });
+
+  test("counts every time in a row", async () => {
+    /** Three breaks of the same step in a row make three. */
+    const { host, runners, id } = await pausedAtStart(machine(ONE_STATION), cannotStart(), cannotStart());
+    await retryToStop(id, host, runners);
+    await retryToStop(id, host, runners);
+    assert.equal(problemOf(host, id).timesInARow, 3);
+  });
+
+  test("counts from one when another step breaks", async () => {
+    /** A session that started has got past the start step, so its death is a first. */
+    const { host, runners, id } = await pausedAtStart(machine(ONE_STATION), sessionDied());
+    await retryToStop(id, host, runners);
+    assert.equal(problemOf(host, id).timesInARow, 1);
+  });
+
+  test("counts from one again in a later station", async () => {
+    /** A step that went through is not in the same row as the next station's. */
+    const { host, runners, id } = await pausedAtStart(machine(TWO_STATIONS), pass(), cannotStart());
+    await retryToStop(id, host, runners);
+    assert.equal(problemOf(host, id).timesInARow, 1);
+  });
+});
+
+describe("ending a paused run", () => {
+  test("ends it as stopped", async () => {
+    /** The user can give up on a paused run. */
+    const { host, id } = await pausedAtStart();
+    await new Engine(host, hub()).end(id);
+    const { status, outcome } = stored(host, id);
+    assert.deepEqual([status, outcome], ["ended", "stopped"]);
+  });
+});
+
+describe("a retry or answer that is refused", () => {
+  test("refuses to retry a run that does not exist", async () => {
+    /** An unknown id names no paused run. */
+    const { runners } = fakeRunners({ fake: [] });
+    await assert.rejects(new Engine(new FakeHost(), hub()).retry({ id: "ghost", startOver: false, runners }), NoPausedRunError);
+  });
+
+  test("refuses to retry a halted run", async () => {
+    /** A question takes an answer, never a retry. */
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [halt("Which database?")] });
+    const { id } = await runToStop(machine(ONE_STATION), host, runners);
+    await assert.rejects(retryToStop(id, host, runners), NoPausedRunError);
+  });
+
+  test("refuses to retry a run that has ended", async () => {
+    /** An ended run stays ended. */
+    const host = new FakeHost();
+    const { runners } = fakeRunners({ fake: [pass()] });
+    const { id } = await runToStop(machine(ONE_STATION), host, runners);
+    await assert.rejects(retryToStop(id, host, runners), NoPausedRunError);
+  });
+
+  test("refuses the second of two retries at once", async () => {
+    /** One problem gets one retry, so the step never runs twice side by side. */
+    const { host, runners, id } = await pausedAtStart(machine(ONE_STATION), pass(), pass());
+    const engine = new Engine(host, hub());
+    const both = await Promise.allSettled([
+      engine.retry({ id, startOver: false, runners }),
+      engine.retry({ id, startOver: false, runners }),
+    ]);
+    const refusals = both.flatMap((result) => (result.status === "rejected" ? [result.reason] : []));
+    assert.deepEqual(
+      refusals.map((reason) => reason instanceof NoPausedRunError),
+      [true],
+    );
+  });
+
+  test("refuses to answer a paused run", async () => {
+    /** A problem takes a retry, never an answer. */
+    const { host, runners, id } = await pausedAtStart();
+    await assert.rejects(answerToStop(id, "postgres", host, runners), NoHaltedRunError);
+  });
+
+  test("refuses a retry when a station's runner is missing", async () => {
+    /** The runner table is checked before the run moves. */
+    const { host, id } = await pausedAtStart();
+    await assert.rejects(new Engine(host, hub()).retry({ id, startOver: false, runners: {} }), UnknownRunnerError);
+  });
+
+  test("refuses a retry when a CI validator's module is missing", async () => {
+    /** An engine without the module can't judge the run's stations. */
+    const { host, runners, id } = await pausedAtStart(JUDGED);
+    await assert.rejects(retryToStop(id, host, runners, false, {}), UnknownVersionControlError);
   });
 });
