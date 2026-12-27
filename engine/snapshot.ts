@@ -3,19 +3,56 @@ import type { Outcome, StateMachine } from "./machine.ts";
 import type { ValidatorFailure } from "./validator.ts";
 
 /**
- * How far one station got in this run. `pending` means not yet entered, and
- * `stopped` means the user ended the run while the station was working.
+ * How far one station got in this run. `pending` means not yet entered,
+ * `stopped` means the user ended the run while the station was running or
+ * paused, and `paused` means a problem stopped it.
  */
-export type StationState = "pending" | "running" | "stopped" | Outcome;
+export type StationState = "pending" | "running" | "paused" | "stopped" | Outcome;
 
 /**
- * Whether the run is moving, waiting for an answer, or over. A run ended by a
- * visit limit is `ended`, not `halted`, since no answer can continue it.
+ * Whether the run is moving, waiting for an answer, waiting for a retry, or
+ * over. A run ended by a visit limit is `ended`, not `halted`, since no answer
+ * can continue it.
  */
-export type RunStatus = "running" | "halted" | "ended";
+export type RunStatus = "running" | "halted" | "paused" | "ended";
 
 /** How a run ended. `stopped` means the user ended it, so no station's outcome did. */
 export type RunOutcome = Outcome | "stopped";
+
+/**
+ * The part of a station's visit that broke. `start` is starting a new session,
+ * `resume` is continuing an earlier one, `session` is a session that ended
+ * before it reported, and `validators` is running the station's validators.
+ */
+export type ProblemStep = "start" | "resume" | "session" | "validators";
+
+/** What stopped a paused run, for whoever fixes it (ADR-0036). */
+export interface RunProblem {
+  /** The station the run was in. */
+  readonly station: string;
+  /** The step that broke, which a retry repeats. */
+  readonly step: ProblemStep;
+  /** What was printed as the step broke, or the error's message when nothing was. */
+  readonly printed: string;
+  /** How many times in a row this step has broken, counting this one. */
+  readonly timesInARow: number;
+}
+
+/** How the current station's session was set going, so a retry can do the same again (ADR-0013). */
+export interface StationEntry {
+  /** Whether the station runs on its rerun settings, because it failed earlier in the run. */
+  readonly rerun: boolean;
+  /** The message sent into the session being resumed, or `undefined` when the station starts a new one. */
+  readonly message: string | undefined;
+}
+
+/** A question a station asked the user and the answer they gave. */
+export interface AnsweredQuestion {
+  /** What the station asked. */
+  readonly question: string;
+  /** What the user answered. */
+  readonly answer: string;
+}
 
 /** Why the run came back, as the station that gets the failure is told it. */
 export interface CarriedFailure {
@@ -41,7 +78,7 @@ export interface RunSnapshot {
   readonly machine: StateMachine;
   /** The inputs the run started with, put into every station's prompt. */
   readonly inputs: Readonly<Record<string, string>>;
-  /** Whether the run is moving, waiting for an answer, or over. */
+  /** Whether the run is moving, waiting for an answer or a retry, or over. */
   readonly status: RunStatus;
   /** The station the run is in, or ended in. */
   readonly current: string;
@@ -51,6 +88,11 @@ export interface RunSnapshot {
    * by a version that did not record it.
    */
   readonly enteredAt: number | undefined;
+  /**
+   * How the current station's session was set going. Missing before the first
+   * station, and in a snapshot stored by a version that did not record it.
+   */
+  readonly entry?: StationEntry;
   /** How far each station got, keyed by station name. */
   readonly stations: Readonly<Record<string, StationState>>;
   /** How many times the run has entered each station, keyed by station name. */
@@ -59,10 +101,15 @@ export interface RunSnapshot {
   readonly carried: CarriedFailure | undefined;
   /** The failed validators the user is being asked about. Empty when no validator halt is waiting. */
   readonly haltedOn: readonly ValidatorFailure[];
-  /** Every answer the user gave, keyed by the station that asked, oldest first. */
-  readonly answers: Readonly<Record<string, readonly string[]>>;
+  /** Every question the user answered, keyed by the station that asked, oldest first. */
+  readonly answers: Readonly<Record<string, readonly AnsweredQuestion[]>>;
   /** The question waiting for an answer, while `status` is `halted` or the run ended in a halt. */
   readonly question: string | undefined;
+  /**
+   * What the run waits on while `status` is `paused`. `undefined` otherwise, and
+   * in a snapshot stored by a version that did not record it.
+   */
+  readonly problem: RunProblem | undefined;
   /** How the run ended, once `status` is `ended`. */
   readonly outcome: RunOutcome | undefined;
   /** The runner session of the current station, once the runner has reported one. */

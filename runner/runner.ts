@@ -13,8 +13,7 @@ export interface StationReport {
   readonly sessionId: string;
   /**
    * Each distinct call the session was refused that no allow or deny rule
-   * covers, in the order first asked. Empty when a session crashed before
-   * writing its closing report.
+   * covers, in the order first asked.
    */
   readonly denied: readonly DeniedCall[];
 }
@@ -102,7 +101,8 @@ export interface Runner {
    *
    * @param request The prompt, model, allow-list additions and agent hooks.
    * @returns The station's report.
-   * @throws {SessionFailedError} The session failed and no answer can resume it, such as a rejected model.
+   * @throws {SessionFailedError} No session could start, such as on a rejected model.
+   * @throws {SessionDiedError} The session ended before it gave a readable report, and can be resumed.
    */
   run(request: StationRequest): Promise<StationReport>;
 
@@ -112,6 +112,7 @@ export interface Runner {
    * @param request The session id, the new message, the model, allow-list additions and agent hooks.
    * @returns The station's report, whose `sessionId` is the one requested.
    * @throws {SessionFailedError} The session cannot be continued, such as an unknown or pruned id.
+   * @throws {SessionDiedError} The session went on but ended before it gave a readable report, and can be resumed again.
    */
   resume(request: ResumeRequest): Promise<StationReport>;
 

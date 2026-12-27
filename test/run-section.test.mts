@@ -36,6 +36,7 @@ function runWith(stations: Record<string, StationState>, changes: Partial<RunSna
     haltedOn: [],
     answers: {},
     question: undefined,
+    problem: undefined,
     outcome: undefined,
     session: undefined,
     denied: {},
@@ -92,6 +93,7 @@ describe("a station's row", () => {
     ["pass", "✓", GREEN, "done"],
     ["fail", "✗", RED, "failed"],
     ["halt", "✗", RED, "halted"],
+    ["paused", "‖", YELLOW, "paused"],
     ["stopped", "■", YELLOW, "stopped"],
   ];
   for (const [state, symbol, colour, note] of looks) {

@@ -37,7 +37,7 @@ export interface Host {
 
   /**
    * Read back the snapshot last stored for a run. The engine calls it before it
-   * answers or ends one.
+   * answers, retries or ends one.
    *
    * @param id The run's id.
    * @returns The snapshot, or `undefined` when no run has this id.
@@ -45,8 +45,8 @@ export interface Host {
   loadSnapshot(id: string): Promise<RunSnapshot | undefined>;
 
   /**
-   * Find the project folder's run that has not ended, whether it is running or
-   * halted. The engine calls it before it starts a new one.
+   * Find the project folder's run that has not ended, whether it is running,
+   * halted or paused. The engine calls it before it starts a new one.
    *
    * @returns That run's latest snapshot, or `undefined` when the folder has none.
    */

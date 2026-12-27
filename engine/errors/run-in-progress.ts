@@ -4,7 +4,7 @@ export class RunInProgressError extends Error {
   readonly id: string;
 
   /**
-   * Build the error for a folder whose run is still running or halted.
+   * Build the error for a folder whose run is still running, halted or paused.
    *
    * @param id The id of the run that has not ended.
    */

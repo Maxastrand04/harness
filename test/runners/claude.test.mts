@@ -8,6 +8,7 @@ import { join } from "node:path";
 
 import type { AgentHook } from "../../engine/machine.ts";
 import { claudeRunner } from "../../runner/claude/claude.ts";
+import { SessionDiedError } from "../../runner/errors/session-died.ts";
 import { SessionFailedError } from "../../runner/errors/session-failed.ts";
 import type { Runner, StationRequest } from "../../runner/runner.ts";
 import { NodeHost } from "./node-host.mts";
@@ -254,18 +255,17 @@ describe("agent hooks at the end of a Claude session", () => {
     assert.deepEqual({ reason, denied }, { reason: "fixed", denied: [] });
   });
 
-  test("a station halts when its agent hook refuses every report", async (t) => {
+  test("a station dies when its agent hook refuses every report", async (t) => {
     /** Claude Code gives up by itself, well before the script's twenty reports run out. */
     const { runner } = await setUp(t, ...Array.from({ length: 20 }, () => report("again")));
-    const { result } = await runner.run(hookRequest(NEEDS_FILE));
-    assert.equal(result, "halt");
+    await assert.rejects(runner.run(hookRequest(NEEDS_FILE)), SessionDiedError);
   });
 
-  test("the halt after too many refusals shows what the agent hook printed", async (t) => {
-    /** The user can see what kept the station from ending. */
+  test("the death after too many refusals shows what the agent hook printed", async (t) => {
+    /** The main agent can see what kept the station from ending. */
     const { runner } = await setUp(t, ...Array.from({ length: 20 }, () => report("again")));
-    const { question } = await runner.run(hookRequest(NEEDS_FILE));
-    assert.match(question ?? "", new RegExp(UNPUSHED));
+    const error: unknown = await runner.run(hookRequest(NEEDS_FILE)).catch((caught: unknown) => caught);
+    assert.ok(error instanceof SessionDiedError && new RegExp(UNPUSHED).test(error.printed));
   });
 
   test("every end-of-session agent hook of the station runs", async (t) => {

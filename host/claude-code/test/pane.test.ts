@@ -26,6 +26,10 @@ interface World {
   readonly store: Held;
   /** Every `claude` session so far, as a function that ends it with a report. */
   readonly sessions: ((report: Report) => void)[];
+  /** Arguments of each `claude` session that ran, in order. */
+  readonly sessionArgs: (readonly string[])[];
+  /** Scripted failures for upcoming `claude` sessions; when empty, a session waits for `report()`. */
+  readonly scripts: { readonly lines: readonly string[]; readonly exit: number }[];
   /** When set, Claude Code refuses to open a pane. */
   refusesPanes: boolean;
   /** The text of the global config file, or `undefined` when there is no such file. */
@@ -90,6 +94,7 @@ function runWith(stations: Record<string, StationState>, changes: Partial<RunSna
     haltedOn: [],
     answers: {},
     question: undefined,
+    problem: undefined,
     outcome: undefined,
     session: undefined,
     denied: {},
@@ -103,6 +108,8 @@ function world(on: On, env: Record<string, string> = { HOME: "/home/user" }): Wo
     opened: [],
     store: new Map(),
     sessions: [],
+    sessionArgs: [],
+    scripts: [],
     refusesPanes: false,
     config: CONFIGURED,
   };
@@ -142,6 +149,12 @@ function world(on: On, env: Record<string, string> = { HOME: "/home/user" }): Wo
     if (e.argv.includes("--version")) {
       yield { stream: "stdout", text: "2.1.0 (Claude Code)\n" };
       return { value: { code: 0, signal: null } };
+    }
+    it.sessionArgs.push([...e.argv]);
+    const scripted = it.scripts.shift();
+    if (scripted !== undefined) {
+      for (const line of scripted.lines) yield { stream: "stdout", text: `${line}\n` };
+      return { value: { code: scripted.exit, signal: null } };
     }
     const id = `s${it.sessions.length + 1}`;
     const resumed = e.argv[e.argv.indexOf("--resume") + 1];
@@ -770,7 +783,7 @@ describe("answering a halt from the pane", () => {
     const pane = await mountPane($);
     await fill($, pane, "answer", "yes");
     await press($, pane, "send-answer");
-    expect(storedRun(it).answers).toEqual({ build: ["yes"] });
+    expect(storedRun(it).answers).toEqual({ build: [{ question: "Keep it?", answer: "yes" }] });
   });
 
   test("resumes the halted run once the answer is sent", async ($, on) => {
@@ -853,6 +866,86 @@ describe("answering a halt from the pane", () => {
     await type($, "run", "quick");
     await report($, it, ASK);
     expect(await shown(pane)).not.toMatch(/required input/);
+  });
+});
+
+describe("a paused run in the pane", () => {
+  const PROBLEM_PRINTED = "You are not logged in";
+  const cannotStart = () => ({ lines: [PROBLEM_PRINTED], exit: 1 });
+  const sessionGone = () => ({
+    lines: [
+      JSON.stringify({
+        type: "result",
+        subtype: "error_during_execution",
+        is_error: true,
+        api_error_status: null,
+        session_id: "s1",
+        startup_failure_reason: "resume_target_not_found",
+        errors: ["No conversation found"],
+        permission_denials: [],
+      }),
+    ],
+    exit: 1,
+  });
+
+  async function pausedAtStart($: Engine, on: On) {
+    const it = world(on);
+    it.scripts.push(cannotStart());
+    await openSession($);
+    await type($, "run", "quick");
+    return { it, pane: await mountPane($) };
+  }
+
+  async function pausedAtLostSession($: Engine, on: On) {
+    const it = await withRun($, on, "quick");
+    await report($, it, ASK);
+    it.scripts.push(sessionGone());
+    await $.tool.call({ tool: "mcp__harness__answer", run: storedRun(it).id, answer: "yes" });
+    await settle($);
+    return { it, pane: await mountPane($) };
+  }
+
+  test("shows what was printed", async ($, on) => {
+    /** The user sees the problem without asking the main agent. */
+    const { pane } = await pausedAtStart($, on);
+    expect(await shown(pane)).toContain(PROBLEM_PRINTED);
+  });
+
+  test("carries on when the user presses retry", async ($, on) => {
+    /** The user can fix the problem and retry without the main agent. */
+    const { it, pane } = await pausedAtStart($, on);
+    await press($, pane, "retry");
+    await report($, it, PASS);
+    expect(storedRun(it).outcome).toBe("pass");
+  });
+
+  test("ends when the user presses end run", async ($, on) => {
+    /** The user can give up on the run right there. */
+    const { it, pane } = await pausedAtStart($, on);
+    await press($, pane, "end-run");
+    expect([storedRun(it).outcome, storedRun(it).stations["build"]]).toEqual(["stopped", "stopped"]);
+  });
+
+  test("starts a new session when the user presses start over", async ($, on) => {
+    /** Pressing it is the user's agreement. */
+    const { it, pane } = await pausedAtLostSession($, on);
+    await press($, pane, "start-over");
+    await report($, it, PASS);
+    expect([it.sessionArgs.length, it.sessionArgs[2]?.includes("--resume")]).toEqual([3, false]);
+  });
+
+  test("offers no start over when the session never started", async ($, on) => {
+    /** A plain retry already starts a new session, so there is nothing to choose. */
+    const { pane } = await pausedAtStart($, on);
+    expect(await pane.find({ key: "start-over" })).toBeUndefined();
+  });
+
+  test("shows why a retry was refused", async ($, on) => {
+    /** A press that did nothing says what is in the way. */
+    const { it, pane } = await pausedAtStart($, on);
+    it.config = "{";
+    await press($, pane, "retry");
+    expect(await shown(pane)).toContain("JSON");
   });
 });
 
@@ -1084,6 +1177,15 @@ describe("the control that has focus first", () => {
     expect(await controlProp(await mountPane($), "answer", "autoFocus")).toBe(true);
   });
 
+  test("is the retry button of a paused run", async ($, on) => {
+    await withStoredRun(
+      $,
+      on,
+      runWith({ build: "paused" }, { status: "paused", problem: { station: "build", step: "start", printed: "boom", timesInARow: 1 } }),
+    );
+    expect(await controlProp(await mountPane($), "retry", "autoFocus")).toBe(true);
+  });
+
   test("is the new run button of an ended run", async ($, on) => {
     await withStoredRun($, on, runWith({ build: "pass" }));
     expect(await controlProp(await mountPane($), "new-run", "autoFocus")).toBe(true);
@@ -1130,6 +1232,12 @@ describe("the focused control on a new screen", () => {
     const { control, draw } = paneOn(runWith({ build: "halt" }));
     await draw();
     expect(control.focused).toBe("answer");
+  });
+
+  test("is the retry button of a paused run", async () => {
+    const { control, draw } = paneOn(runWith({ build: "paused" }, { status: "paused" }));
+    await draw();
+    expect(control.focused).toBe("retry");
   });
 
   test("leaves the field behind when the form closes", async () => {

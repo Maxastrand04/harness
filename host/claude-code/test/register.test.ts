@@ -213,6 +213,23 @@ const fails = (id = "s1"): Script => session({ result: "fail", reason: "broken b
 const asks = (question: string, id = "s1", denied: [string, Json][] = []): Script =>
   session({ result: "halt", reason: "needs input", question }, id, denied);
 const works = (): Script => ({ pieces: [], exit: 0, works: true });
+const PROBLEM_PRINTED = "You are not logged in";
+const cannotStart = (): Script => ({ pieces: [`${PROBLEM_PRINTED}\n`], exit: 1 });
+const sessionGone = (): Script => ({
+  pieces: [
+    `${JSON.stringify({
+      type: "result",
+      subtype: "error_during_execution",
+      is_error: true,
+      api_error_status: null,
+      session_id: "s1",
+      startup_failure_reason: "resume_target_not_found",
+      errors: ["No conversation found"],
+      permission_denials: [],
+    })}\n`,
+  ],
+  exit: 1,
+});
 
 // ---------------------------------------------------------------------------
 // A config with made-up stations, and acting on the mod
@@ -321,11 +338,11 @@ describe("loading the mod", () => {
     expect(it.commands).toContain("harness");
   });
 
-  test("registers the start, answer and end tools", async ($, on) => {
-    /** The main agent can call all three tools once the session has started. */
+  test("registers the start, answer, retry and end tools", async ($, on) => {
+    /** The main agent can call all four tools once the session has started. */
     const it = world(on);
     await open($);
-    expect([...it.tools].sort()).toEqual(["answer", "end", "start"]);
+    expect([...it.tools].sort()).toEqual(["answer", "end", "retry", "start"]);
   });
 
   test("puts the folder's stored run back into session state", async ($, on) => {
@@ -1108,5 +1125,212 @@ describe("ending a run with the end tool", () => {
     const id = await started($, it);
     await call($, "end", { run: id });
     expect(it.messages).toHaveLength(1);
+  });
+
+  test("ends a run an earlier session left paused", async ($, on) => {
+    /** The user can give up on a paused run after a restart too. */
+    const it = world(on);
+    it.scripts.push(cannotStart());
+    await open($);
+    const id = await started($, it);
+    await openAnew($, it);
+    await call($, "end", { run: id });
+    expect(it.run?.outcome).toBe("stopped");
+  });
+});
+
+/** Start a run whose question was answered, but whose session was gone by then. */
+async function lostSessionRun($: Engine, on: On, ...after: Script[]): Promise<{ it: World; id: string }> {
+  const it = world(on);
+  it.scripts.push(asks("Keep it?"), sessionGone(), ...after);
+  await open($);
+  const id = await started($, it);
+  await call($, "answer", { run: id, answer: "Yes" });
+  return { it, id };
+}
+
+describe("a run that pauses on a problem", () => {
+  test("names the station", async ($, on) => {
+    /** The main agent learns where the run stands. */
+    const it = world(on);
+    it.scripts.push(cannotStart());
+    await open($);
+    await started($, it);
+    expect(it.messages.at(-1)).toContain('"build"');
+  });
+
+  test("says the session could not start when that broke", async ($, on) => {
+    /** The main agent learns which step to look into. */
+    const it = world(on);
+    it.scripts.push(cannotStart());
+    await open($);
+    await started($, it);
+    expect(it.messages.at(-1)).toMatch(/starting the session/i);
+  });
+
+  test("says the session could not be resumed when that broke", async ($, on) => {
+    /** A lost session reads differently from one that never started. */
+    const { it } = await lostSessionRun($, on);
+    expect(it.messages.at(-1)).toMatch(/resuming the session/i);
+  });
+
+  test("holds what was printed", async ($, on) => {
+    /** The main agent gets the problem itself, not only that there is one. */
+    const it = world(on);
+    it.scripts.push(cannotStart());
+    await open($);
+    await started($, it);
+    expect(it.messages.at(-1)).toContain(PROBLEM_PRINTED);
+  });
+
+  test("says how to retry this run", async ($, on) => {
+    /** The message names the retry tool and the run's id. */
+    const it = world(on);
+    it.scripts.push(cannotStart());
+    await open($);
+    const id = await started($, it);
+    expect(it.messages.at(-1)).toMatch(new RegExp(`mcp__harness__retry.*${id}`));
+  });
+
+  test("says the main agent may fix it itself", async ($, on) => {
+    /** A practical problem needs nobody's permission. */
+    const it = world(on);
+    it.scripts.push(cannotStart());
+    await open($);
+    await started($, it);
+    expect(it.messages.at(-1)).toMatch(/fix .*yourself/i);
+  });
+
+  test("says to tell the user what was done", async ($, on) => {
+    /** The user hears about every fix, asked or not. */
+    const it = world(on);
+    it.scripts.push(cannotStart());
+    await open($);
+    await started($, it);
+    expect(it.messages.at(-1)).toMatch(/tell the user what you did/i);
+  });
+
+  for (const [what, words] of [
+    ["changes the spec", /ask the user first.*\bspec\b/is],
+    ["changes a project record", /ask the user first.*\brecord\b/is],
+    ["is destructive", /ask the user first.*\bdestructive\b/is],
+  ] as const) {
+    test(`says to ask the user first when the fix ${what}`, async ($, on) => {
+      /** Those fixes are the user's to decide. */
+      const it = world(on);
+      it.scripts.push(cannotStart());
+      await open($);
+      await started($, it);
+      expect(it.messages.at(-1)).toMatch(words);
+    });
+  }
+
+  test("offers starting over only with the user's agreement when the session is gone", async ($, on) => {
+    /** A new session may redo work, so the user has to agree to it (ADR-0008). */
+    const { it } = await lostSessionRun($, on);
+    expect(it.messages.at(-1)).toMatch(/user (has )?agree[sd]?.*startOver|startOver.*user (has )?agree[sd]?/is);
+  });
+
+  test("says to ask the user from the third time in a row", async ($, on) => {
+    /** Two fixes that didn't help are enough guessing. */
+    const it = world(on);
+    it.scripts.push(cannotStart(), cannotStart(), cannotStart());
+    await open($);
+    const id = await started($, it);
+    await call($, "retry", { run: id });
+    await call($, "retry", { run: id });
+    expect(it.messages.at(-1)).toMatch(/(third time|\b3 times|three times).*ask the user/is);
+  });
+
+  test("does not say so the second time", async ($, on) => {
+    /** The main agent gets a second try of its own. */
+    const it = world(on);
+    it.scripts.push(cannotStart(), cannotStart());
+    await open($);
+    const id = await started($, it);
+    await call($, "retry", { run: id });
+    expect(it.messages.at(-1)).not.toMatch(/third time|\b3 times|three times/i);
+  });
+});
+
+describe("retrying a paused run", () => {
+  test("carries the run on", async ($, on) => {
+    /** The step works this time, so the run goes to its end. */
+    const it = world(on);
+    it.scripts.push(cannotStart(), passes());
+    await open($);
+    const id = await started($, it);
+    await call($, "retry", { run: id });
+    expect(it.run?.outcome).toBe("pass");
+  });
+
+  test("still leaves a station's question to the user", async ($, on) => {
+    /** A question after a retry comes with the words for a question, not for a problem. */
+    const it = world(on);
+    it.scripts.push(cannotStart(), asks("Keep it?"));
+    await open($);
+    const id = await started($, it);
+    await call($, "retry", { run: id });
+    expect(it.messages.at(-1)).toMatch(/Ask the user, then call mcp__harness__answer/);
+  });
+
+  test("resumes the same session unless told to start over", async ($, on) => {
+    /** Leaving startOver out never throws a session away. */
+    const { it, id } = await lostSessionRun($, on, passes());
+    await call($, "retry", { run: id });
+    expect(it.sessions[2]?.args).toContain("--resume");
+  });
+
+  test("starts a new session when told to start over", async ($, on) => {
+    /** The user agreed, so the station begins again. */
+    const { it, id } = await lostSessionRun($, on, passes());
+    await call($, "retry", { run: id, startOver: true });
+    expect([it.sessions.length, it.sessions[2]?.args.includes("--resume")]).toEqual([3, false]);
+  });
+
+  test("reads the runner settings from the config again", async ($, on) => {
+    /** An allow rule added while the run was paused reaches the session (ADR-0027). */
+    const it = world(on);
+    it.scripts.push(cannotStart(), passes());
+    await open($);
+    const id = await started($, it);
+    const changed = configWith((config) => {
+      config.runners.claude.allow = ["Bash(deploy:*)"];
+    });
+    it.files.set(CONFIG, JSON.stringify(changed));
+    await call($, "retry", { run: id });
+    expect(valuesOf(it.sessions[1], "--allowedTools")).toContain("Bash(deploy:*)");
+  });
+
+  test("leaves the run paused when the config is broken", async ($, on) => {
+    /** The refused retry can be tried again once the config is fixed. */
+    const it = world(on);
+    it.scripts.push(cannotStart());
+    await open($);
+    const id = await started($, it);
+    it.files.set(CONFIG, "{");
+    const reply = await call($, "retry", { run: id });
+    expect([reply.failed, it.run?.status]).toEqual([true, "paused"]);
+  });
+
+  test("is refused for a run that is not paused", async ($, on) => {
+    /** The main agent is told why, rather than getting an answer that nothing happened. */
+    const it = world(on);
+    it.scripts.push(asks("Keep it?"));
+    await open($);
+    const id = await started($, it);
+    const reply = await call($, "retry", { run: id });
+    expect(reply.text).toContain("is paused on a problem");
+  });
+
+  test("works on a run an earlier session left paused", async ($, on) => {
+    /** A paused run survives a restart of Claude Code. */
+    const it = world(on);
+    it.scripts.push(cannotStart(), passes());
+    await open($);
+    const id = await started($, it);
+    await openAnew($, it);
+    await call($, "retry", { run: id });
+    expect(it.run?.outcome).toBe("pass");
   });
 });

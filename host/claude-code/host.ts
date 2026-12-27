@@ -10,8 +10,8 @@ import { showRun } from "./state.ts";
 /**
  * Build the engine's host on a Claude Code session. Call it once, when the
  * session starts. It keeps the run in session state and in the mod's store. A
- * run that halts or ends also sends the main agent a message, once the chat is
- * idle.
+ * run that halts, pauses or ends also sends the main agent a message, once the
+ * chat is idle.
  *
  * @param $ The session's mod interface.
  * @param projectFolder The absolute path of the folder the session started in.

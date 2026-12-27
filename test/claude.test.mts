@@ -6,6 +6,7 @@ import type { AgentHook } from "../engine/machine.ts";
 import type { RunSnapshot } from "../engine/snapshot.ts";
 import type { Host, HostProcess } from "../host/host.ts";
 import { claudeRunner } from "../runner/claude/claude.ts";
+import { SessionDiedError } from "../runner/errors/session-died.ts";
 import { SessionFailedError } from "../runner/errors/session-failed.ts";
 import { REPORT_SCHEMA } from "../runner/runner.ts";
 import type { DeniedCall, Runner, StationReport } from "../runner/runner.ts";
@@ -195,6 +196,16 @@ async function failure(outcome: Promise<StationReport>): Promise<SessionFailedEr
     (caught: unknown) => caught,
   );
   if (!(error instanceof SessionFailedError)) throw error;
+  return error;
+}
+
+/** Check that a session died before reporting, and give back the error. */
+async function death(outcome: Promise<StationReport>): Promise<SessionDiedError> {
+  const error: unknown = await outcome.then(
+    () => assert.fail("expected the session to die"),
+    (caught: unknown) => caught,
+  );
+  if (!(error instanceof SessionDiedError)) throw error;
   return error;
 }
 
@@ -737,24 +748,37 @@ describe("a model Claude rejects", () => {
 });
 
 describe("a session that crashes", () => {
-  test("ends as a halt when Claude had given its session id", async () => {
-    /** The user can answer, and the session goes on from where it was. */
-    assert.equal((await report(crashMidway())).result, "halt");
+  test("dies when Claude had given its session id", async () => {
+    /** A retry can resume the session from where it was. */
+    await death(report(crashMidway()));
   });
 
-  test("carries what it printed in the halt's question", async () => {
-    /** The user sees why the session died. */
-    assert.ok((await report(crashMidway())).question?.includes(CRASH_LINE));
+  test("carries what it printed", async () => {
+    /** The main agent sees why the session died. */
+    assert.equal((await death(report(crashMidway()))).printed, CRASH_LINE);
   });
 
-  test("keeps its session id in the halt", async () => {
-    /** The answer can resume the crashed session. */
-    assert.equal((await report(crashMidway())).sessionId, SESSION);
+  test("keeps its session id", async () => {
+    /** A retry can resume the crashed session. */
+    assert.equal((await death(report(crashMidway()))).sessionId, SESSION);
   });
 
   test("reports no denied calls when it crashed before closing", async () => {
     /** Denied calls come from the closing report, which a crashed session never wrote. */
-    assert.deepEqual((await report(crashMidway())).denied, []);
+    assert.deepEqual((await death(report(crashMidway()))).denied, []);
+  });
+
+  test("dies when a resumed session crashes", async () => {
+    /** A resumed session that dies can be resumed once more. */
+    const resumed = runnerOn(new FakeHost(crashMidway())).resume({
+      sessionId: SESSION,
+      prompt: "Go on.",
+      model: "sonnet",
+      allow: [],
+      commands: [],
+      agentHooks: [],
+    });
+    assert.equal((await death(resumed)).sessionId, SESSION);
   });
 
   test("fails for good when Claude gave no session id", async () => {
@@ -772,78 +796,80 @@ describe("a session that crashes", () => {
     assert.equal((await failure(report(commandMissing()))).message, "The claude command is missing");
   });
 
-  test("halts on a nonzero exit even with a valid report", async () => {
+  test("dies on a nonzero exit even with a valid report", async () => {
     /** A session that crashed does not pass. */
     const { lines } = session();
-    assert.equal((await report({ lines, exit: 1 })).result, "halt");
+    await death(report({ lines, exit: 1 }));
   });
 });
 
 describe("a session that reaches its budget", () => {
-  test("ends as a halt", async () => {
-    /** The user can answer, and the session goes on with a fresh budget. */
-    assert.equal((await report(budgetSpent())).result, "halt");
+  test("dies", async () => {
+    /** A spent budget pauses the run so the session can resume with a fresh budget. */
+    await death(report(budgetSpent()));
   });
 
-  test("carries what Claude printed in the halt's question", async () => {
-    /** The user learns that the budget is what stopped it. */
-    assert.ok((await report(budgetSpent())).question?.includes(BUDGET_LINE));
+  test("carries what Claude printed", async () => {
+    /** The main agent learns that the budget is what stopped it. */
+    assert.ok((await death(report(budgetSpent()))).printed.includes(BUDGET_LINE));
   });
 
-  test("keeps its session id in the halt", async () => {
-    /** The answer can resume the session. */
-    assert.equal((await report(budgetSpent())).sessionId, SESSION);
+  test("keeps its session id", async () => {
+    /** A retry can resume the session. */
+    assert.equal((await death(report(budgetSpent()))).sessionId, SESSION);
   });
 
   test("still lists its denied calls", async () => {
     /** Calls refused before the budget ran out are not lost. */
     const permission_denials = [{ tool_name: "Bash", tool_use_id: "toolu_0", tool_input: { command: "curl a.example" } }];
-    assert.deepEqual(await denied(budgetSpent({ permission_denials })), [{ tool: "Bash", target: "curl a.example" }]);
+    assert.deepEqual((await death(report(budgetSpent({ permission_denials })))).denied, [
+      { tool: "Bash", target: "curl a.example" },
+    ]);
   });
 });
 
 describe("a final message that does not match the report schema", () => {
-  test("ends as a halt when it has no structured answer", async () => {
+  test("dies when it has no structured answer", async () => {
     /** Plain text in place of a report never passes a station. */
     const script = { lines: [opening(), closing({ result: "I am done." })], exit: 0 };
-    assert.equal((await report(script)).result, "halt");
+    await death(report(script));
   });
 
-  test("ends as a halt when its result is not an outcome", async () => {
+  test("dies when its result is not an outcome", async () => {
     /** Only pass, fail and halt are outcomes (ADR-0005). */
-    assert.equal((await report(session({ ...PASS, result: "done" }))).result, "halt");
+    await death(report(session({ ...PASS, result: "done" })));
   });
 
-  test("ends as a halt when it gives no reason", async () => {
+  test("dies when it gives no reason", async () => {
     /** A report without a reason is incomplete. */
-    assert.equal((await report(session({ result: "pass", question: null }))).result, "halt");
+    await death(report(session({ result: "pass", question: null })));
   });
 
-  test("keeps its session id in the halt", async () => {
-    /** The user can answer and have the session report again. */
-    assert.equal((await report(session({ ...PASS, result: "done" }))).sessionId, SESSION);
+  test("keeps its session id", async () => {
+    /** A retry can resume the session and have it report again. */
+    assert.equal((await death(report(session({ ...PASS, result: "done" })))).sessionId, SESSION);
   });
 
-  test("ends as a halt when it has an extra field", async () => {
+  test("dies when it has an extra field", async () => {
     /** The schema allows no other field. */
-    assert.equal((await report(session({ ...PASS, note: "extra" }))).result, "halt");
+    await death(report(session({ ...PASS, note: "extra" })));
   });
 
-  test("ends as a halt when its reason is not text", async () => {
+  test("dies when its reason is not text", async () => {
     /** The reason has to be a string. */
-    assert.equal((await report(session({ ...PASS, reason: 3 }))).result, "halt");
+    await death(report(session({ ...PASS, reason: 3 })));
   });
 
-  test("ends as a halt when its question is neither text nor null", async () => {
+  test("dies when its question is neither text nor null", async () => {
     /** The question has to be a string or null. */
-    assert.equal((await report(session({ ...PASS, question: 3 }))).result, "halt");
+    await death(report(session({ ...PASS, question: 3 })));
   });
 
   test("shows the last line printed when Claude named no error", async () => {
-    /** The user still sees what the session said last. */
+    /** The main agent still sees what the session said last. */
     const last = closing({ result: "I am done." });
-    const { question } = await report({ lines: [opening(), last], exit: 0 });
-    assert.ok(question?.includes(last));
+    const { printed } = await death(report({ lines: [opening(), last], exit: 0 }));
+    assert.ok(printed.includes(last));
   });
 });
 

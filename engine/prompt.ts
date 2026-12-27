@@ -1,5 +1,5 @@
 import { stationNamed } from "./machine.ts";
-import type { CarriedFailure, RunSnapshot } from "./snapshot.ts";
+import type { AnsweredQuestion, CarriedFailure, RunSnapshot } from "./snapshot.ts";
 import type { ValidatorBrief, ValidatorFailure } from "./validator.ts";
 
 /**
@@ -16,8 +16,8 @@ export const HARNESS_RULES: readonly string[] = [
 /**
  * Build the full prompt for the station a run has just entered in a new
  * session: the call of its skill with its option lines, the run's inputs, the
- * harness's rules and the user's, the station's validators, and why the run
- * came back if it did.
+ * harness's rules and the user's, the station's validators, any questions the
+ * user already answered for this station, and why the run came back if it did.
  *
  * @param run The run's snapshot, with the station as `current`.
  * @param validators What judges the station, as `validatorBriefs` gives it.
@@ -33,8 +33,17 @@ export function stationPrompt(run: RunSnapshot, validators: readonly ValidatorBr
   parts.push(["Rules:", ...rules.map((rule) => `- ${rule}`)].join("\n"));
   const validation = validationBlock(validators);
   if (validation !== undefined) parts.push(validation);
+  const answers = answersBlock(run.answers[run.current] ?? []);
+  if (answers !== undefined) parts.push(answers);
   if (run.carried !== undefined) parts.push(failureBlock(run.carried));
   return parts.join("\n\n");
+}
+
+/** Questions the user already answered for this station, or `undefined` when there are none. */
+function answersBlock(answers: readonly AnsweredQuestion[]): string | undefined {
+  if (answers.length === 0) return undefined;
+  const lines = answers.map(({ question, answer }) => `- Q: ${question}\n  A: ${answer}`);
+  return ["Answers:", "The user already answered these questions for this station.", ...lines].join("\n");
 }
 
 /** The station's validators, or `undefined` when nothing will judge it. */
