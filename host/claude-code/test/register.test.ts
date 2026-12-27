@@ -321,11 +321,11 @@ describe("loading the mod", () => {
     expect(it.commands).toContain("harness");
   });
 
-  test("registers the start, answer and end tools", async ($, on) => {
-    /** The main agent can call all three tools once the session has started. */
+  test("registers the start, answer, retry and end tools", async ($, on) => {
+    /** The main agent can call all four tools once the session has started. */
     const it = world(on);
     await open($);
-    expect([...it.tools].sort()).toEqual(["answer", "end", "start"]);
+    expect([...it.tools].sort()).toEqual(["answer", "end", "retry", "start"]);
   });
 
   test("puts the folder's stored run back into session state", async ($, on) => {
