@@ -207,7 +207,7 @@ export class Engine {
 
     const entered = await enter(visit, wiring);
     if (entered === undefined) return { id, finished: Promise.resolve(stoppedEnd(visit.run)) };
-    const finished = work(entered, visit, wiring).finally(() => this.working.delete(id));
+    const finished = work(entered, wiring).finally(() => this.working.delete(id));
     allowUnheard(finished);
     this.working.set(id, {
       async stop() {
@@ -228,15 +228,9 @@ export class Engine {
     const live = new LiveRun();
     const host = live.viewOf(this.host, inputEnvironment(run.machine, run.inputs));
     const wiring: Wiring = { host, runners, versionControls: this.versionControls, live, prior: problem };
-    const retrying: RunSnapshot = {
-      ...run,
-      status: "running",
-      stations: { ...run.stations, [run.current]: "running" },
-      problem: undefined,
-      session: startOver ? undefined : run.session,
-    };
-    await record(retrying, host);
-    const finished = retryStep(retrying, problem, startOver, wiring).finally(() => this.working.delete(id));
+    const retried = retriedSnapshot(run, problem, startOver);
+    await record(retried, host);
+    const finished = repeatStep(retried, problem, wiring).finally(() => this.working.delete(id));
     allowUnheard(finished);
     this.working.set(id, {
       async stop() {
@@ -377,48 +371,34 @@ async function visitStation(visit: Visit, wiring: Wiring): Promise<RunEnd> {
   if (atVisitLimit(visit)) return endAtVisitLimit(visit, wiring);
   const entered = await enter(visit, wiring);
   if (entered === undefined) return stoppedEnd(visit.run);
-  return work(entered, visit, wiring);
+  return work(entered, wiring);
 }
 
 /** Let the station the run has entered do its work, and drive the run on from there. */
-async function work(entered: RunSnapshot, { run, station, resume }: Visit, wiring: Wiring): Promise<RunEnd> {
-  if (wiring.live.stopped) return stoppedEnd(entered);
-  if (resume !== undefined) return continueSession(entered, resume, wiring);
-  return startSession(entered, run.stations[station] === "fail", wiring);
-}
-
-/** Repeat the step a paused run broke on, or start the station over in a new session. */
-async function retryStep(
-  run: RunSnapshot,
-  problem: RunProblem,
-  startOver: boolean,
-  wiring: Wiring,
-): Promise<RunEnd> {
+async function work(run: RunSnapshot, wiring: Wiring): Promise<RunEnd> {
   if (wiring.live.stopped) return stoppedEnd(run);
-  if (startOver || problem.step === "start") {
-    return startSession(run, run.carried?.station === run.current, wiring);
-  }
-  if (problem.step === "validators") {
-    if (run.session === undefined) return startSession(run, run.carried?.station === run.current, wiring);
-    return validate(run, run.session, wiring);
-  }
-  if (run.session === undefined) return startSession(run, run.carried?.station === run.current, wiring);
-  const message =
-    problem.step === "session"
-      ? "Continue where you left off and finish reporting your outcome."
-      : resumeMessageFor(run);
-  return continueSession(run, { session: run.session, message }, wiring);
+  const { session, entry } = run;
+  if (session === undefined || entry?.message === undefined) return startSession(run, wiring);
+  return continueSession(run, { session, message: entry.message }, wiring);
 }
 
-/** Rebuild the message to send when retrying a failed resume. */
-function resumeMessageFor(run: RunSnapshot): string {
-  const lastAnswer = run.answers[run.current]?.at(-1);
-  if (run.carried?.station === run.current) {
-    if (lastAnswer === undefined || run.carried.answer === lastAnswer) return failureBlock(run.carried);
-  }
-  if (lastAnswer !== undefined) return lastAnswer;
-  if (run.carried !== undefined) return failureBlock(run.carried);
-  return "Continue where you left off and finish reporting your outcome.";
+/** What a session that died is told when it is resumed. */
+const GO_ON = "Continue where you left off and finish reporting your outcome.";
+
+/** The paused snapshot running again, set to repeat the step that broke or to start the station over in a new session. */
+function retriedSnapshot(run: RunSnapshot, { step }: RunProblem, startOver: boolean): RunSnapshot {
+  const rerun = run.entry?.rerun ?? false;
+  const stations = { ...run.stations, [run.current]: "running" as const };
+  const retried: RunSnapshot = { ...run, status: "running", stations, problem: undefined };
+  if (startOver) return { ...retried, session: undefined, entry: { rerun, message: undefined } };
+  if (step === "session") return { ...retried, entry: { rerun, message: GO_ON } };
+  return retried;
+}
+
+/** Repeat the step a retried run broke on, and drive the run on from there. */
+async function repeatStep(run: RunSnapshot, { step }: RunProblem, wiring: Wiring): Promise<RunEnd> {
+  if (step === "validators" && run.session !== undefined) return validate(run, run.session, wiring);
+  return work(run, wiring);
 }
 
 /** Send a message into an earlier session of the current station, and act on its report. */
@@ -454,9 +434,9 @@ async function continueSession(run: RunSnapshot, { session, message }: Resume, w
 }
 
 /** Run the current station in a new session, on its rerun settings when it failed before, and act on its report. */
-async function startSession(run: RunSnapshot, rerun: boolean, wiring: Wiring): Promise<RunEnd> {
-  const name = run.current;
-  const station = stationNamed(run.machine, name);
+async function startSession(run: RunSnapshot, wiring: Wiring): Promise<RunEnd> {
+  const station = stationNamed(run.machine, run.current);
+  const rerun = run.entry?.rerun ?? false;
   const runner = (rerun ? station.rerunRunner : undefined) ?? station.runner;
   const model = (rerun ? station.rerunModel : undefined) ?? station.model;
 
@@ -607,11 +587,13 @@ async function enter(visit: Visit, { host, live }: Pick<Wiring, "host" | "live">
 
 /** The snapshot with the visit's station current, running and counted as one more visit. */
 function enteredSnapshot({ run, station, resume }: Visit, enteredAt: number): RunSnapshot {
+  const rerun = run.stations[station] === "fail" || (resume !== undefined && run.entry?.rerun === true);
   return {
     ...run,
     status: "running",
     current: station,
     enteredAt,
+    entry: { rerun, message: resume?.message },
     stations: { ...run.stations, [station]: "running" },
     visits: { ...run.visits, [station]: (run.visits[station] ?? 0) + 1 },
     session: resume?.session,

@@ -383,6 +383,40 @@ describe("retrying a paused run", () => {
     assert.deepEqual(bench.calls[2], { runner: "fake", kind: "resume", prompt: "postgres", sessionId: "fake-1" });
   });
 
+  test("starts on the rerun runner after another station made the fix", async () => {
+    /** A station that failed earlier keeps its rerun settings, though the failure itself is settled by now. */
+    const m = machine({ review: { rerunRunner: "other", next: { fail: "fix" } }, fix: { next: { pass: "review" } } });
+    const bench = new Bench({ fake: [FAIL, PASS], other: [cannotStart(), PASS] });
+    await bench.start(m);
+    await bench.problem();
+    await bench.retry();
+    assert.deepEqual(bench.calls.map(({ runner }) => runner), ["fake", "fake", "other", "other"]);
+  });
+
+  test("sends the failure again, not an earlier answer, when the resume broke", async () => {
+    /** The session is told what it was about to be told (ADR-0013). */
+    const vc = hub({ passed: false, reason: "Lint is red", commands: [] });
+    const bench = new Bench({ fake: [ASK, PASS, cannotResume(), PASS] }, vc);
+    await bench.start(machine({ plan: { validators: ["pipeline"] } }));
+    await bench.answer("postgres");
+    await bench.problem();
+    await bench.retry();
+    assert.match(bench.calls[2]?.prompt ?? "", /Lint is red/);
+    assert.equal(bench.calls[3]?.prompt, bench.calls[2]?.prompt);
+  });
+
+  test("does not send an answer again that the dead session already got", async () => {
+    /** The session died after the answer reached it, so a later retry repeats only the words to go on. */
+    const bench = new Bench({ fake: [ASK, died(), cannotResume(), PASS] });
+    await bench.start(ONE);
+    await bench.answer("postgres");
+    await bench.retry();
+    await bench.problem();
+    await bench.retry();
+    assert.notEqual(bench.calls[2]?.prompt, "postgres");
+    assert.equal(bench.calls[3]?.prompt, bench.calls[2]?.prompt);
+  });
+
   test("does not run the session again when a validator broke", async () => {
     /** The station's work is done, so only the judging is repeated. */
     const bench = await pausedAtValidators(noBranch(), machine({ plan: { validators: ["pipeline"] } }));

@@ -38,6 +38,14 @@ export interface RunProblem {
   readonly timesInARow: number;
 }
 
+/** How the current station's session was set going, so a retry can do the same again (ADR-0013). */
+export interface StationEntry {
+  /** Whether the station runs on its rerun settings, because it failed earlier in the run. */
+  readonly rerun: boolean;
+  /** The message sent into the session being resumed, or `undefined` when the station starts a new one. */
+  readonly message: string | undefined;
+}
+
 /** Why the run came back, as the station that gets the failure is told it. */
 export interface CarriedFailure {
   /** The station that failed. */
@@ -72,6 +80,11 @@ export interface RunSnapshot {
    * by a version that did not record it.
    */
   readonly enteredAt: number | undefined;
+  /**
+   * How the current station's session was set going. Missing before the first
+   * station, and in a snapshot stored by a version that did not record it.
+   */
+  readonly entry?: StationEntry;
   /** How far each station got, keyed by station name. */
   readonly stations: Readonly<Record<string, StationState>>;
   /** How many times the run has entered each station, keyed by station name. */

@@ -233,6 +233,18 @@ describe("the message about a problem", () => {
     expect(it.problemMessage).toContain('"build"');
   });
 
+  test("says the session could not start when that broke", async ($, on) => {
+    /** The main agent learns which step to look into. */
+    const it = await runOf($, on, cannotStart());
+    expect(it.problemMessage).toMatch(/starting the session/i);
+  });
+
+  test("says the session could not be resumed when that broke", async ($, on) => {
+    /** A lost session reads differently from one that never started. */
+    const it = await runWithLostSession($, on);
+    expect(it.problemMessage).toMatch(/resuming the session/i);
+  });
+
   test("holds what was printed", async ($, on) => {
     /** The main agent gets the problem itself, not only that there is one. */
     const it = await runOf($, on, cannotStart());
