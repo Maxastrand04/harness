@@ -976,6 +976,124 @@ describe("an agent hook written wrong", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Harness hooks
+// ---------------------------------------------------------------------------
+
+const PREPARE_HOOK = { on: "enter", command: "prepare.sh" };
+const PUSH_HOOK = { on: "report", command: "push.sh" };
+const MERGE_HOOK = { on: "exit", command: "merge.sh" };
+
+/** The global config with these harness hooks defined, and `implement` listing `entries`. */
+function configWithHarnessHooks(defined: Json, entries: readonly unknown[] = []): Json {
+  const config = globalConfig();
+  config["harnessHooks"] = defined;
+  config["stations"].implement = { ...config["stations"].implement, harnessHooks: entries };
+  return config;
+}
+
+describe("harness hooks in the global config", () => {
+  test("reach the machine as written", async () => {
+    /** The snapshot then holds the hooks the run started with (ADR-0027). */
+    const hooks = { prepare: PREPARE_HOOK, push: { ...PUSH_HOOK, outcomes: ["pass", "fail", "halt"], onFail: "ignore" } };
+    const result = await load({ global: configWithHarnessHooks(hooks, ["prepare"]) });
+    assert.deepEqual(loaded(result).machine.harnessHooks, hooks);
+  });
+
+  test("reach the station as listed, overrides included", async () => {
+    /** Both forms of an entry are accepted in one list. */
+    const entries = ["push", { name: "prepare", onResume: false, onFail: "ignore" }, { name: "push", outcomes: ["halt"] }];
+    const result = await load({ global: configWithHarnessHooks({ prepare: PREPARE_HOOK, push: PUSH_HOOK }, entries) });
+    assert.deepEqual(loaded(result).machine.stations["implement"]?.harnessHooks, entries);
+  });
+
+  test("a station naming one the config does not define is a problem", async () => {
+    /** No run starts with a hook that can't run. */
+    const result = await load({ global: configWithHarnessHooks({ push: PUSH_HOOK }, ["push", "missing"]) });
+    assert.deepEqual(placed(result), [["unknown-harness-hook", "/stations/implement/harnessHooks/1"]]);
+  });
+
+  test("a station overriding one the config does not define is a problem", async () => {
+    /** The pointer leads to the name at fault. */
+    const result = await load({ global: configWithHarnessHooks({ push: PUSH_HOOK }, [{ name: "missing" }]) });
+    assert.deepEqual(placed(result), [["unknown-harness-hook", "/stations/implement/harnessHooks/0/name"]]);
+  });
+
+  test("a harness hook named like a built-in object property is still undefined", async () => {
+    /** Only names the config itself defines count. */
+    const result = await load({ global: configWithHarnessHooks({ push: PUSH_HOOK }, ["toString"]) });
+    assert.deepEqual(placed(result), [["unknown-harness-hook", "/stations/implement/harnessHooks/0"]]);
+  });
+
+  test("an enter hook that sets outcomes is a problem", async () => {
+    /** A station being entered has no outcome yet. A hook no station lists is checked too. */
+    const result = await load({ global: configWithHarnessHooks({ prepare: { ...PREPARE_HOOK, outcomes: ["pass"] } }) });
+    assert.deepEqual(placed(result), [["misplaced-hook-setting", "/harnessHooks/prepare/outcomes"]]);
+  });
+
+  test("a station setting outcomes on an enter hook is a problem", async () => {
+    /** An override follows the same rule as the definition. */
+    const result = await load({
+      global: configWithHarnessHooks({ prepare: PREPARE_HOOK }, [{ name: "prepare", outcomes: ["pass"] }]),
+    });
+    assert.deepEqual(placed(result), [["misplaced-hook-setting", "/stations/implement/harnessHooks/0/outcomes"]]);
+  });
+
+  for (const [moment, hook] of [["report", PUSH_HOOK], ["exit", MERGE_HOOK]] as const) {
+    test(`setting whether a hook runs on a continued session is a problem on ${moment}`, async () => {
+      /** The setting means something only as a station is entered. */
+      const result = await load({ global: configWithHarnessHooks({ late: { ...hook, onResume: true } }) });
+      assert.deepEqual(placed(result), [["misplaced-hook-setting", "/harnessHooks/late/onResume"]]);
+    });
+
+    test(`a station overriding whether a hook runs on a continued session is a problem on ${moment}`, async () => {
+      /** An override follows the same rule as the definition. */
+      const result = await load({
+        global: configWithHarnessHooks({ late: hook }, [{ name: "late", onResume: true }]),
+      });
+      assert.deepEqual(placed(result), [["misplaced-hook-setting", "/stations/implement/harnessHooks/0/onResume"]]);
+    });
+  }
+
+  const badHooks: [string, Json, string][] = [
+    ["an empty outcomes list", { ...PUSH_HOOK, outcomes: [] }, "/outcomes"],
+    ["an outcome that does not exist", { ...PUSH_HOOK, outcomes: ["pass", "paused"] }, "/outcomes/1"],
+    ["outcomes that are not a list", { ...PUSH_HOOK, outcomes: "pass" }, "/outcomes"],
+    ["a failure setting that does not exist", { ...PUSH_HOOK, onFail: "fail" }, "/onFail"],
+    ["a continued-session setting that is not true or false", { ...PREPARE_HOOK, onResume: "yes" }, "/onResume"],
+    ["a moment that does not exist", { ...PUSH_HOOK, on: "leave" }, "/on"],
+    ["no moment", { command: "push.sh" }, ""],
+    ["no command", { on: "report" }, ""],
+    ["an empty command", { ...PUSH_HOOK, command: "" }, "/command"],
+    ["a key hooks do not have", { ...PUSH_HOOK, event: "Stop" }, "/event"],
+  ];
+  for (const [what, hook, at] of badHooks) {
+    test(`a hook with ${what} is a problem`, async () => {
+      /** The loader checks what the schema says (ADR-0017). */
+      const result = await load({ global: configWithHarnessHooks({ hook }) });
+      assert.deepEqual(placed(result), [["schema", `/harnessHooks/hook${at}`]]);
+    });
+  }
+
+  const badEntries: [string, unknown, string][] = [
+    ["overrides the moment", { name: "push", on: "exit" }, "/on"],
+    ["overrides the command", { name: "push", command: "other.sh" }, "/command"],
+    ["sets an empty outcomes list", { name: "push", outcomes: [] }, "/outcomes"],
+    ["sets an outcome that does not exist", { name: "push", outcomes: ["stopped"] }, "/outcomes/0"],
+    ["sets a failure setting that does not exist", { name: "push", onFail: "fail" }, "/onFail"],
+    ["leaves out the name", { onFail: "ignore" }, ""],
+    ["is an empty name", "", ""],
+    ["is neither a name nor an object", 3, ""],
+  ];
+  for (const [what, entry, at] of badEntries) {
+    test(`a station's entry that ${what} is a problem`, async () => {
+      /** A station may change three settings and nothing else (ADR-0037). */
+      const result = await load({ global: configWithHarnessHooks({ push: PUSH_HOOK }, [entry]) });
+      assert.deepEqual(placed(result), [["schema", `/stations/implement/harnessHooks/0${at}`]]);
+    });
+  }
+});
+
+// ---------------------------------------------------------------------------
 // Reading the keybindings section on its own
 // ---------------------------------------------------------------------------
 
