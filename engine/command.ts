@@ -1,5 +1,5 @@
 import type { Host } from "../host/host.ts";
-import { finish } from "../host/process.ts";
+import { runShell } from "../host/process.ts";
 import type { ValidatorHandler, Verdict } from "./handler.ts";
 
 /**
@@ -16,7 +16,7 @@ export function commandHandler(command: string, host: Host): ValidatorHandler {
     requirement: `The command \`${command}\` must exit 0.`,
     commands: [command],
     async judge(): Promise<Verdict> {
-      const { exitCode } = await finish(host.startProcess("sh", ["-c", command]));
+      const { exitCode } = await runShell(command, host);
       if (exitCode === 0) return { passed: true };
       return { passed: false, reason: `The command \`${command}\` exited ${exitCode}`, commands: [command] };
     },

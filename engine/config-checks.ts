@@ -87,6 +87,13 @@ const visitLimit: Check = (value, at) =>
 
 const trueOrFalse: Check = (value, at) => (typeof value === "boolean" ? [] : wrong(at, "must be true or false"));
 
+/** One word out of a fixed set, which a wrong value's message lists. */
+function oneOf(...words: readonly [string, string, ...string[]]): Check {
+  const quoted = words.map((word) => `"${word}"`);
+  const message = `must be ${quoted.slice(0, -1).join(", ")} or ${quoted.at(-1)}`;
+  return (value, at) => (words.some((word) => word === value) ? [] : wrong(at, message));
+}
+
 /** A list whose every item passes `item`. `items` names them for the user. */
 function list(items: string, item: Check): Check {
   return (value, at) => {
@@ -142,8 +149,7 @@ const validator: Check = (value, at) => {
   return wrong(at, 'must be an object with either a "command" or a "ci" key');
 };
 
-const validatorFailAction: Check = (value, at) =>
-  value === "fail" || value === "halt" || value === "yolo" ? [] : wrong(at, 'must be "fail", "halt" or "yolo"');
+const validatorFailAction = oneOf("fail", "halt", "yolo");
 
 const runner = object({
   props: { allow: names, deny: names, extraFolders: names, budget: positiveNumber },
@@ -156,32 +162,23 @@ const agentHook = object({
   extra: false,
 });
 
-const hookMoment: Check = (value, at) =>
-  value === "enter" || value === "report" || value === "exit"
-    ? []
-    : wrong(at, 'must be "enter", "report" or "exit"');
+const anyOutcomes = list("outcomes", oneOf("pass", "fail", "halt"));
 
-const outcome: Check = (value, at) =>
-  value === "pass" || value === "fail" || value === "halt" ? [] : wrong(at, 'must be "pass", "fail" or "halt"');
+const outcomes: Check = (value, at) =>
+  Array.isArray(value) && value.length === 0 ? wrong(at, "must list at least one outcome") : anyOutcomes(value, at);
 
-const outcomes: Check = (value, at) => {
-  if (!Array.isArray(value)) return wrong(at, "must be a list of outcomes");
-  if (value.length === 0) return wrong(at, "must list at least one outcome");
-  return value.flatMap((entry, index) => outcome(entry, `${at}/${index}`));
-};
-
-const hookFailAction: Check = (value, at) =>
-  value === "halt" || value === "ignore" ? [] : wrong(at, 'must be "halt" or "ignore"');
+/** The settings a harness hook's definition and a station's override both accept (ADR-0037). */
+const hookSettings = { outcomes, onFail: oneOf("halt", "ignore"), onResume: trueOrFalse };
 
 const harnessHook = object({
   required: ["on", "command"],
-  props: { on: hookMoment, command: nonEmptyText, outcomes, onFail: hookFailAction, onResume: trueOrFalse },
+  props: { on: oneOf("enter", "report", "exit"), command: nonEmptyText, ...hookSettings },
   extra: false,
 });
 
 const harnessHookOverride = object({
   required: ["name"],
-  props: { name: nonEmptyText, outcomes, onFail: hookFailAction, onResume: trueOrFalse },
+  props: { name: nonEmptyText, ...hookSettings },
   extra: false,
 });
 
