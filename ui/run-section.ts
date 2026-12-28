@@ -1,5 +1,5 @@
-import type { RunSnapshot, StationState } from "../engine/snapshot.ts";
-import { STATION_LOOKS } from "./look.ts";
+import type { IgnoredHookFailure, RunSnapshot, StationState } from "../engine/snapshot.ts";
+import { PROBLEM_COLOUR, STATION_LOOKS } from "./look.ts";
 import type { Row, Section } from "./section.ts";
 
 /**
@@ -26,8 +26,15 @@ export function runSection(run: RunSnapshot | undefined, now: number): Section {
   return {
     title: run.machine.name,
     note: `${done} of ${names.length} done`,
-    rows: names.map((name) => stationRow(name, run.stations[name] ?? "pending", run.enteredAt, now)),
+    rows: names.flatMap((name) => [
+      stationRow(name, run.stations[name] ?? "pending", run.enteredAt, now),
+      ...(run.hookFailures?.[name] ?? []).map(hookFailureRow),
+    ]),
   };
+}
+
+function hookFailureRow({ hook }: IgnoredHookFailure): Row {
+  return { symbol: "✗", colour: PROBLEM_COLOUR, text: `  ${hook}`, note: "hook failed" };
 }
 
 function stationRow(name: string, state: StationState, enteredAt: number | undefined, now: number): Row {

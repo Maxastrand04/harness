@@ -5,6 +5,7 @@ import { checkGlobal, checkRepo } from "./config-checks.ts";
 import type { GlobalConfig, MachineSource, RepoConfig, RunnerSource } from "./config-checks.ts";
 import { globalConfigPath, readGlobalConfig, readJson, schemaProblems, withoutTrailingSlash } from "./config-files.ts";
 import {
+  harnessHookDefinitionProblems,
   inputClashProblems,
   machinePointer,
   nameProblems,
@@ -118,6 +119,7 @@ export async function loadConfig(options: LoadConfigOptions): Promise<LoadResult
   const config = globalFile.value as GlobalConfig;
   const repoConfig = (repoFile.value ?? {}) as RepoConfig;
   const globalProblems = [
+    ...harnessHookDefinitionProblems(globalPath, config.harnessHooks),
     ...Object.entries(config.stateMachines).flatMap(([name, source]) =>
       inputClashProblems(globalPath, `${machinePointer(name)}/inputs`, source.inputs),
     ),
@@ -215,7 +217,7 @@ export async function readKeybindings(host: Host): Promise<KeybindingsResult> {
 function buildMachine(
   name: string,
   source: MachineSource,
-  { stations, agentHooks, onValidatorFail, stationRules }: GlobalConfig,
+  { stations, agentHooks, harnessHooks, onValidatorFail, stationRules }: GlobalConfig,
   validators: StateMachine["validators"],
 ): StateMachine {
   const built: Record<string, StationDefinition> = {};
@@ -233,6 +235,7 @@ function buildMachine(
     inputs: { ...source.inputs },
     validators,
     ...(agentHooks === undefined ? {} : { agentHooks }),
+    ...(harnessHooks === undefined ? {} : { harnessHooks }),
     ...(stationRules === undefined ? {} : { stationRules }),
   };
 }

@@ -8,7 +8,7 @@ import { InputNameClashError } from "./errors/input-name-clash.ts";
 import { UnknownVersionControlError } from "./errors/unknown-version-control.ts";
 import { findInputClashes } from "./inputs.ts";
 import { RESUME } from "./machine.ts";
-import type { InputDeclaration, ValidatorDefinition } from "./machine.ts";
+import type { HarnessHook, HarnessHookSettings, HookMoment, InputDeclaration, ValidatorDefinition } from "./machine.ts";
 import { messageOf } from "./message.ts";
 
 /** Check that no two inputs in one `inputs` section map to the same environment variable. */
@@ -76,6 +76,7 @@ export async function nameProblems(lookup: NameLookup): Promise<NameProblem[]> {
     problems.push(...(await runnerProblems(name, station, lookup, askedRunners)));
     problems.push(...validatorProblems(name, station, validators));
     problems.push(...agentHookProblems(name, station, lookup));
+    problems.push(...harnessHookProblems(name, station, lookup));
   }
   return problems;
 }
@@ -180,6 +181,59 @@ function agentHookProblems(name: string, station: StationSource, lookup: NameLoo
       return [{ kind: "unsupported-agent-hook", pointer, message }];
     });
   });
+}
+
+/** Check that every harness hook definition only sets fields valid for its moment. */
+export function harnessHookDefinitionProblems(
+  file: string,
+  harnessHooks: Readonly<Record<string, HarnessHook>> | undefined,
+): ConfigProblem[] {
+  return Object.entries(harnessHooks ?? {}).flatMap(([name, hook]) =>
+    misplacedHookSettingProblems(hook.on, hook, `/harnessHooks/${escapePointer(name)}`, `Harness hook "${name}"`).map(
+      (problem) => ({ ...problem, file }),
+    ),
+  );
+}
+
+/** Check that every harness hook a station lists is defined, and its overrides fit the hook's moment. */
+function harnessHookProblems(name: string, station: StationSource, lookup: NameLookup): NameProblem[] {
+  const defined = lookup.config.harnessHooks ?? {};
+  return (station.harnessHooks ?? []).flatMap((entry, index): NameProblem[] => {
+    const entryAt = `${stationPointer(name)}/harnessHooks/${index}`;
+    const hookName = typeof entry === "string" ? entry : entry.name;
+    const hook = ownValue(defined, hookName);
+    if (hook === undefined) {
+      const pointer = typeof entry === "string" ? entryAt : `${entryAt}/name`;
+      const message = `Station "${name}" names the harness hook "${hookName}", which the harnessHooks section does not define`;
+      return [{ kind: "unknown-harness-hook", pointer, message }];
+    }
+    if (typeof entry === "string") return [];
+    return misplacedHookSettingProblems(hook.on, entry, entryAt, `Station "${name}" for harness hook "${hookName}"`);
+  });
+}
+
+function misplacedHookSettingProblems(
+  moment: HookMoment,
+  settings: HarnessHookSettings,
+  at: string,
+  subject: string,
+): NameProblem[] {
+  const problems: NameProblem[] = [];
+  if (moment === "enter" && settings.outcomes !== undefined) {
+    problems.push({
+      kind: "misplaced-hook-setting",
+      pointer: `${at}/outcomes`,
+      message: `${subject} sets "outcomes", which is only allowed on report and exit hooks`,
+    });
+  }
+  if (moment !== "enter" && settings.onResume !== undefined) {
+    problems.push({
+      kind: "misplaced-hook-setting",
+      pointer: `${at}/onResume`,
+      message: `${subject} sets "onResume", which is only allowed on enter hooks`,
+    });
+  }
+  return problems;
 }
 
 export function unknownMachine(file: string, name: string, available: readonly string[]): ConfigProblem {

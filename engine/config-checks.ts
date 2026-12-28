@@ -156,6 +156,41 @@ const agentHook = object({
   extra: false,
 });
 
+const hookMoment: Check = (value, at) =>
+  value === "enter" || value === "report" || value === "exit"
+    ? []
+    : wrong(at, 'must be "enter", "report" or "exit"');
+
+const outcome: Check = (value, at) =>
+  value === "pass" || value === "fail" || value === "halt" ? [] : wrong(at, 'must be "pass", "fail" or "halt"');
+
+const outcomes: Check = (value, at) => {
+  if (!Array.isArray(value)) return wrong(at, "must be a list of outcomes");
+  if (value.length === 0) return wrong(at, "must list at least one outcome");
+  return value.flatMap((entry, index) => outcome(entry, `${at}/${index}`));
+};
+
+const hookFailAction: Check = (value, at) =>
+  value === "halt" || value === "ignore" ? [] : wrong(at, 'must be "halt" or "ignore"');
+
+const harnessHook = object({
+  required: ["on", "command"],
+  props: { on: hookMoment, command: nonEmptyText, outcomes, onFail: hookFailAction, onResume: trueOrFalse },
+  extra: false,
+});
+
+const harnessHookOverride = object({
+  required: ["name"],
+  props: { name: nonEmptyText, outcomes, onFail: hookFailAction, onResume: trueOrFalse },
+  extra: false,
+});
+
+const harnessHookEntry: Check = (value, at) => {
+  if (typeof value === "string") return nonEmptyText(value, at);
+  if (isObject(value)) return harnessHookOverride(value, at);
+  return wrong(at, "must be a hook name or an object with a name");
+};
+
 const oneLine: Check = (value, at) =>
   isNonEmptyText(value) && !/[\r\n]/.test(value) ? [] : wrong(at, "must be a non-empty string on one line");
 
@@ -172,6 +207,7 @@ const station = object({
     rerunModel: nonEmptyText,
     allow: names,
     agentHooks: names,
+    harnessHooks: list("harness hook names or overrides", harnessHookEntry),
     validators: names,
     onValidatorFail: validatorFailAction,
   },
@@ -209,6 +245,7 @@ export const checkGlobal: Check = object({
     stations: object({ extra: station }),
     stateMachines: object({ extra: stateMachine }),
     agentHooks: object({ extra: agentHook }),
+    harnessHooks: object({ extra: harnessHook }),
     keybindings: object({ extra: anyText }),
     stationRules: names,
     onValidatorFail: validatorFailAction,

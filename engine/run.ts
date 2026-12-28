@@ -1,4 +1,5 @@
-import type { Host } from "../host/host.ts";
+import type { Host, ProcessEnvironment } from "../host/host.ts";
+import { finish } from "../host/process.ts";
 import { SessionDiedError } from "../runner/errors/session-died.ts";
 import { SessionFailedError } from "../runner/errors/session-failed.ts";
 import { distinctCalls } from "../runner/runner.ts";
@@ -12,6 +13,7 @@ import { NoPausedRunError } from "./errors/no-paused-run.ts";
 import { NoUnfinishedRunError } from "./errors/no-unfinished-run.ts";
 import { RunInProgressError } from "./errors/run-in-progress.ts";
 import { UnknownAgentHookError } from "./errors/unknown-agent-hook.ts";
+import { UnknownHarnessHookError } from "./errors/unknown-harness-hook.ts";
 import { UnknownInputError } from "./errors/unknown-input.ts";
 import { UnknownRunnerError } from "./errors/unknown-runner.ts";
 import { UnknownStationError } from "./errors/unknown-station.ts";
@@ -20,9 +22,20 @@ import { INPUT_NAME_PATTERN, findInputClashes, inputEnvironment } from "./inputs
 import { LiveRun } from "./live.ts";
 import { messageOf } from "./message.ts";
 import { RESUME, stationNamed } from "./machine.ts";
-import type { AgentHook, Outcome, StateMachine } from "./machine.ts";
+import type { AgentHook, HarnessHook, HookMoment, Outcome, StateMachine } from "./machine.ts";
 import { failureBlock, stationPrompt } from "./prompt.ts";
-import type { AnsweredQuestion, CarriedFailure, ProblemStep, RunOutcome, RunProblem, RunSnapshot, SessionRef } from "./snapshot.ts";
+import type {
+  AnsweredQuestion,
+  BrokenHook,
+  CarriedFailure,
+  IgnoredHookFailure,
+  ProblemStep,
+  RunOutcome,
+  RunProblem,
+  RunSnapshot,
+  SessionRef,
+  StationResult,
+} from "./snapshot.ts";
 import { requireVersionControls, runValidators, validatorBriefs } from "./validator.ts";
 import type { ValidatorBrief, ValidatorFailure } from "./validator.ts";
 
@@ -147,7 +160,38 @@ export class Engine {
   async answer(request: AnswerRequest): Promise<ActiveRun> {
     return this.inTurn(async () => {
       if (this.working.has(request.id)) throw new NoHaltedRunError(request.id);
-      return this.launch(await visitAfterAnswer(request, this.host, this.versionControls), request.runners);
+      const run = await this.host.loadSnapshot(request.id);
+      if (run?.status !== "halted" || run.session === undefined) throw new NoHaltedRunError(request.id);
+      requireRunners(run.machine, request.runners);
+      requireVersionControls(run.machine, this.versionControls);
+
+      if (run.haltedOn.length === 0) {
+        const visit: Visit = {
+          run: withAnswer(run, request.answer),
+          station: run.current,
+          resume: { session: run.session, message: request.answer },
+        };
+        return this.launch(visit, request.runners);
+      }
+
+      const wiring = this.wiringFor(run, request.runners, undefined);
+      const result: StationResult = {
+        outcome: "fail",
+        reason: "",
+        question: undefined,
+        validators: run.haltedOn,
+        answer: request.answer,
+      };
+      const answered: RunSnapshot = {
+        ...run,
+        status: "running",
+        stations: { ...run.stations, [run.current]: "running" },
+        question: undefined,
+        haltedOn: [],
+        result,
+      };
+      await record(answered, wiring.host);
+      return this.track(run.id, runFromExit(answered, result, run.session, 0, wiring), wiring.live);
     });
   }
 
@@ -173,7 +217,7 @@ export class Engine {
       const wiring = this.wiringFor(run, request.runners, run.problem);
       const retried = retriedSnapshot(run, run.problem, request.startOver);
       await record(retried, wiring.host);
-      return this.track(run.id, repeatStep(retried, run.problem, wiring), wiring.live);
+      return this.track(run.id, repeatStep(retried, run.problem, request.startOver, wiring), wiring.live);
     });
   }
 
@@ -210,7 +254,7 @@ export class Engine {
 
     const entered = await enter(visit, wiring);
     if (entered === undefined) return { id, finished: Promise.resolve(stoppedEnd(visit.run)) };
-    return this.track(id, work(entered, wiring), wiring.live);
+    return this.track(id, runFromEnter(entered, 0, wiring), wiring.live);
   }
 
   /** What the run is driven through from here on, with a live run of its own. */
@@ -295,29 +339,6 @@ function firstVisit(id: string, { machine, inputs }: Pick<StartRequest, "machine
   return { run, station: machine.start, resume: undefined };
 }
 
-/**
- * Where the user's answer takes a halted run. A station's own question resumes
- * its session (ADR-0013), and a validator halt follows its fail transition (ADR-0020).
- */
-async function visitAfterAnswer(
-  request: AnswerRequest,
-  host: Host,
-  versionControls: VersionControlTable,
-): Promise<Visit> {
-  const { id, answer, runners } = request;
-  const run = await host.loadSnapshot(id);
-  if (run?.status !== "halted" || run.session === undefined) throw new NoHaltedRunError(id);
-  requireRunners(run.machine, runners);
-  requireVersionControls(run.machine, versionControls);
-
-  const { session, haltedOn } = run;
-  if (haltedOn.length === 0) {
-    return { run: withAnswer(run, answer), station: run.current, resume: { session, message: answer } };
-  }
-  const cleared: RunSnapshot = { ...run, question: undefined, haltedOn: [] };
-  return visitAfterFailure(cleared, { reason: undefined, validators: haltedOn, answer }, session);
-}
-
 /** Where the current station's fail transition takes the run. A missing one means the same session (ADR-0020). */
 function visitAfterFailure(run: RunSnapshot, failure: StationFailure, session: SessionRef): Visit {
   const carried: CarriedFailure = { station: run.current, ...failure };
@@ -367,7 +388,14 @@ async function visitStation(visit: Visit, wiring: Wiring): Promise<RunEnd> {
   if (atVisitLimit(visit)) return endAtVisitLimit(visit, wiring);
   const entered = await enter(visit, wiring);
   if (entered === undefined) return stoppedEnd(visit.run);
-  return work(entered, wiring);
+  return runFromEnter(entered, 0, wiring);
+}
+
+/** Run the station's enter hooks from `startPosition`, then let its session work. */
+async function runFromEnter(run: RunSnapshot, startPosition: number, wiring: Wiring): Promise<RunEnd> {
+  const hooked = await runHooks(run, "enter", undefined, startPosition, wiring);
+  if (hooked.kind !== "ok") return hooked.end;
+  return work(hooked.run, wiring);
 }
 
 /** Let the station the run has entered do its work, and drive the run on from there. */
@@ -386,14 +414,30 @@ function retriedSnapshot(run: RunSnapshot, { step }: RunProblem, startOver: bool
   const rerun = run.entry?.rerun ?? false;
   const stations = { ...run.stations, [run.current]: "running" as const };
   const retried: RunSnapshot = { ...run, status: "running", stations, problem: undefined };
-  if (startOver) return { ...retried, session: undefined, entry: { rerun, message: undefined } };
+  if (startOver) return { ...retried, session: undefined, entry: { rerun, message: undefined }, result: undefined };
   if (step === "session") return { ...retried, entry: { rerun, message: GO_ON } };
   return retried;
 }
 
 /** Repeat the step a retried run broke on, and drive the run on from there. */
-async function repeatStep(run: RunSnapshot, { step }: RunProblem, wiring: Wiring): Promise<RunEnd> {
-  if (step === "validators" && run.session !== undefined) return validate(run, run.session, wiring);
+async function repeatStep(run: RunSnapshot, problem: RunProblem, startOver: boolean, wiring: Wiring): Promise<RunEnd> {
+  if (startOver) {
+    if (problem.step === "hook" && problem.hook?.moment === "enter") {
+      return runFromEnter(run, problem.hook.position, wiring);
+    }
+    return work(run, wiring);
+  }
+  if (problem.step === "hook" && problem.hook !== undefined) {
+    const { moment, position } = problem.hook;
+    if (moment === "enter") return runFromEnter(run, position, wiring);
+    if (moment === "report" && run.session !== undefined && run.result !== undefined) {
+      return runFromReport(run, run.result, run.session, position, wiring);
+    }
+    if (moment === "exit" && run.session !== undefined && run.result !== undefined) {
+      return runFromExit(run, run.result, run.session, position, wiring);
+    }
+  }
+  if (problem.step === "validators" && run.session !== undefined) return validate(run, run.session, wiring);
   return work(run, wiring);
 }
 
@@ -446,33 +490,44 @@ async function startSession(run: RunSnapshot, wiring: Wiring): Promise<RunEnd> {
   return follow(run, report, { id: report.sessionId, runner, model }, wiring);
 }
 
-/** Take the current station's report to the next station, a halt, or the end of the run. */
+/** Take the current station's report to its report hooks, validators, exit hooks and next step. */
 async function follow(run: RunSnapshot, report: StationReport, session: SessionRef, wiring: Wiring): Promise<RunEnd> {
   if (wiring.live.stopped) return stoppedEnd(run);
+  const result: StationResult = {
+    outcome: report.result,
+    reason: report.reason,
+    question: report.question,
+    validators: [],
+    answer: undefined,
+  };
   const reported: RunSnapshot = {
     ...run,
     session,
     stations: { ...run.stations, [run.current]: report.result },
     denied: deniedAfter(run, report.denied),
+    result,
   };
-  if (report.result === "halt") return halt(reported, report.question ?? report.reason, wiring);
-  if (report.result === "fail") return followFail(reported, report.reason, session, wiring);
-  return validate(reported, session, wiring);
+  return runFromReport(reported, result, session, 0, wiring);
+}
+
+/** Run the station's report hooks from `startPosition`, then validators or exit hooks. */
+async function runFromReport(
+  run: RunSnapshot,
+  result: StationResult,
+  session: SessionRef,
+  startPosition: number,
+  wiring: Wiring,
+): Promise<RunEnd> {
+  const hooked = await runHooks(run, "report", result.outcome, startPosition, wiring);
+  if (hooked.kind !== "ok") return hooked.end;
+  if (result.outcome === "pass") return validate(hooked.run, session, wiring);
+  return runFromExit(hooked.run, result, session, 0, wiring);
 }
 
 /** The run's denied calls, with those of the current station's latest visit added under its name. */
 function deniedAfter(run: RunSnapshot, added: readonly DeniedCall[]): RunSnapshot["denied"] {
   if (added.length === 0) return run.denied;
   return { ...run.denied, [run.current]: distinctCalls([...(run.denied[run.current] ?? []), ...added]) };
-}
-
-/** Act on a fail the current station reported itself. With no fail transition, the run ends. */
-async function followFail(run: RunSnapshot, reason: string, session: SessionRef, wiring: Wiring): Promise<RunEnd> {
-  const failure: StationFailure = { reason, validators: [], answer: undefined };
-  if (stationNamed(run.machine, run.current).next.fail === undefined) {
-    return end(withFailure(run, { station: run.current, ...failure }), "fail", undefined, wiring);
-  }
-  return visitStation(visitAfterFailure(run, failure, session), wiring);
 }
 
 /** Judge the current station's pass, and take the run where its validators send it. */
@@ -487,17 +542,116 @@ async function validate(run: RunSnapshot, session: SessionRef, wiring: Wiring): 
   wiring.prior = undefined;
   const station = stationNamed(run.machine, run.current);
   if (failures.length === 0) {
-    const passed: RunSnapshot = { ...run, stations: { ...run.stations, [run.current]: "pass" } };
-    const next = station.next.pass;
-    if (next === undefined) return end(passed, "pass", undefined, wiring);
-    return visitStation({ run: { ...passed, carried: undefined }, station: next, resume: undefined }, wiring);
+    const result: StationResult = { outcome: "pass", reason: run.result?.reason ?? "", question: undefined, validators: [], answer: undefined };
+    const passed: RunSnapshot = { ...run, stations: { ...run.stations, [run.current]: "pass" }, result };
+    return runFromExit(passed, result, session, 0, wiring);
   }
   if (station.onValidatorFail === "halt") {
+    const question = validatorQuestion(run.current, failures);
+    const result: StationResult = { outcome: "halt", reason: run.result?.reason ?? "", question, validators: failures, answer: undefined };
     const stations = { ...run.stations, [run.current]: "halt" as const };
-    return halt({ ...run, stations, haltedOn: failures }, validatorQuestion(run.current, failures), wiring);
+    return runFromExit({ ...run, stations, haltedOn: failures, result }, result, session, 0, wiring);
   }
-  const failure: StationFailure = { reason: undefined, validators: failures, answer: undefined };
-  return visitStation(visitAfterFailure(run, failure, session), wiring);
+  const result: StationResult = { outcome: "fail", reason: "", question: undefined, validators: failures, answer: undefined };
+  return runFromExit({ ...run, result }, result, session, 0, wiring);
+}
+
+/** Run the station's exit hooks from `startPosition`, then follow the final outcome. */
+async function runFromExit(
+  run: RunSnapshot,
+  result: StationResult,
+  session: SessionRef,
+  startPosition: number,
+  wiring: Wiring,
+): Promise<RunEnd> {
+  const hooked = await runHooks(run, "exit", result.outcome, startPosition, wiring);
+  if (hooked.kind !== "ok") return hooked.end;
+  const after = hooked.run;
+  if (result.outcome === "halt") {
+    const stations = { ...after.stations, [after.current]: "halt" as const };
+    return halt({ ...after, stations, haltedOn: result.validators }, result.question ?? result.reason, wiring);
+  }
+  if (result.outcome === "pass") {
+    const passed: RunSnapshot = { ...after, stations: { ...after.stations, [after.current]: "pass" } };
+    const next = stationNamed(passed.machine, passed.current).next.pass;
+    if (next === undefined) return end(passed, "pass", undefined, wiring);
+    return visitStation({ run: { ...passed, carried: undefined, result: undefined }, station: next, resume: undefined }, wiring);
+  }
+  const fromValidators = result.validators.length > 0;
+  const failure: StationFailure = {
+    reason: fromValidators ? undefined : result.reason,
+    validators: result.validators,
+    answer: result.answer,
+  };
+  if (!fromValidators && stationNamed(after.machine, after.current).next.fail === undefined) {
+    return end(withFailure(after, { station: after.current, ...failure }), "fail", undefined, wiring);
+  }
+  return visitStation(visitAfterFailure(after, failure, session), wiring);
+}
+
+type HookRunOutcome =
+  | { readonly kind: "ok"; readonly run: RunSnapshot }
+  | { readonly kind: "paused"; readonly end: RunEnd }
+  | { readonly kind: "stopped"; readonly end: RunEnd };
+
+/** Run every harness hook of the current station for `moment`, starting at `startPosition`. */
+async function runHooks(
+  run: RunSnapshot,
+  moment: HookMoment,
+  outcome: Outcome | undefined,
+  startPosition: number,
+  wiring: Wiring,
+): Promise<HookRunOutcome> {
+  const entries = stationNamed(run.machine, run.current).harnessHooks ?? [];
+  const isResume = run.session !== undefined && run.entry?.message !== undefined;
+  let current = run;
+  for (let position = startPosition; position < entries.length; position += 1) {
+    if (wiring.live.stopped) return { kind: "stopped", end: stoppedEnd(current) };
+    const entry = entries[position]!;
+    const name = typeof entry === "string" ? entry : entry.name;
+    const hook = harnessHookNamed(current.machine, name);
+    if (hook.on !== moment) continue;
+    const onResume = (typeof entry === "object" ? entry.onResume : undefined) ?? hook.onResume ?? true;
+    const outcomes = (typeof entry === "object" ? entry.outcomes : undefined) ?? hook.outcomes ?? ["pass"];
+    const onFail = (typeof entry === "object" ? entry.onFail : undefined) ?? hook.onFail ?? "halt";
+    if (moment === "enter" && isResume && !onResume) continue;
+    if (moment !== "enter" && (outcome === undefined || !outcomes.includes(outcome))) continue;
+
+    const environment: ProcessEnvironment = {
+      HARNESS_STATION: current.current,
+      HARNESS_OUTCOME: moment === "enter" ? undefined : outcome,
+    };
+    const { text, exitCode } = await finish(wiring.host.startProcess("sh", ["-c", hook.command], environment));
+    if (wiring.live.stopped) return { kind: "stopped", end: stoppedEnd(current) };
+    if (exitCode === 0) {
+      wiring.prior = undefined;
+      continue;
+    }
+    const printed = text !== "" ? text : `Exited with code ${exitCode}.`;
+    if (onFail === "ignore") {
+      wiring.prior = undefined;
+      current = withIgnoredHookFailure(current, { hook: name, printed });
+      await record(current, wiring.host);
+      continue;
+    }
+    const broken: BrokenHook = { name, moment, position };
+    return { kind: "paused", end: await pause(current, "hook", printed, wiring, broken) };
+  }
+  return { kind: "ok", run: current };
+}
+
+function withIgnoredHookFailure(run: RunSnapshot, failure: IgnoredHookFailure): RunSnapshot {
+  const existing = run.hookFailures?.[run.current] ?? [];
+  return { ...run, hookFailures: { ...run.hookFailures, [run.current]: [...existing, failure] } };
+}
+
+function withoutStationHookFailures(
+  hookFailures: RunSnapshot["hookFailures"],
+  station: string,
+): RunSnapshot["hookFailures"] {
+  if (hookFailures === undefined || !Object.hasOwn(hookFailures, station)) return hookFailures;
+  const rest = Object.fromEntries(Object.entries(hookFailures).filter(([name]) => name !== station));
+  return Object.keys(rest).length === 0 ? undefined : rest;
 }
 
 /** A session that gave no report, and the step to blame unless the session had already got going. */
@@ -516,14 +670,28 @@ function pauseOnError({ run, step, error, runsOn }: BrokenSession, wiring: Wirin
 }
 
 /** Pause in the current station until the problem is fixed and retried. */
-function pause(run: RunSnapshot, step: ProblemStep, printed: string, wiring: Wiring): Promise<RunEnd> {
+function pause(
+  run: RunSnapshot,
+  step: ProblemStep,
+  printed: string,
+  wiring: Wiring,
+  hook?: BrokenHook,
+): Promise<RunEnd> {
   const { prior } = wiring;
-  const same = prior !== undefined && prior.station === run.current && prior.step === step;
+  const sameHook =
+    step !== "hook" ||
+    (prior?.hook !== undefined &&
+      hook !== undefined &&
+      prior.hook.moment === hook.moment &&
+      prior.hook.position === hook.position &&
+      prior.hook.name === hook.name);
+  const same = prior !== undefined && prior.station === run.current && prior.step === step && sameHook;
   const problem: RunProblem = {
     station: run.current,
     step,
     printed,
     timesInARow: same ? prior.timesInARow + 1 : 1,
+    ...(hook === undefined ? {} : { hook }),
   };
   const stations = { ...run.stations, [run.current]: "paused" as const };
   return stopMoving({ ...run, status: "paused", stations, problem, question: undefined }, "paused", wiring);
@@ -571,6 +739,13 @@ function agentHookNamed({ agentHooks = {} }: StateMachine, name: string): AgentH
   return hook;
 }
 
+/** The machine's harness hook with this name. Throws `UnknownHarnessHookError` when it defines none. */
+function harnessHookNamed({ harnessHooks = {} }: StateMachine, name: string): HarnessHook {
+  const hook = Object.hasOwn(harnessHooks, name) ? harnessHooks[name] : undefined;
+  if (hook === undefined) throw new UnknownHarnessHookError(name);
+  return hook;
+}
+
 /** Enter the visit's station, and save and show the run there, unless the run was stopped meanwhile. */
 async function enter(visit: Visit, { host, live }: Pick<Wiring, "host" | "live">): Promise<RunSnapshot | undefined> {
   const now = await host.now();
@@ -583,12 +758,15 @@ async function enter(visit: Visit, { host, live }: Pick<Wiring, "host" | "live">
 /** The snapshot with the visit's station current, running and counted as one more visit. */
 function enteredSnapshot({ run, station, resume }: Visit, enteredAt: number): RunSnapshot {
   const rerun = run.stations[station] === "fail" || (resume !== undefined && run.entry?.rerun === true);
+  const hookFailures = withoutStationHookFailures(run.hookFailures, station);
   return {
     ...run,
     status: "running",
     current: station,
     enteredAt,
     entry: { rerun, message: resume?.message },
+    result: undefined,
+    ...(hookFailures === undefined ? { hookFailures: undefined } : { hookFailures }),
     stations: { ...run.stations, [station]: "running" },
     visits: { ...run.visits, [station]: (run.visits[station] ?? 0) + 1 },
     session: resume?.session,
@@ -648,6 +826,7 @@ function requireStartable(
   requireStations(machine);
   requireValidators(machine);
   requireAgentHooks(machine);
+  requireHarnessHooks(machine);
   requireVersionControls(machine, versionControls);
   requireInputNames(machine);
   requireInputs(machine, inputs);
@@ -683,6 +862,14 @@ function requireValidators(machine: StateMachine): void {
 function requireAgentHooks(machine: StateMachine): void {
   for (const station of Object.values(machine.stations)) {
     for (const name of station.agentHooks ?? []) agentHookNamed(machine, name);
+  }
+}
+
+function requireHarnessHooks(machine: StateMachine): void {
+  for (const station of Object.values(machine.stations)) {
+    for (const entry of station.harnessHooks ?? []) {
+      harnessHookNamed(machine, typeof entry === "string" ? entry : entry.name);
+    }
   }
 }
 
