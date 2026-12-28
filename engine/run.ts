@@ -121,6 +121,7 @@ export class Engine {
    * @throws {UnknownStationError} The machine's `start` or a station's `next` names a station it does not define.
    * @throws {UnknownValidatorError} A station names a validator the machine does not define.
    * @throws {UnknownAgentHookError} A station names an agent hook the machine does not define.
+   * @throws {UnknownHarnessHookError} A station names a harness hook the machine does not define.
    * @throws {UnknownVersionControlError} A CI validator of the machine names a module the engine was not given.
    */
   async start(request: StartRequest): Promise<ActiveRun> {

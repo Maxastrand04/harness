@@ -1,5 +1,5 @@
 import { INPUT_NAME_PATTERN } from "./inputs.ts";
-import type { AgentHook, InputDeclaration, StationDefinition, ValidatorDefinition, ValidatorFailAction } from "./machine.ts";
+import type { AgentHook, HarnessHook, InputDeclaration, StationDefinition, ValidatorDefinition, ValidatorFailAction } from "./machine.ts";
 
 /** One runner's entry in the global config, before its missing lists are filled in. */
 export interface RunnerSource {
@@ -31,6 +31,7 @@ export interface GlobalConfig {
   readonly stateMachines: Readonly<Record<string, MachineSource>>;
   readonly keybindings?: Readonly<Record<string, string>>;
   readonly agentHooks?: Readonly<Record<string, AgentHook>>;
+  readonly harnessHooks?: Readonly<Record<string, HarnessHook>>;
   readonly onValidatorFail?: ValidatorFailAction;
   readonly stationRules?: readonly string[];
   readonly hosts?: Readonly<Record<string, unknown>>;

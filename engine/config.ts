@@ -51,6 +51,8 @@ export type ConfigProblemKind =
   | "unknown-validator"
   | "unknown-agent-hook"
   | "unsupported-agent-hook"
+  | "unknown-harness-hook"
+  | "misplaced-hook-setting"
   | "unknown-version-control"
   | "reserved-station-name"
   | "input-name-clash";

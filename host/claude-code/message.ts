@@ -42,6 +42,7 @@ const STEP_DESCRIPTIONS: Readonly<Record<ProblemStep, string>> = {
   resume: "resuming the session",
   session: "running the session",
   validators: "running the validators",
+  hook: "running a harness hook",
 };
 
 /** From this many breaks in a row on, the main agent asks the user instead of trying another fix. */
