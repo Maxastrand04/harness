@@ -214,7 +214,11 @@ export class Engine {
       const wiring = this.wiringFor(run, request.runners, run.problem);
       const retried = retriedSnapshot(run, run.problem, request.startOver);
       await record(retried, wiring.host);
-      return this.track(run.id, repeatStep(retried, run.problem, request.startOver, wiring), wiring.live);
+      const sessionLost = run.problem.step === "resume" && run.session === undefined;
+      const ending = sessionLost
+        ? retryLostSession(retried, request.startOver, wiring)
+        : repeatStep(retried, run.problem, request.startOver, wiring);
+      return this.track(run.id, ending, wiring.live);
     });
   }
 
@@ -503,15 +507,20 @@ async function repeatStep(
   startOver: boolean,
   wiring: Wiring,
 ): Promise<RunEnd> {
-  if (startOver) return runFromEnter(run, 0, wiring);
-  if (hook?.moment === "enter") return runFromEnter(run, hook.position, wiring);
+  if (hook?.moment === "enter") return runFromEnter(run, startOver ? 0 : hook.position, wiring);
   if (hook?.moment === "report" && isReported(run)) return runFromReport(run, hook.position, wiring);
   if (hook?.moment === "exit" && isReported(run)) return runFromExit(run, hook.position, wiring);
   if (step === "validators" && run.session !== undefined) return validate(run, run.session, wiring);
-  if (step === "resume" && run.session === undefined) {
-    return pause(run, { step: "resume", printed: NO_SESSION_PROBLEM }, wiring);
-  }
   return work(run, wiring);
+}
+
+/**
+ * Retry a station whose session was never recorded. Only starting over can run
+ * it, and does so from its enter hooks, since the host may have died in one.
+ */
+function retryLostSession(run: RunSnapshot, startOver: boolean, wiring: Wiring): Promise<RunEnd> {
+  if (startOver) return runFromEnter(run, 0, wiring);
+  return pause(run, { step: "resume", printed: NO_SESSION_PROBLEM }, wiring);
 }
 
 /** Send a message into an earlier session of the current station, and act on its report. */
