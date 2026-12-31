@@ -143,7 +143,7 @@ function runnerOn(host: FakeHost, changes: Partial<RunnerSettings> = {}): Runner
 
 /** Run one station on a scripted session and give back its report. */
 function report(script: Script, changes: Partial<RunnerSettings> = {}, allow: string[] = []): Promise<StationReport> {
-  return runnerOn(new FakeHost(script), changes).run({ prompt: "Do it.", model: "sonnet", allow, commands: [], agentHooks: [] });
+  return runnerOn(new FakeHost(script), changes).run({ prompt: "Do it.", model: "sonnet", allow, commands: [], agentHooks: [], onSession() {} });
 }
 
 async function denied(script: Script, changes: Partial<RunnerSettings> = {}, allow: string[] = []): Promise<readonly DeniedCall[]> {
@@ -158,7 +158,7 @@ async function startArgs(
   agentHooks: AgentHook[] = [],
 ): Promise<readonly string[]> {
   const host = new FakeHost(session());
-  await runnerOn(host, changes).run({ prompt: "Do it.", model: "sonnet", allow, commands, agentHooks });
+  await runnerOn(host, changes).run({ prompt: "Do it.", model: "sonnet", allow, commands, agentHooks, onSession() {} });
   return host.started[0]?.args ?? [];
 }
 
@@ -170,7 +170,7 @@ async function resumeArgs(
   agentHooks: AgentHook[] = [],
 ): Promise<readonly string[]> {
   const host = new FakeHost(session());
-  await runnerOn(host, changes).resume({ sessionId: SESSION, prompt: "Use Postgres.", model: "sonnet", allow, commands, agentHooks });
+  await runnerOn(host, changes).resume({ sessionId: SESSION, prompt: "Use Postgres.", model: "sonnet", allow, commands, agentHooks, onSession() {} });
   return host.started[0]?.args ?? [];
 }
 
@@ -213,7 +213,7 @@ describe("starting a Claude session", () => {
   test("starts the claude command", async () => {
     /** A station runs in Claude Code. */
     const host = new FakeHost(session());
-    await runnerOn(host).run({ prompt: "Do it.", model: "sonnet", allow: [], commands: [], agentHooks: [] });
+    await runnerOn(host).run({ prompt: "Do it.", model: "sonnet", allow: [], commands: [], agentHooks: [], onSession() {} });
     assert.deepEqual(host.started.map((process) => process.command), ["claude"]);
   });
 
@@ -708,7 +708,7 @@ describe("resuming a Claude session", () => {
   test("returns the resumed session's report", async () => {
     /** The engine gets the outcome the session reached after the answer. */
     const runner = runnerOn(new FakeHost(session({ ...PASS, reason: "used Postgres" })));
-    const resumed = await runner.resume({ sessionId: SESSION, prompt: "Use Postgres.", model: "sonnet", allow: [], commands: [], agentHooks: [] });
+    const resumed = await runner.resume({ sessionId: SESSION, prompt: "Use Postgres.", model: "sonnet", allow: [], commands: [], agentHooks: [], onSession() {} });
     assert.equal(resumed.reason, "used Postgres");
   });
 
@@ -722,14 +722,14 @@ describe("resuming a Claude session", () => {
       startup_failure_reason: "resume_target_not_found",
     });
     const runner = runnerOn(new FakeHost({ lines: [line, last], exit: 1 }));
-    const error = await failure(runner.resume({ sessionId: SESSION, prompt: "Go on.", model: "sonnet", allow: [], commands: [], agentHooks: [] }));
+    const error = await failure(runner.resume({ sessionId: SESSION, prompt: "Go on.", model: "sonnet", allow: [], commands: [], agentHooks: [], onSession() {} }));
     assert.equal(error.printed, line);
   });
 
   test("fails when Claude starts a different session", async () => {
     /** A fresh session's report never stands in for the one asked for (ADR-0013). */
     const runner = runnerOn(new FakeHost(session(PASS, {}, "11111111-1111-4111-8111-111111111111")));
-    await failure(runner.resume({ sessionId: SESSION, prompt: "Go on.", model: "sonnet", allow: [], commands: [], agentHooks: [] }));
+    await failure(runner.resume({ sessionId: SESSION, prompt: "Go on.", model: "sonnet", allow: [], commands: [], agentHooks: [], onSession() {} }));
   });
 });
 
@@ -737,7 +737,7 @@ describe("a model Claude rejects", () => {
   test("fails the session, naming the model", async () => {
     /** The user learns which model to fix in the config. */
     const runner = runnerOn(new FakeHost(modelRejected()));
-    const error = await failure(runner.run({ prompt: "Do it.", model: "no-such-model", allow: [], commands: [], agentHooks: [] }));
+    const error = await failure(runner.run({ prompt: "Do it.", model: "no-such-model", allow: [], commands: [], agentHooks: [], onSession() {} }));
     assert.match(error.message, /no-such-model/);
   });
 
@@ -777,6 +777,7 @@ describe("a session that crashes", () => {
       allow: [],
       commands: [],
       agentHooks: [],
+      onSession() {},
     });
     assert.equal((await death(resumed)).sessionId, SESSION);
   });

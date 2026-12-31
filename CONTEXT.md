@@ -100,6 +100,10 @@ _Avoid_: Rerun, answer, restart
 A **Retry** that runs the station in a new session instead of the one it had, done only once the user has agreed.
 _Avoid_: Restart, reset
 
+**Recovery**:
+What the engine does when a **Host** starts and finds a **Run** marked as running with nothing working on it: it resumes the **Station**'s **Runner** session, or pauses the run on a **Problem**; not counted as a station visit.
+_Avoid_: Retry (someone asks for a retry), restart, restore
+
 **Stopped**:
 How a run ended when the user ended it, instead of a station's **Outcome** ending it.
 _Avoid_: Cancelled, killed, aborted
@@ -134,7 +138,7 @@ _Avoid_: Retry count, max loops
 - A **Host** serves one project folder
 - A **Run** has one id, made when it starts, which names it wherever it is stored, answered, ended or reported
 - A **State machine** declares zero or more **Inputs**; a **Run** gets a value for every required one and for none the **State machine** does not declare
-- A **Run** reads one **Global config** and the **Repo config** of the repo it runs in; its **State machine** stays as it was at the start, while the **Runner** settings are read again at every answer
+- A **Run** reads one **Global config** and the **Repo config** of the repo it runs in; its **State machine** stays as it was at the start, while the **Runner** settings are read again at every answer, **Retry** and recovery after a **Host** restart
 - A **Host** tells the **Main agent** when a **Run** halts, pauses or ends
 - A **Problem** goes to the **Main agent**, which may fix it and **Retry**; a **Halt**'s question goes to the user, and the **Main agent** only passes the answer on
 - A **Paused** run has exactly one **Problem**

@@ -87,6 +87,18 @@ export interface RetryRequest {
   readonly runners: RunnerTable;
 }
 
+/** What `Engine.recover` needs to carry on a run whose host died. */
+export interface RecoverRequest {
+  /**
+   * Build the runner table for the run's state machine from the config as it is
+   * now (ADR-0027). The engine calls it only when there is a session to resume.
+   *
+   * @param machine The state machine's name.
+   * @returns Every runner a station may name. A rejection pauses the run on a problem that holds the error's message.
+   */
+  readonly loadRunners: (machine: string) => Promise<RunnerTable>;
+}
+
 /** A run on its way, as the engine hands it over while its stations still work. */
 export interface ActiveRun {
   /** The run's id, which names it wherever it is stored, answered, ended or reported. */
@@ -204,6 +216,19 @@ export class Engine {
       await record(retried, wiring.host);
       return this.track(run.id, repeatStep(retried, run.problem, request.startOver, wiring), wiring.live);
     });
+  }
+
+  /**
+   * Carry on the folder's run after the host died in the middle of a station.
+   * Call it once, when the host starts. Resumes the station's runner session in
+   * the background, or pauses the run on a problem, saving and sending progress
+   * at every transition (ADR-0008).
+   *
+   * @param request How to build the runner table.
+   * @returns The run's id and a promise of where the run stops next, or `undefined` when the folder has no run to recover.
+   */
+  async recover(request: RecoverRequest): Promise<ActiveRun | undefined> {
+    throw new Error("Not implemented");
   }
 
   /**
@@ -461,6 +486,7 @@ async function continueSession(run: RunSnapshot, { session, message }: Resume, w
       allow: stationNamed(run.machine, name).allow ?? [],
       commands: commandsFor(run, briefsFor(run, wiring)),
       agentHooks: agentHooksFor(run),
+      onSession() {},
     });
   } catch (error) {
     return pauseOnError({ run, step: "resume", error, runsOn: session }, wiring);
@@ -490,6 +516,7 @@ async function startSession(run: RunSnapshot, wiring: Wiring): Promise<RunEnd> {
       allow: station.allow ?? [],
       commands: commandsFor(run, briefs),
       agentHooks: agentHooksFor(run),
+      onSession() {},
     });
   } catch (error) {
     return pauseOnError({ run, step: "start", error, runsOn: { runner, model } }, wiring);

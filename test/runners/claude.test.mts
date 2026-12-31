@@ -23,7 +23,7 @@ import type { ScriptedApi, Turn } from "./scripted-claude-api.mts";
 // ---------------------------------------------------------------------------
 
 const MODEL = "claude-haiku-5-5";
-const REQUEST: StationRequest = { prompt: "Follow the script.", model: MODEL, allow: [], commands: [], agentHooks: [] };
+const REQUEST: StationRequest = { prompt: "Follow the script.", model: MODEL, allow: [], commands: [], agentHooks: [], onSession() {} };
 const PASS: Turn = { report: { result: "pass", reason: "scripted", question: null } };
 const UNLISTED = "harness-unlisted-command --now";
 

@@ -73,6 +73,15 @@ export interface StationRequest {
   readonly commands: readonly string[];
   /** The agent hooks the session runs with, beside any the user has set in the CLI itself. */
   readonly agentHooks: readonly AgentHook[];
+  /**
+   * Tell the engine which session the station runs in. The runner calls it once,
+   * as soon as its CLI has given the session's id and while the session still
+   * works, so that a host that dies later can find the session again (ADR-0008).
+   *
+   * @param sessionId The session's id, as the report will give it.
+   * @returns Nothing. The runner does not wait for the engine to save it.
+   */
+  readonly onSession: (sessionId: string) => void;
 }
 
 /** What a runner needs to continue a station's earlier session with a new message. */
@@ -89,6 +98,15 @@ export interface ResumeRequest {
   readonly commands: readonly string[];
   /** The agent hooks the session runs with, beside any the user has set in the CLI itself. */
   readonly agentHooks: readonly AgentHook[];
+  /**
+   * Tell the engine which session the station runs in. The runner calls it once,
+   * as soon as its CLI has given the session's id and while the session still
+   * works, so that a host that dies later can find the session again (ADR-0008).
+   *
+   * @param sessionId The session's id, as the report will give it.
+   * @returns Nothing. The runner does not wait for the engine to save it.
+   */
+  readonly onSession: (sessionId: string) => void;
 }
 
 /**

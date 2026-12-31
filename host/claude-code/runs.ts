@@ -103,6 +103,18 @@ export class Runs {
   }
 
   /**
+   * Carry on the project folder's run when an earlier session died while one of
+   * its stations worked. Call it once, when the session starts. Reads the runner
+   * settings from the config again (ADR-0027), then leaves the run working in
+   * the background.
+   *
+   * @returns Resolves once the run is working again or paused, or at once when there is nothing to recover.
+   */
+  async recover(): Promise<void> {
+    throw new Error("Not implemented");
+  }
+
+  /**
    * End a run the user no longer wants, whether it is working, halted or paused.
    *
    * @param id The run's id.
