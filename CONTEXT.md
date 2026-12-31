@@ -138,7 +138,7 @@ _Avoid_: Retry count, max loops
 - A **Host** serves one project folder
 - A **Run** has one id, made when it starts, which names it wherever it is stored, answered, ended or reported
 - A **State machine** declares zero or more **Inputs**; a **Run** gets a value for every required one and for none the **State machine** does not declare
-- A **Run** reads one **Global config** and the **Repo config** of the repo it runs in; its **State machine** stays as it was at the start, while the **Runner** settings are read again at every answer, **Retry** and recovery after a **Host** restart
+- A **Run** reads one **Global config** and the **Repo config** of the repo it runs in; its **State machine** stays as it was at the start, while the **Runner** settings are read again at every answer, **Retry** and **Recovery**
 - A **Host** tells the **Main agent** when a **Run** halts, pauses or ends
 - A **Problem** goes to the **Main agent**, which may fix it and **Retry**; a **Halt**'s question goes to the user, and the **Main agent** only passes the answer on
 - A **Paused** run has exactly one **Problem**

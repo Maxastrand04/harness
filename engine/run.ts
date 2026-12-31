@@ -115,7 +115,7 @@ export class Engine {
   private readonly host: Host;
   private readonly versionControls: VersionControlTable;
   private readonly working = new Map<string, WorkingRun>();
-  /** Settles once the latest `start`, `answer`, `retry` or `end` is done. */
+  /** Settles once the latest `start`, `answer`, `retry`, `recover` or `end` is done. */
   private lastTurn: Promise<unknown> = Promise.resolve();
 
   /**
@@ -236,33 +236,21 @@ export class Engine {
       const run = await this.host.loadUnfinished();
       if (run?.status !== "running" || this.working.has(run.id)) return undefined;
 
-      if (run.session === undefined) {
-        const wiring = this.wiringFor(run, {}, undefined);
-        const stopped = await pause(run, { step: "resume", printed: NO_SESSION_PROBLEM }, wiring);
-        return { id: run.id, finished: Promise.resolve(stopped) };
-      }
+      if (run.session === undefined) return this.pauseRecovery(run, NO_SESSION_PROBLEM);
 
-      const toResume: RunSnapshot =
-        run.entry?.message !== undefined
-          ? run
-          : { ...run, entry: { rerun: run.entry?.rerun ?? false, message: GO_ON } };
-
+      const messagePending = run.entry?.message !== undefined;
+      const toResume = messagePending ? run : withMessage(run, GO_ON);
       let runners: RunnerTable;
       try {
         runners = await request.loadRunners(run.machine.name);
         requireRunners(run.machine, runners);
         requireVersionControls(run.machine, this.versionControls);
       } catch (error) {
-        const wiring = this.wiringFor(toResume, {}, undefined);
-        const stopped = await pause(toResume, { step: "resume", printed: messageOf(error) }, wiring);
-        return { id: run.id, finished: Promise.resolve(stopped) };
+        return this.pauseRecovery(toResume, messageOf(error));
       }
 
       const wiring = this.wiringFor(toResume, runners, undefined);
-      const ending =
-        run.entry?.message !== undefined
-          ? runFromEnter(toResume, 0, wiring)
-          : continueSession(toResume, { session: run.session, message: GO_ON }, wiring);
+      const ending = messagePending ? runFromEnter(toResume, 0, wiring) : work(toResume, wiring);
       return this.track(run.id, ending, wiring.live);
     });
   }
@@ -285,7 +273,13 @@ export class Engine {
     });
   }
 
-  /** Let one `start`, `answer`, `retry` or `end` through at a time, so each one sees the runs as the one before it left them. */
+  /** Pause a run whose session cannot be resumed after the host died. */
+  private async pauseRecovery(run: RunSnapshot, printed: string): Promise<ActiveRun> {
+    const stopped = await pause(run, { step: "resume", printed }, this.wiringFor(run, {}, undefined));
+    return { id: run.id, finished: Promise.resolve(stopped) };
+  }
+
+  /** Let one `start`, `answer`, `retry`, `recover` or `end` through at a time, so each one sees the runs as the one before it left them. */
   private inTurn<T>(work: () => Promise<T>): Promise<T> {
     const turn = this.lastTurn.then(work);
     this.lastTurn = turn.catch(() => {});
@@ -424,6 +418,11 @@ function withFailedValidatorsAnswered(run: RunSnapshot, session: SessionRef, ans
   };
 }
 
+/** The snapshot with the message its session still has to get, or none once the session has it. */
+function withMessage(run: RunSnapshot, message: string | undefined): RunSnapshot {
+  return { ...run, entry: { rerun: run.entry?.rerun ?? false, message } };
+}
+
 function withStationState<R extends RunSnapshot>(run: R, state: StationState): R {
   return { ...run, stations: { ...run.stations, [run.current]: state } };
 }
@@ -482,19 +481,16 @@ const NO_SESSION_PROBLEM =
 
 /** The paused snapshot running again, set to repeat the step that broke or to start the station over in a new session. */
 function retriedSnapshot(run: RunSnapshot, { step }: RunProblem, startOver: boolean): RunSnapshot {
-  const rerun = run.entry?.rerun ?? false;
   const retried: RunSnapshot = { ...withStationState(run, "running"), status: "running", problem: undefined };
   if (startOver) {
     return {
-      ...retried,
+      ...withMessage(retried, undefined),
       session: undefined,
-      entry: { rerun, message: undefined },
       result: undefined,
       hookFailures: withoutStationHookFailures(run.hookFailures, run.current),
     };
   }
-  if (step === "session") return { ...retried, entry: { rerun, message: GO_ON } };
-  return retried;
+  return step === "session" ? withMessage(retried, GO_ON) : retried;
 }
 
 /**
@@ -523,13 +519,45 @@ function retryLostSession(run: RunSnapshot, startOver: boolean, wiring: Wiring):
   return pause(run, { step: "resume", printed: NO_SESSION_PROBLEM }, wiring);
 }
 
+/** Saves a station's run once, as soon as its runner tells which session it works in (ADR-0008). */
+interface SessionNotice {
+  /** Takes the session's id from the runner. */
+  readonly onSession: (sessionId: string) => void;
+  /** Resolves to the run as last saved, once no save is under way. Rejects when the save failed, unless the run was stopped. */
+  saved(): Promise<RunSnapshot>;
+}
+
+/** Listen for the station's session. `started` gives the run to save for an id, or `undefined` when the id is not the station's. */
+function sessionNotice(
+  run: RunSnapshot,
+  started: (sessionId: string) => RunSnapshot | undefined,
+  { host, live }: Wiring,
+): SessionNotice {
+  let recorded: RunSnapshot | undefined;
+  let saving: Promise<void> = Promise.resolve();
+  return {
+    onSession(sessionId) {
+      if (recorded !== undefined || live.stopped) return;
+      recorded = started(sessionId);
+      if (recorded === undefined) return;
+      saving = record(recorded, host);
+      allowUnheard(saving);
+    },
+    async saved() {
+      try {
+        await saving;
+      } catch (error) {
+        if (!live.stopped) throw error;
+      }
+      return recorded ?? run;
+    },
+  };
+}
+
 /** Send a message into an earlier session of the current station, and act on its report. */
 async function continueSession(run: RunSnapshot, { session, message }: Resume, wiring: Wiring): Promise<RunEnd> {
   const name = run.current;
-  let recorded: RunSnapshot = run;
-  let noted = false;
-  let saving: Promise<void> = Promise.resolve();
-  let saveError: unknown;
+  const notice = sessionNotice(run, (id) => (id === session.id ? withMessage(run, undefined) : undefined), wiring);
   let report: StationReport;
   try {
     report = await runnerNamed(session.runner, wiring).resume({
@@ -539,22 +567,13 @@ async function continueSession(run: RunSnapshot, { session, message }: Resume, w
       allow: stationNamed(run.machine, name).allow ?? [],
       commands: commandsFor(run, briefsFor(run, wiring)),
       agentHooks: agentHooksFor(run),
-      onSession(id) {
-        if (noted || wiring.live.stopped || id !== session.id) return;
-        noted = true;
-        recorded = { ...run, entry: { rerun: run.entry?.rerun ?? false, message: undefined } };
-        saving = record(recorded, wiring.host).catch((error) => {
-          saveError = error;
-        });
-      },
+      onSession: notice.onSession,
     });
   } catch (error) {
-    await saving;
+    await Promise.allSettled([notice.saved()]);
     return pauseOnError({ run, step: "resume", error, runsOn: session }, wiring);
   }
-  await saving;
-  if (wiring.live.stopped) return stoppedEnd(recorded);
-  if (saveError !== undefined) throw saveError;
+  const recorded = await notice.saved();
   if (report.sessionId !== session.id) {
     const printed = `Station "${name}" asked to resume session "${session.id}" but the runner reported "${report.sessionId}"`;
     return pause(run, { step: "resume", printed }, wiring);
@@ -570,10 +589,7 @@ async function startSession(run: RunSnapshot, wiring: Wiring): Promise<RunEnd> {
   const runner = (rerun ? station.rerunRunner : undefined) ?? station.runner;
   const model = (rerun ? station.rerunModel : undefined) ?? station.model;
 
-  let recorded: RunSnapshot = run;
-  let noted = false;
-  let saving: Promise<void> = Promise.resolve();
-  let saveError: unknown;
+  const notice = sessionNotice(run, (id) => ({ ...run, session: { id, runner, model } }), wiring);
   let report: StationReport;
   try {
     const briefs = briefsFor(run, wiring);
@@ -584,22 +600,13 @@ async function startSession(run: RunSnapshot, wiring: Wiring): Promise<RunEnd> {
       allow: station.allow ?? [],
       commands: commandsFor(run, briefs),
       agentHooks: agentHooksFor(run),
-      onSession(id) {
-        if (noted || wiring.live.stopped) return;
-        noted = true;
-        recorded = { ...run, session: { id, runner, model } };
-        saving = record(recorded, wiring.host).catch((error) => {
-          saveError = error;
-        });
-      },
+      onSession: notice.onSession,
     });
   } catch (error) {
-    await saving;
+    await Promise.allSettled([notice.saved()]);
     return pauseOnError({ run, step: "start", error, runsOn: { runner, model } }, wiring);
   }
-  await saving;
-  if (wiring.live.stopped) return stoppedEnd(recorded);
-  if (saveError !== undefined) throw saveError;
+  const recorded = await notice.saved();
   wiring.prior = undefined;
   return follow(recorded, report, { id: report.sessionId, runner, model }, wiring);
 }

@@ -39,6 +39,11 @@ function messageIn(line: string): Message | undefined {
   }
 }
 
+/** Whether the message says Claude has no session with the id it was asked to resume. */
+function refusesResume(message: Message): boolean {
+  return message["startup_failure_reason"] === UNKNOWN_SESSION;
+}
+
 /**
  * Read a `claude` process to its end. Call it on every process the runner
  * starts, before asking anything about how the session went.
@@ -67,7 +72,7 @@ export async function readSession(
     }
     if (typeof message["session_id"] === "string") {
       sessionId = message["session_id"];
-      if (!notified && message["startup_failure_reason"] !== UNKNOWN_SESSION) {
+      if (!notified && !refusesResume(message)) {
         notified = true;
         onSession?.(sessionId);
       }
@@ -126,7 +131,7 @@ export function modelRejected(output: SessionOutput): boolean {
  * @returns `true` when there is no session to continue.
  */
 export function sessionUnknown(output: SessionOutput): boolean {
-  return output.closing?.["startup_failure_reason"] === UNKNOWN_SESSION;
+  return output.closing !== undefined && refusesResume(output.closing);
 }
 
 /**

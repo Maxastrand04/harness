@@ -11,8 +11,8 @@ import type { Host } from "../host.ts";
 
 /**
  * The one way into the engine for everything in the mod that starts, answers,
- * retries or ends a run, such as the slash command, the agent tools and the
- * pane. Holds the session's one engine (ADR-0024).
+ * retries, recovers or ends a run, such as the slash command, the agent tools
+ * and the pane. Holds the session's one engine (ADR-0024).
  */
 export class Runs {
   private readonly host: Host;
