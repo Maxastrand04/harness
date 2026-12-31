@@ -57,7 +57,7 @@ function problemLines(run: RunSnapshot): string[] {
   const step = stepDescription(problem);
   return [
     `Run ${run.id} (${run.machine.name}) paused on a problem at station "${station}" while ${step}.`,
-    problem?.printed ?? "No output was captured.",
+    problem?.printed || "No output was captured.",
     whoFixesLine(problem),
     "Ask the user first if the fix changes the spec, changes a project record, or is destructive.",
     ...(problem?.step === "resume" ? [START_OVER_LINE] : []),

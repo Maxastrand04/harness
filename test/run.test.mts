@@ -3523,6 +3523,20 @@ describe("a hook that fails on halt", () => {
     assert.deepEqual(env.host.log, ["prepare", "session build", "prepare", "prepare", "session build"]);
   });
 
+  test("on enter runs an earlier new-sessions-only hook when the station starts over", async () => {
+    /** A hook skipped on the continued session still runs once the retry starts a fresh one. */
+    const env = hookEnv("halt", "pass");
+    env.host.exits.set("check", [0, 1, 0]);
+    const hooks = {
+      setup: enterHook("setup", { onResume: false }),
+      check: enterHook("check"),
+    };
+    await env.start(hookMachine(hooks, { build: { harnessHooks: ["setup", "check"] } }));
+    await env.answer("this one");
+    await env.retry(true);
+    assert.deepEqual(env.host.log, ["setup", "check", "session build", "check", "setup", "check", "session build"]);
+  });
+
   for (const moment of ["report", "exit"] as const) {
     test(`on ${moment} leaves the enter hooks out when the station starts over`, async () => {
       /** Starting over is not a new visit, so only the work and what follows it repeat. */
@@ -3565,6 +3579,39 @@ describe("a hook that fails on ignore", () => {
     await env.start(hookMachine({ prepare: enterHook("prepare", { onFail: "ignore" }) }, { build }));
     const shown = (run: RunSnapshot): boolean => (run.hookFailures?.["build"] ?? []).length > 0;
     assert.deepEqual([env.host.saves.some(shown), shown(env.latest())], [true, false]);
+  });
+
+  test("is dropped when the station starts over", async () => {
+    /** A fresh session does not keep ignored failures from the abandoned attempt. */
+    const env = hookEnv("pass", "pass");
+    env.host.exits.set("broken", [1, 0]);
+    env.host.exits.set("warn", [1, 0]);
+    const hooks = {
+      warn: reportHook("warn", { onFail: "ignore" }),
+      broken: reportHook("broken"),
+    };
+    await env.start(hookMachine(hooks, { build: { harnessHooks: ["warn", "broken"] } }));
+    assert.equal(env.latest().hookFailures?.["build"]?.length, 1);
+    await env.retry(true);
+    assert.equal(env.latest().hookFailures, undefined);
+  });
+
+  test("keeps the station running while report and exit hooks are still going", async () => {
+    /** A station does not show pass before its validators and exit hooks finish. */
+    const env = hookEnv("pass");
+    env.host.exits.set("warnReport", [1]);
+    env.host.exits.set("warnExit", [1]);
+    const hooks = {
+      warnReport: reportHook("warnReport", { onFail: "ignore" }),
+      warnExit: exitHook("warnExit", { onFail: "ignore" }),
+    };
+    await env.start(hookMachine(hooks, { build: { harnessHooks: ["warnReport", "warnExit"] } }));
+    const midRunSaves = env.host.saves.filter((run) => run.status === "running" && run.hookFailures?.["build"] !== undefined);
+    assert.deepEqual(
+      midRunSaves.map((run) => run.stations["build"]),
+      ["running", "running"],
+    );
+    assert.equal(env.latest().stations["build"], "pass");
   });
 });
 

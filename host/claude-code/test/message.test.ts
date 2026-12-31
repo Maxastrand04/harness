@@ -55,4 +55,16 @@ describe("the message about a run paused on a harness hook", () => {
     });
     expect(runMessage(run)).toContain("running a harness hook");
   });
+
+  test("falls back when nothing was printed", () => {
+    /** An empty printed string gets the same fallback as missing output. */
+    const run = pausedWith({
+      station: "build",
+      step: "hook",
+      printed: "",
+      timesInARow: 1,
+      hook: { name: "push-work", moment: "report", position: 0 },
+    });
+    expect(runMessage(run)).toContain("No output was captured.");
+  });
 });

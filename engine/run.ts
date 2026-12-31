@@ -202,7 +202,7 @@ export class Engine {
       const wiring = this.wiringFor(run, request.runners, run.problem);
       const retried = retriedSnapshot(run, run.problem, request.startOver);
       await record(retried, wiring.host);
-      return this.track(run.id, repeatStep(retried, run.problem, wiring), wiring.live);
+      return this.track(run.id, repeatStep(retried, run.problem, request.startOver, wiring), wiring.live);
     });
   }
 
@@ -419,7 +419,15 @@ const GO_ON = "Continue where you left off and finish reporting your outcome.";
 function retriedSnapshot(run: RunSnapshot, { step }: RunProblem, startOver: boolean): RunSnapshot {
   const rerun = run.entry?.rerun ?? false;
   const retried: RunSnapshot = { ...withStationState(run, "running"), status: "running", problem: undefined };
-  if (startOver) return { ...retried, session: undefined, entry: { rerun, message: undefined }, result: undefined };
+  if (startOver) {
+    return {
+      ...retried,
+      session: undefined,
+      entry: { rerun, message: undefined },
+      result: undefined,
+      hookFailures: withoutStationHookFailures(run.hookFailures, run.current),
+    };
+  }
   if (step === "session") return { ...retried, entry: { rerun, message: GO_ON } };
   return retried;
 }
@@ -428,8 +436,13 @@ function retriedSnapshot(run: RunSnapshot, { step }: RunProblem, startOver: bool
  * Repeat the step a retried run broke on, and drive the run on from there. A
  * station that starts over has no session, so all but its enter hooks lead to new work.
  */
-async function repeatStep(run: RunSnapshot, { step, hook }: RunProblem, wiring: Wiring): Promise<RunEnd> {
-  if (hook?.moment === "enter") return runFromEnter(run, hook.position, wiring);
+async function repeatStep(
+  run: RunSnapshot,
+  { step, hook }: RunProblem,
+  startOver: boolean,
+  wiring: Wiring,
+): Promise<RunEnd> {
+  if (hook?.moment === "enter") return runFromEnter(run, startOver ? 0 : hook.position, wiring);
   if (hook?.moment === "report" && isReported(run)) return runFromReport(run, hook.position, wiring);
   if (hook?.moment === "exit" && isReported(run)) return runFromExit(run, hook.position, wiring);
   if (step === "validators" && run.session !== undefined) return validate(run, run.session, wiring);
@@ -496,7 +509,7 @@ async function follow(run: RunSnapshot, report: StationReport, session: SessionR
     answer: undefined,
   };
   const denied = deniedAfter(run, report.denied);
-  return runFromReport({ ...withStationState(run, report.result), session, denied, result }, 0, wiring);
+  return runFromReport({ ...run, session, denied, result }, 0, wiring);
 }
 
 /** Run the station's report hooks from `startPosition`, then validators or exit hooks. */
@@ -526,12 +539,12 @@ async function validate(run: RunSnapshot, session: SessionRef, wiring: Wiring): 
   const reported = { ...run, session };
   const judged = { reason: run.result?.reason ?? "", question: undefined, validators: failures, answer: undefined };
   if (failures.length === 0) {
-    return runFromExit({ ...withStationState(reported, "pass"), result: { ...judged, outcome: "pass" } }, 0, wiring);
+    return runFromExit({ ...reported, result: { ...judged, outcome: "pass" } }, 0, wiring);
   }
   if (stationNamed(run.machine, run.current).onValidatorFail === "halt") {
     const question = validatorQuestion(run.current, failures);
     const result: StationResult = { ...judged, outcome: "halt", question };
-    return runFromExit({ ...withStationState(reported, "halt"), result }, 0, wiring);
+    return runFromExit({ ...reported, result }, 0, wiring);
   }
   return runFromExit({ ...reported, result: { ...judged, outcome: "fail" } }, 0, wiring);
 }
