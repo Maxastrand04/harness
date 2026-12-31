@@ -32,6 +32,7 @@ export const register: Register = (on) => {
     control.runs = runs;
     control.chords = await loadKeybindings(host, (text) => void $.ui.toast(text));
     await restoreRun($, projectFolder);
+    await runs.recover();
     keepTimerTicking($);
 
     await $.command.register(RUN_COMMAND);

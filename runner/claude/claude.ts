@@ -174,7 +174,7 @@ async function runSession(
   const permissions = permissionsFor(settings, [...request.allow, ...rulesFor(request.commands)]);
   const home = await host.homeFolder();
   const args = argumentsFor(settings, permissions, home, request, resumed);
-  const output = await readSession(host.startProcess(COMMAND, args));
+  const output = await readSession(host.startProcess(COMMAND, args), request.onSession);
   const sessionId = usableSession(output, request.model, resumed);
   const denied = deniedCalls(output, permissions, { home, project: output.cwd });
 

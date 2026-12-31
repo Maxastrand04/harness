@@ -44,10 +44,15 @@ function messageIn(line: string): Message | undefined {
  * starts, before asking anything about how the session went.
  *
  * @param process The running process.
+ * @param onSession Called once as soon as Claude prints a started session's id.
  * @returns What it printed and how it exited.
  */
-export async function readSession(process: HostProcess): Promise<SessionOutput> {
+export async function readSession(
+  process: HostProcess,
+  onSession?: (sessionId: string) => void,
+): Promise<SessionOutput> {
   let sessionId: string | undefined;
+  let notified = false;
   let cwd = "";
   let closing: Message | undefined;
   let lastLine = "";
@@ -60,7 +65,13 @@ export async function readSession(process: HostProcess): Promise<SessionOutput> 
       stray.push(line);
       continue;
     }
-    if (typeof message["session_id"] === "string") sessionId = message["session_id"];
+    if (typeof message["session_id"] === "string") {
+      sessionId = message["session_id"];
+      if (!notified && message["startup_failure_reason"] !== UNKNOWN_SESSION) {
+        notified = true;
+        onSession?.(sessionId);
+      }
+    }
     if (message["type"] === "system" && typeof message["cwd"] === "string") cwd = message["cwd"];
     if (message["type"] === "result") closing = message;
   }

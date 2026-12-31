@@ -228,7 +228,39 @@ export class Engine {
    * @returns The run's id and a promise of where the run stops next, or `undefined` when the folder has no run to recover.
    */
   async recover(request: RecoverRequest): Promise<ActiveRun | undefined> {
-    throw new Error("Not implemented");
+    return this.inTurn(async () => {
+      const run = await this.host.loadUnfinished();
+      if (run?.status !== "running" || this.working.has(run.id)) return undefined;
+
+      if (run.session === undefined) {
+        const wiring = this.wiringFor(run, {}, undefined);
+        const stopped = await pause(run, { step: "resume", printed: NO_SESSION_PROBLEM }, wiring);
+        return { id: run.id, finished: Promise.resolve(stopped) };
+      }
+
+      const toResume: RunSnapshot =
+        run.entry?.message !== undefined
+          ? run
+          : { ...run, entry: { rerun: run.entry?.rerun ?? false, message: GO_ON } };
+
+      let runners: RunnerTable;
+      try {
+        runners = await request.loadRunners(run.machine.name);
+        requireRunners(run.machine, runners);
+        requireVersionControls(run.machine, this.versionControls);
+      } catch (error) {
+        const wiring = this.wiringFor(toResume, {}, undefined);
+        const stopped = await pause(toResume, { step: "resume", printed: messageOf(error) }, wiring);
+        return { id: run.id, finished: Promise.resolve(stopped) };
+      }
+
+      const wiring = this.wiringFor(toResume, runners, undefined);
+      const ending =
+        run.entry?.message !== undefined
+          ? runFromEnter(toResume, 0, wiring)
+          : continueSession(toResume, { session: run.session, message: GO_ON }, wiring);
+      return this.track(run.id, ending, wiring.live);
+    });
   }
 
   /**
@@ -440,6 +472,10 @@ async function work(run: RunSnapshot, wiring: Wiring): Promise<RunEnd> {
 /** What a session that died is told when it is resumed. */
 const GO_ON = "Continue where you left off and finish reporting your outcome.";
 
+/** Why a recovered station with no recorded session cannot be resumed by a plain retry. */
+const NO_SESSION_PROBLEM =
+  "The station stopped before its session was recorded, so there is no session to resume. Starting over will run it in a new session.";
+
 /** The paused snapshot running again, set to repeat the step that broke or to start the station over in a new session. */
 function retriedSnapshot(run: RunSnapshot, { step }: RunProblem, startOver: boolean): RunSnapshot {
   const rerun = run.entry?.rerun ?? false;
@@ -467,16 +503,24 @@ async function repeatStep(
   startOver: boolean,
   wiring: Wiring,
 ): Promise<RunEnd> {
-  if (hook?.moment === "enter") return runFromEnter(run, startOver ? 0 : hook.position, wiring);
+  if (startOver) return runFromEnter(run, 0, wiring);
+  if (hook?.moment === "enter") return runFromEnter(run, hook.position, wiring);
   if (hook?.moment === "report" && isReported(run)) return runFromReport(run, hook.position, wiring);
   if (hook?.moment === "exit" && isReported(run)) return runFromExit(run, hook.position, wiring);
   if (step === "validators" && run.session !== undefined) return validate(run, run.session, wiring);
+  if (step === "resume" && run.session === undefined) {
+    return pause(run, { step: "resume", printed: NO_SESSION_PROBLEM }, wiring);
+  }
   return work(run, wiring);
 }
 
 /** Send a message into an earlier session of the current station, and act on its report. */
 async function continueSession(run: RunSnapshot, { session, message }: Resume, wiring: Wiring): Promise<RunEnd> {
   const name = run.current;
+  let recorded: RunSnapshot = run;
+  let noted = false;
+  let saving: Promise<void> = Promise.resolve();
+  let saveError: unknown;
   let report: StationReport;
   try {
     report = await runnerNamed(session.runner, wiring).resume({
@@ -486,17 +530,28 @@ async function continueSession(run: RunSnapshot, { session, message }: Resume, w
       allow: stationNamed(run.machine, name).allow ?? [],
       commands: commandsFor(run, briefsFor(run, wiring)),
       agentHooks: agentHooksFor(run),
-      onSession() {},
+      onSession(id) {
+        if (noted || wiring.live.stopped || id !== session.id) return;
+        noted = true;
+        recorded = { ...run, entry: { rerun: run.entry?.rerun ?? false, message: undefined } };
+        saving = record(recorded, wiring.host).catch((error) => {
+          saveError = error;
+        });
+      },
     });
   } catch (error) {
+    await saving;
     return pauseOnError({ run, step: "resume", error, runsOn: session }, wiring);
   }
+  await saving;
+  if (wiring.live.stopped) return stoppedEnd(recorded);
+  if (saveError !== undefined) throw saveError;
   if (report.sessionId !== session.id) {
     const printed = `Station "${name}" asked to resume session "${session.id}" but the runner reported "${report.sessionId}"`;
     return pause(run, { step: "resume", printed }, wiring);
   }
   wiring.prior = undefined;
-  return follow(run, report, session, wiring);
+  return follow(recorded, report, session, wiring);
 }
 
 /** Run the current station in a new session, on its rerun settings when it failed before, and act on its report. */
@@ -506,6 +561,10 @@ async function startSession(run: RunSnapshot, wiring: Wiring): Promise<RunEnd> {
   const runner = (rerun ? station.rerunRunner : undefined) ?? station.runner;
   const model = (rerun ? station.rerunModel : undefined) ?? station.model;
 
+  let recorded: RunSnapshot = run;
+  let noted = false;
+  let saving: Promise<void> = Promise.resolve();
+  let saveError: unknown;
   let report: StationReport;
   try {
     const briefs = briefsFor(run, wiring);
@@ -516,13 +575,24 @@ async function startSession(run: RunSnapshot, wiring: Wiring): Promise<RunEnd> {
       allow: station.allow ?? [],
       commands: commandsFor(run, briefs),
       agentHooks: agentHooksFor(run),
-      onSession() {},
+      onSession(id) {
+        if (noted || wiring.live.stopped) return;
+        noted = true;
+        recorded = { ...run, session: { id, runner, model } };
+        saving = record(recorded, wiring.host).catch((error) => {
+          saveError = error;
+        });
+      },
     });
   } catch (error) {
+    await saving;
     return pauseOnError({ run, step: "start", error, runsOn: { runner, model } }, wiring);
   }
+  await saving;
+  if (wiring.live.stopped) return stoppedEnd(recorded);
+  if (saveError !== undefined) throw saveError;
   wiring.prior = undefined;
-  return follow(run, report, { id: report.sessionId, runner, model }, wiring);
+  return follow(recorded, report, { id: report.sessionId, runner, model }, wiring);
 }
 
 /** Take the current station's report to its report hooks, validators, exit hooks and next step. */

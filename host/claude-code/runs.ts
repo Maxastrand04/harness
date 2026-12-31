@@ -111,7 +111,10 @@ export class Runs {
    * @returns Resolves once the run is working again or paused, or at once when there is nothing to recover.
    */
   async recover(): Promise<void> {
-    throw new Error("Not implemented");
+    const active = await this.engine.recover({
+      loadRunners: async (machine) => runnerTable((await this.configFor(machine)).runners),
+    });
+    if (active !== undefined) this.watch(active.finished);
   }
 
   /**
