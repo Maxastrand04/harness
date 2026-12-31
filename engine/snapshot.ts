@@ -1,5 +1,5 @@
 import type { DeniedCall } from "../runner/runner.ts";
-import type { Outcome, StateMachine } from "./machine.ts";
+import type { HookMoment, Outcome, StateMachine } from "./machine.ts";
 import type { ValidatorFailure } from "./validator.ts";
 
 /**
@@ -22,9 +22,20 @@ export type RunOutcome = Outcome | "stopped";
 /**
  * The part of a station's visit that broke. `start` is starting a new session,
  * `resume` is continuing an earlier one, `session` is a session that ended
- * before it reported, and `validators` is running the station's validators.
+ * before it reported, `validators` is running the station's validators, and
+ * `hook` is running one of its harness hooks.
  */
-export type ProblemStep = "start" | "resume" | "session" | "validators";
+export type ProblemStep = "start" | "resume" | "session" | "validators" | "hook";
+
+/** The harness hook a run paused on, so a retry can run it again and then the ones after it. */
+export interface BrokenHook {
+  /** The hook's name, a key in the machine's `harnessHooks`. */
+  readonly name: string;
+  /** The moment it ran at. */
+  readonly moment: HookMoment;
+  /** Its place in the station's `harnessHooks` list, counted from 0. */
+  readonly position: number;
+}
 
 /** What stopped a paused run, for whoever fixes it (ADR-0036). */
 export interface RunProblem {
@@ -36,6 +47,30 @@ export interface RunProblem {
   readonly printed: string;
   /** How many times in a row this step has broken, counting this one. */
   readonly timesInARow: number;
+  /** The harness hook that failed, when `step` is `hook`. Missing otherwise. */
+  readonly hook?: BrokenHook;
+}
+
+/** A harness hook that failed while its failure is set to `ignore`, for the pane to show. */
+export interface IgnoredHookFailure {
+  /** The hook's name, a key in the machine's `harnessHooks`. */
+  readonly hook: string;
+  /** What the hook printed, or its exit code in words when it printed nothing. */
+  readonly printed: string;
+}
+
+/** How the current station stands after its session reported, so a retried harness hook can lead on from it. */
+export interface StationResult {
+  /** What the session reported, or the final outcome once there is one. */
+  readonly outcome: Outcome;
+  /** The session's own words. */
+  readonly reason: string;
+  /** What the session asked, when it reported a halt. */
+  readonly question: string | undefined;
+  /** Every validator that failed, in the order they ran. Empty before they run and when none failed. */
+  readonly validators: readonly ValidatorFailure[];
+  /** What the user answered, when the station asked about its failed validators first. */
+  readonly answer: string | undefined;
 }
 
 /** How the current station's session was set going, so a retry can do the same again (ADR-0013). */
@@ -110,6 +145,17 @@ export interface RunSnapshot {
    * in a snapshot stored by a version that did not record it.
    */
   readonly problem: RunProblem | undefined;
+  /**
+   * How the current station stands after its session reported. Missing before
+   * that, and in a snapshot stored by a version that did not record it.
+   */
+  readonly result?: StationResult;
+  /**
+   * The ignored harness hook failures of each station's latest visit, in the
+   * order they happened, keyed by station name. A station with none has no
+   * entry. Missing in a snapshot stored by a version that did not record it.
+   */
+  readonly hookFailures?: Readonly<Record<string, readonly IgnoredHookFailure[]>>;
   /** How the run ended, once `status` is `ended`. */
   readonly outcome: RunOutcome | undefined;
   /** The runner session of the current station, once the runner has reported one. */

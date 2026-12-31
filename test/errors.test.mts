@@ -18,13 +18,19 @@ describe("error classes", () => {
 });
 
 describe("MissingFileError", () => {
-  test("carries its name, its message and the path no file exists at", () => {
-    /** Code that catches it can tell it apart and say which file is missing. */
-    const error = new MissingFileError("/work/repo/config.json");
+  test("is an Error", () => {
+    assert.ok(new MissingFileError("/work/repo/config.json") instanceof Error);
+  });
 
-    assert.ok(error instanceof Error);
-    assert.equal(error.name, "MissingFileError");
-    assert.equal(error.message, 'No file at "/work/repo/config.json"');
-    assert.equal(error.path, "/work/repo/config.json");
+  test("carries its name", () => {
+    assert.equal(new MissingFileError("/work/repo/config.json").name, "MissingFileError");
+  });
+
+  test("names the missing file in its message", () => {
+    assert.equal(new MissingFileError("/work/repo/config.json").message, 'No file at "/work/repo/config.json"');
+  });
+
+  test("carries the path no file exists at", () => {
+    assert.equal(new MissingFileError("/work/repo/config.json").path, "/work/repo/config.json");
   });
 });

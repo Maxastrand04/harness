@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { setImmediate as turn } from "node:timers/promises";
 
 import type { Host, HostProcess, ProcessEnvironment } from "../host/host.ts";
-import type { AgentHook, StateMachine, StationDefinition } from "../engine/machine.ts";
-import type { RunProblem, RunSnapshot } from "../engine/snapshot.ts";
+import type { AgentHook, HarnessHook, HarnessHookEntry, Outcome, StateMachine, StationDefinition } from "../engine/machine.ts";
+import type { RunProblem, RunSnapshot, RunStatus } from "../engine/snapshot.ts";
 import type {
   DeniedCall,
   ResumeRequest,
@@ -25,6 +25,7 @@ import { NoPausedRunError } from "../engine/errors/no-paused-run.ts";
 import { NoUnfinishedRunError } from "../engine/errors/no-unfinished-run.ts";
 import { RunInProgressError } from "../engine/errors/run-in-progress.ts";
 import { UnknownAgentHookError } from "../engine/errors/unknown-agent-hook.ts";
+import { UnknownHarnessHookError } from "../engine/errors/unknown-harness-hook.ts";
 import { UnknownInputError } from "../engine/errors/unknown-input.ts";
 import { UnknownRunnerError } from "../engine/errors/unknown-runner.ts";
 import { UnknownStationError } from "../engine/errors/unknown-station.ts";
@@ -89,16 +90,32 @@ interface StartedProcess {
   readonly variables: Variables;
 }
 
+/** One shell command the fake host ran, with the run statuses saved before it and a handle to release it. */
+interface ShellRun {
+  readonly script: string;
+  readonly savedBefore: readonly RunStatus[];
+  stopped: boolean;
+  release(): void;
+}
+
 /** What a shell command exits with, given the environment it runs in. */
 type Shell = (script: string, variables: Variables) => number;
 
 class FakeHost implements Host {
   /** Every shell command run, in order. */
   readonly commands: string[] = [];
+  /** Every shell command and (when wired up) session, in the order they started. */
+  readonly log: string[] = [];
   /** Every process started, with its arguments and merged environment. */
   readonly started: StartedProcess[] = [];
+  /** Every shell command run, with its lifecycle state and pre-start snapshot statuses. */
+  readonly shells: ShellRun[] = [];
   /** What a command exits with, one per time it runs, the last one repeating. A command with no entry exits 0. */
   readonly exits = new Map<string, number[]>();
+  /** What a command prints. A command with no entry prints nothing on 0 and `PRINTED` on non-zero. */
+  readonly prints = new Map<string, string>();
+  /** Shell commands that stay running until released or stopped. */
+  readonly held = new Set<string>();
   readonly snapshots = new Map<string, RunSnapshot>();
   readonly saves: RunSnapshot[] = [];
   readonly progress: RunSnapshot[] = [];
@@ -167,13 +184,38 @@ class FakeHost implements Host {
     const script = args[1];
     if (command !== "sh" || script === undefined) throw new Error(`the fake host cannot run "${command}"`);
     this.commands.push(script);
-    if (this.shell !== undefined) {
-      const exit = this.shell(script, variables);
-      return ended(exit === 0 ? "" : PRINTED, exit);
-    }
-    const exits = this.exits.get(script) ?? [0];
-    const exit = (exits.length > 1 ? exits.shift() : exits[0]) ?? 0;
-    return ended(exit === 0 ? "" : PRINTED, exit);
+    this.log.push(script);
+    let finish = (_code: number): void => {};
+    const run: ShellRun = {
+      script,
+      savedBefore: this.saves.map(({ status }) => status),
+      stopped: false,
+      release: () => finish(0),
+    };
+    this.shells.push(run);
+    const exit =
+      this.shell !== undefined
+        ? this.shell(script, variables)
+        : (() => {
+            const exits = this.exits.get(script) ?? [0];
+            return (exits.length > 1 ? exits.shift() : exits[0]) ?? 0;
+          })();
+    const text = this.prints.has(script) ? (this.prints.get(script) ?? "") : exit === 0 ? "" : PRINTED;
+    if (!this.held.has(script)) return ended(text, exit);
+    const exited = new Promise<number>((resolve) => {
+      finish = resolve;
+    });
+    return {
+      output: (async function* () {
+        if (text !== "") yield text;
+        await exited;
+      })(),
+      exited,
+      stop() {
+        run.stopped = true;
+        finish(143);
+      },
+    };
   }
 
   wait(): Promise<void> {
@@ -245,7 +287,7 @@ const working = (after: Step = halt("the session ended early")): Step => async (
  * from that runner's script. A new session gets the id `<runner>-<n>`, and a
  * resume reports the id it was asked for unless the step says otherwise.
  */
-function fakeRunners(script: Record<string, Step[]>): { runners: RunnerTable; calls: Call[] } {
+function fakeRunners(script: Record<string, Step[]>, log?: string[]): { runners: RunnerTable; calls: Call[] } {
   const calls: Call[] = [];
   const runners: Record<string, RunnerTable[string]> = {};
   for (const [name, steps] of Object.entries(script)) {
@@ -260,6 +302,7 @@ function fakeRunners(script: Record<string, Step[]>): { runners: RunnerTable; ca
     runners[name] = (host) => ({
       async run(request) {
         calls.push({ runner: name, kind: "run", ...request, sessionId: undefined });
+        log?.push(`session ${request.model}`);
         sessions += 1;
         const sessionId = `${name}-${sessions}`;
         const reply = await next(request, host);
@@ -267,6 +310,7 @@ function fakeRunners(script: Record<string, Step[]>): { runners: RunnerTable; ca
       },
       async resume(request) {
         calls.push({ runner: name, kind: "resume", ...request });
+        log?.push(`resume ${request.model}`);
         const reply = await next(request, host);
         return { ...reply, denied: reply.denied ?? [], sessionId: reply.sessionId ?? request.sessionId };
       },
@@ -2945,5 +2989,680 @@ describe("a retry or answer that is refused", () => {
     /** An engine without the module can't judge the run's stations. */
     const { host, runners, id } = await pausedAtStart(JUDGED);
     await assert.rejects(retryToStop(id, host, runners, false, {}), UnknownVersionControlError);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Harness hooks
+// ---------------------------------------------------------------------------
+
+const HOOK_TESTS = "npm test";
+const ALL_OUTCOMES: readonly Outcome[] = ["pass", "fail", "halt"];
+
+const enterHook = (command: string, rest: Partial<HarnessHook> = {}): HarnessHook => ({ on: "enter", command, ...rest });
+const reportHook = (command: string, rest: Partial<HarnessHook> = {}): HarnessHook => ({ on: "report", command, ...rest });
+const exitHook = (command: string, rest: Partial<HarnessHook> = {}): HarnessHook => ({ on: "exit", command, ...rest });
+
+/** A machine whose stations use their own names as models so `host.log` names each station's session. */
+function hookMachine(
+  harnessHooks: Readonly<Record<string, HarnessHook>>,
+  stations: Record<string, StationSpec>,
+  inputs: StateMachine["inputs"] = {},
+): StateMachine {
+  const named = Object.fromEntries(Object.entries(stations).map(([name, spec]) => [name, { model: name, ...spec }]));
+  return { ...machine(named, 5, inputs), validators: { tests: { command: HOOK_TESTS } }, harnessHooks };
+}
+
+/** A host, engine and runner set whose sessions report `outcomes` in turn, sharing `host.log`. */
+function hookEnv(...outcomes: Outcome[]) {
+  const host = new FakeHost();
+  const engine = new Engine(host, {});
+  const steps = outcomes.map((outcome): Reply => (outcome === "halt" ? halt("Which one?") : outcome === "fail" ? fail("it broke") : pass()));
+  const { runners, calls } = fakeRunners({ fake: steps }, host.log);
+  const latest = (): RunSnapshot => {
+    const run = host.saves.at(-1);
+    assert.ok(run, "no snapshot was saved");
+    return run;
+  };
+  const variablesOf = (command: string): Variables => {
+    const started = host.started.find((one) => one.args[1] === command);
+    assert.ok(started, `"${command}" never ran`);
+    return started.variables;
+  };
+  return {
+    host,
+    calls,
+    latest,
+    variablesOf,
+    start: async (m: StateMachine, inputs: Record<string, string> = {}): Promise<RunEnd> =>
+      (await start(engine, m, runners, inputs)).finished,
+    answer: async (text: string): Promise<RunEnd> => (await answer(engine, latest().id, text, runners)).finished,
+    retry: async (startOver = false): Promise<RunEnd> => {
+      assert.equal(latest().status, "paused");
+      return (await engine.retry({ id: latest().id, startOver, runners })).finished;
+    },
+    end: (): Promise<void> => engine.end(latest().id),
+  };
+}
+
+/** Start a run and let it move as far as a held command allows. */
+async function startHeld(
+  env: ReturnType<typeof hookEnv>,
+  m: StateMachine,
+): Promise<{ engineDone: Promise<RunEnd> }> {
+  const engineDone = env.start(m);
+  await settle();
+  return { engineDone };
+}
+
+describe("when harness hooks run", () => {
+  test("an enter hook runs before the session starts", async () => {
+    /** The engine runs enter hooks as the station is entered. */
+    const env = hookEnv("pass");
+    await env.start(hookMachine({ prepare: enterHook("prepare") }, { build: { harnessHooks: ["prepare"] } }));
+    assert.deepEqual(env.host.log, ["prepare", "session build"]);
+  });
+
+  test("a report hook runs after the session reports and before the validators", async () => {
+    /** A validator judges the work as the report hook left it, such as pushed. */
+    const env = hookEnv("pass");
+    await env.start(hookMachine({ push: reportHook("push") }, { build: { validators: ["tests"], harnessHooks: ["push"] } }));
+    assert.deepEqual(env.host.log, ["session build", "push", HOOK_TESTS]);
+  });
+
+  test("an exit hook runs after the validators", async () => {
+    /** The outcome is final only once the validators have judged the pass. */
+    const env = hookEnv("pass");
+    await env.start(hookMachine({ merge: exitHook("merge") }, { build: { validators: ["tests"], harnessHooks: ["merge"] } }));
+    assert.deepEqual(env.host.log, ["session build", HOOK_TESTS, "merge"]);
+  });
+
+  test("an exit hook runs before the next station starts", async () => {
+    /** The run moves on only after the exit hook is done. */
+    const env = hookEnv("pass", "pass");
+    const stations = { build: { harnessHooks: ["merge"], next: { pass: "review" } }, review: {} };
+    await env.start(hookMachine({ merge: exitHook("merge") }, stations));
+    assert.deepEqual(env.host.log, ["session build", "merge", "session review"]);
+  });
+
+  test("a report hook runs at a station that skips its validators", async () => {
+    /** `yolo` turns off validators, not harness hooks. */
+    const env = hookEnv("pass");
+    const build: StationSpec = { validators: ["tests"], onValidatorFail: "yolo", harnessHooks: ["push"] };
+    await env.start(hookMachine({ push: reportHook("push") }, { build }));
+    assert.deepEqual(env.host.log, ["session build", "push"]);
+  });
+
+  test("hooks for the same moment run in the order the station lists them", async () => {
+    /** The station's list sets the order, not the definitions. */
+    const env = hookEnv("pass");
+    const hooks = { first: enterHook("first"), second: enterHook("second") };
+    await env.start(hookMachine(hooks, { build: { harnessHooks: ["second", "first"] } }));
+    assert.deepEqual(env.host.log, ["second", "first", "session build"]);
+  });
+
+  test("a hook waits until the one before it has exited", async () => {
+    /** Hooks for the same moment run one at a time. */
+    const env = hookEnv("pass");
+    env.host.held.add("first");
+    const hooks = { first: enterHook("first"), second: enterHook("second") };
+    const { engineDone } = await startHeld(env, hookMachine(hooks, { build: { harnessHooks: ["first", "second"] } }));
+    const whileHeld = [...env.host.log];
+    env.host.shells[0]?.release();
+    await engineDone;
+    assert.deepEqual(whileHeld, ["first"]);
+  });
+});
+
+describe("what a hook's command can read", () => {
+  test("the station's name", async () => {
+    /** One script can serve several stations. */
+    const env = hookEnv("pass");
+    await env.start(hookMachine({ prepare: enterHook("prepare") }, { build: { harnessHooks: ["prepare"] } }));
+    assert.equal(env.variablesOf("prepare")["HARNESS_STATION"], "build");
+  });
+
+  test("the run's inputs", async () => {
+    /** A hook reads an input the way a validator does (ADR-0025). */
+    const env = hookEnv("pass");
+    const m = hookMachine({ prepare: enterHook("prepare") }, { build: { harnessHooks: ["prepare"] } }, { ticket: { required: true } });
+    await env.start(m, { ticket: "42" });
+    assert.equal(env.variablesOf("prepare")["HARNESS_INPUT_TICKET"], "42");
+  });
+
+  test("no outcome in an enter hook, even when the host's own environment has one", async () => {
+    /** Nothing has been reported yet, so a stray value must not leak in. */
+    const env = hookEnv("pass");
+    env.host.surrounding = { HARNESS_OUTCOME: "fail" };
+    await env.start(hookMachine({ prepare: enterHook("prepare") }, { build: { harnessHooks: ["prepare"] } }));
+    assert.equal(env.variablesOf("prepare")["HARNESS_OUTCOME"], undefined);
+  });
+
+  test("the reported outcome in a report hook", async () => {
+    /** The outcome so far is what the session said. */
+    const env = hookEnv("fail");
+    const hooks = { push: reportHook("push", { outcomes: ["fail"] }) };
+    await env.start(hookMachine(hooks, { build: { harnessHooks: ["push"] } }));
+    assert.equal(env.variablesOf("push")["HARNESS_OUTCOME"], "fail");
+  });
+
+  test("the final outcome in an exit hook", async () => {
+    /** Failed validators turn a reported pass into a fail. */
+    const env = hookEnv("pass", "pass");
+    env.host.exits.set(HOOK_TESTS, [1]);
+    const hooks = { clean: exitHook("clean", { outcomes: ["fail"] }) };
+    const build: StationSpec = { validators: ["tests"], harnessHooks: ["clean"], next: { fail: "fix" } };
+    await env.start(hookMachine(hooks, { build, fix: {} }));
+    assert.equal(env.variablesOf("clean")["HARNESS_OUTCOME"], "fail");
+  });
+});
+
+describe("which outcomes a hook runs on", () => {
+  for (const moment of ["report", "exit"] as const) {
+    for (const outcome of ALL_OUTCOMES) {
+      test(`${moment === "exit" ? "an exit" : "a report"} hook that lists all three runs on ${outcome}`, async () => {
+        /** No outcome is off limits, and all three may be listed at once. */
+        const env = hookEnv(outcome);
+        const hooks = { any: { on: moment, command: "any", outcomes: ALL_OUTCOMES } };
+        await env.start(hookMachine(hooks, { build: { harnessHooks: ["any"] } }));
+        assert.deepEqual(env.host.log, ["session build", "any"]);
+      });
+    }
+
+    test(`${moment === "exit" ? "an exit" : "a report"} hook that lists none runs only on pass`, async () => {
+      /** The happy path is the default, and a skipped hook does not hold back the next one. */
+      const env = hookEnv("fail");
+      const hooks = { plain: { on: moment, command: "plain" }, any: { on: moment, command: "any", outcomes: ALL_OUTCOMES } };
+      await env.start(hookMachine(hooks, { build: { harnessHooks: ["plain", "any"] } }));
+      assert.deepEqual(env.host.log, ["session build", "any"]);
+    });
+
+    test(`${moment === "exit" ? "an exit" : "a report"} hook that lists none runs on pass`, async () => {
+      /** Leaving the list out means pass. */
+      const env = hookEnv("pass");
+      const hooks = { plain: { on: moment, command: "plain" } };
+      await env.start(hookMachine(hooks, { build: { harnessHooks: ["plain"] } }));
+      assert.deepEqual(env.host.log, ["session build", "plain"]);
+    });
+
+    test(`${moment === "exit" ? "an exit" : "a report"} hook that writes pass out runs on pass`, async () => {
+      /** Writing the default is allowed and changes nothing. */
+      const env = hookEnv("pass");
+      const hooks = { plain: { on: moment, command: "plain", outcomes: ["pass"] as const } };
+      await env.start(hookMachine(hooks, { build: { harnessHooks: ["plain"] } }));
+      assert.deepEqual(env.host.log, ["session build", "plain"]);
+    });
+  }
+
+  test("a report hook goes by what the session reported, not by the validators", async () => {
+    /** The validators have not run yet when a report hook does. */
+    const env = hookEnv("pass", "pass");
+    env.host.exits.set(HOOK_TESTS, [1]);
+    const hooks = { passed: reportHook("passed"), failed: reportHook("failed", { outcomes: ["fail"] }) };
+    const build: StationSpec = { validators: ["tests"], harnessHooks: ["passed", "failed"], next: { fail: "fix" } };
+    await env.start(hookMachine(hooks, { build, fix: {} }));
+    assert.deepEqual(env.host.log, ["session build", "passed", HOOK_TESTS, "session fix"]);
+  });
+
+  test("an exit hook goes by the final outcome, not by what the session reported", async () => {
+    /** Work whose validators failed never reaches a hook meant for a pass. */
+    const env = hookEnv("pass", "pass");
+    env.host.exits.set(HOOK_TESTS, [1]);
+    const hooks = { passed: exitHook("passed"), failed: exitHook("failed", { outcomes: ["fail"] }) };
+    const build: StationSpec = { validators: ["tests"], harnessHooks: ["passed", "failed"], next: { fail: "fix" } };
+    await env.start(hookMachine(hooks, { build, fix: {} }));
+    assert.deepEqual(env.host.log, ["session build", HOOK_TESTS, "failed", "session fix"]);
+  });
+
+  test("a run that hits a visit limit runs no hooks for the visit it refused", async () => {
+    /** The station was not entered again, so it has no new outcome. */
+    const env = hookEnv("fail");
+    const hooks = { prepare: enterHook("prepare"), any: exitHook("any", { outcomes: ALL_OUTCOMES }) };
+    const build: StationSpec = { harnessHooks: ["prepare", "any"], next: { fail: "build" }, visitLimit: 1 };
+    await env.start(hookMachine(hooks, { build }));
+    assert.deepEqual(env.host.log, ["prepare", "session build", "any"]);
+  });
+});
+
+describe("exit hooks at a station that asks about failed validators", () => {
+  const hooks = { waiting: exitHook("waiting", { outcomes: ["halt"] }), failed: exitHook("failed", { outcomes: ["fail"] }) };
+  const stations: Record<string, StationSpec> = {
+    build: {
+      validators: ["tests"],
+      onValidatorFail: "halt",
+      harnessHooks: ["waiting", "failed"],
+      next: { fail: "fix" },
+    },
+    fix: {},
+  };
+
+  function failing() {
+    const env = hookEnv("pass", "pass");
+    env.host.exits.set(HOOK_TESTS, [1]);
+    return env;
+  }
+
+  test("a hook for halt runs when the run stops to ask", async () => {
+    /** Only the halt hook runs while the user has not answered. */
+    const env = failing();
+    await env.start(hookMachine(hooks, stations));
+    assert.deepEqual(env.host.log, ["session build", HOOK_TESTS, "waiting"]);
+  });
+
+  test("a hook for halt runs before the user is asked", async () => {
+    /** The question goes out only once the hook is done. */
+    const env = failing();
+    await env.start(hookMachine(hooks, stations));
+    const waiting = env.host.shells.find(({ script }) => script === "waiting");
+    assert.equal(waiting?.savedBefore.includes("halted"), false);
+  });
+
+  test("a hook for fail runs after the answer and before the next station", async () => {
+    /** The answer turns the halt into a fail, which has its own hooks. */
+    const env = failing();
+    await env.start(hookMachine(hooks, stations));
+    await env.answer("update the tests");
+    assert.deepEqual(env.host.log, ["session build", HOOK_TESTS, "waiting", "failed", "session fix"]);
+  });
+});
+
+describe("enter hooks when a visit continues a session", () => {
+  test("run again when an answer continues the session", async () => {
+    /** Every visit runs its enter hooks unless the hook says otherwise. */
+    const env = hookEnv("halt", "pass");
+    await env.start(hookMachine({ prepare: enterHook("prepare") }, { build: { harnessHooks: ["prepare"] } }));
+    await env.answer("this one");
+    assert.deepEqual(env.host.log, ["prepare", "session build", "prepare", "resume build"]);
+  });
+
+  test("run again when a failed validator continues the session", async () => {
+    /** A failure sent back into the session is a visit too (ADR-0020). */
+    const env = hookEnv("pass", "pass");
+    env.host.exits.set(HOOK_TESTS, [1, 0]);
+    const build: StationSpec = { validators: ["tests"], harnessHooks: ["prepare"] };
+    await env.start(hookMachine({ prepare: enterHook("prepare") }, { build }));
+    assert.deepEqual(env.host.log, ["prepare", "session build", HOOK_TESTS, "prepare", "resume build", HOOK_TESTS]);
+  });
+
+  test("are skipped when set to new sessions only", async () => {
+    /** A script that is unsafe to run twice can stay out of a continued session. */
+    const env = hookEnv("halt", "pass");
+    const hooks = { fresh: enterHook("fresh", { onResume: false }) };
+    await env.start(hookMachine(hooks, { build: { harnessHooks: ["fresh"] } }));
+    await env.answer("this one");
+    assert.deepEqual(env.host.log, ["fresh", "session build", "resume build"]);
+  });
+
+  test("set to new sessions only run when the station is entered again in a new session", async () => {
+    /** The setting is about the session, not about the first visit. */
+    const env = hookEnv("fail", "pass");
+    const hooks = { fresh: enterHook("fresh", { onResume: false }) };
+    await env.start(hookMachine(hooks, { build: { harnessHooks: ["fresh"], next: { fail: "build" } } }));
+    assert.deepEqual(env.host.log, ["fresh", "session build", "fresh", "session build"]);
+  });
+});
+
+describe("settings a station overrides", () => {
+  test("outcomes a station sets replace the hook's own", async () => {
+    /** The station's list wins over the default. */
+    const env = hookEnv("fail");
+    const harnessHooks = [{ name: "push", outcomes: ["fail"] as const }];
+    await env.start(hookMachine({ push: reportHook("push") }, { build: { harnessHooks } }));
+    assert.deepEqual(env.host.log, ["session build", "push"]);
+  });
+
+  test("whether a hook runs on a continued session can differ per station", async () => {
+    /** The station's setting wins over the default. */
+    const env = hookEnv("halt", "pass");
+    const harnessHooks = [{ name: "prepare", onResume: false }];
+    await env.start(hookMachine({ prepare: enterHook("prepare") }, { build: { harnessHooks } }));
+    await env.answer("this one");
+    assert.deepEqual(env.host.log, ["prepare", "session build", "resume build"]);
+  });
+
+  test("what a failure does can differ per station", async () => {
+    /** A hook that pauses by default can be ignored at one station. */
+    const env = hookEnv("pass");
+    env.host.exits.set("prepare", [1]);
+    const harnessHooks = [{ name: "prepare", onFail: "ignore" as const }];
+    await env.start(hookMachine({ prepare: enterHook("prepare") }, { build: { harnessHooks } }));
+    assert.deepEqual(env.host.log, ["prepare", "session build"]);
+  });
+
+  test("an override at one station leaves the others on the hook's own settings", async () => {
+    /** `build` moves the hook to halts, and `review` still runs it on a pass. */
+    const env = hookEnv("pass", "pass");
+    const stations: Record<string, StationSpec> = {
+      build: { harnessHooks: [{ name: "push", outcomes: ["halt"] }], next: { pass: "review" } },
+      review: { harnessHooks: ["push"] },
+    };
+    await env.start(hookMachine({ push: reportHook("push") }, stations));
+    assert.deepEqual(env.host.log, ["session build", "session review", "push"]);
+  });
+
+  test("a setting the station leaves out stays the hook's own", async () => {
+    /** Overriding one setting does not reset the others to the harness's defaults. */
+    const env = hookEnv("fail");
+    const hooks = { push: reportHook("push", { outcomes: ["fail"] }) };
+    const harnessHooks = [{ name: "push", onFail: "ignore" as const }];
+    await env.start(hookMachine(hooks, { build: { harnessHooks } }));
+    assert.deepEqual(env.host.log, ["session build", "push"]);
+  });
+
+  test("a station may list one hook twice with different settings", async () => {
+    /** Each entry stands on its own. */
+    const env = hookEnv("pass");
+    const harnessHooks: HarnessHookEntry[] = [{ name: "push", outcomes: ["fail"] }, "push", { name: "push", outcomes: ["pass"] }];
+    await env.start(hookMachine({ push: reportHook("push") }, { build: { harnessHooks } }));
+    assert.deepEqual(env.host.log, ["session build", "push", "push"]);
+  });
+});
+
+describe("a hook that fails on halt", () => {
+  const ENTER_HOOKS = { first: enterHook("first"), second: enterHook("second"), third: enterHook("third") };
+  const LISTS_THREE = { build: { harnessHooks: ["first", "second", "third"] } };
+
+  /** An environment where the command fails the first time and passes after that. */
+  function failingOnce(command: string, ...outcomes: Outcome[]) {
+    const env = hookEnv(...outcomes);
+    env.host.exits.set(command, [1, 0]);
+    env.host.prints.set(command, "not logged in");
+    return env;
+  }
+
+  test("pauses the run", async () => {
+    /** Halt is what a failure does when the hook sets nothing. */
+    const end = await failingOnce("second", "pass").start(hookMachine(ENTER_HOOKS, LISTS_THREE));
+    assert.equal(end.outcome, "paused");
+  });
+
+  test("gives the hook's name and what it printed", async () => {
+    /** The main agent needs both to fix it. */
+    const env = failingOnce("second", "pass");
+    await env.start(hookMachine(ENTER_HOOKS, LISTS_THREE));
+    assert.deepEqual(env.latest().problem, {
+      station: "build",
+      step: "hook",
+      printed: "not logged in",
+      timesInARow: 1,
+      hook: { name: "second", moment: "enter", position: 1 },
+    });
+  });
+
+  test("gives the exit code when the hook printed nothing", async () => {
+    /** A silent script still leaves something to go on. */
+    const env = hookEnv("pass");
+    env.host.exits.set("first", [37]);
+    env.host.prints.set("first", "");
+    await env.start(hookMachine(ENTER_HOOKS, LISTS_THREE));
+    assert.match(env.latest().problem?.printed ?? "", /\b37\b/);
+  });
+
+  test("holds back the hooks after it and the session", async () => {
+    /** Nothing goes on from a broken step. */
+    const env = failingOnce("second", "pass");
+    await env.start(hookMachine(ENTER_HOOKS, LISTS_THREE));
+    assert.deepEqual(env.host.log, ["first", "second"]);
+  });
+
+  test("runs again on a retry, and then the ones after it", async () => {
+    /** The hooks that already passed do not repeat. */
+    const env = failingOnce("second", "pass");
+    await env.start(hookMachine(ENTER_HOOKS, LISTS_THREE));
+    await env.retry();
+    assert.deepEqual(env.host.log, ["first", "second", "second", "third", "session build"]);
+  });
+
+  test("does not use up a visit when it is retried", async () => {
+    /** A visit limit never ends a run for its breakages (ADR-0036). */
+    const env = failingOnce("second", "pass");
+    await env.start(hookMachine(ENTER_HOOKS, LISTS_THREE));
+    await env.retry();
+    assert.equal(env.latest().visits["build"], 1);
+  });
+
+  test("counts how many times in a row it has failed", async () => {
+    /** The main agent asks the user once its fixes keep failing. */
+    const env = hookEnv("pass");
+    env.host.exits.set("second", [1]);
+    await env.start(hookMachine(ENTER_HOOKS, LISTS_THREE));
+    await env.retry();
+    assert.equal(env.latest().problem?.timesInARow, 2);
+  });
+
+  test("starts the count again when a different hook fails", async () => {
+    /** Fixing one hook is progress, even when the next one breaks. */
+    const env = failingOnce("second", "pass");
+    env.host.exits.set("third", [1]);
+    await env.start(hookMachine(ENTER_HOOKS, LISTS_THREE));
+    await env.retry();
+    assert.deepEqual([env.latest().problem?.hook?.name, env.latest().problem?.timesInARow], ["third", 1]);
+  });
+
+  test("on enter still sends the user's answer into the session after a retry", async () => {
+    /** The answer waits for the hook and is not lost. */
+    const env = hookEnv("halt", "pass");
+    env.host.exits.set("prepare", [0, 1, 0]);
+    await env.start(hookMachine({ prepare: enterHook("prepare") }, { build: { harnessHooks: ["prepare"] } }));
+    await env.answer("this one");
+    await env.retry();
+    assert.deepEqual([env.host.log.at(-1), env.calls.at(-1)?.prompt], ["resume build", "this one"]);
+  });
+
+  test("on report goes on to the validators after a retry", async () => {
+    /** The session's work stands, so it does not run again. */
+    const env = failingOnce("push", "pass");
+    const build: StationSpec = { validators: ["tests"], harnessHooks: ["push"] };
+    await env.start(hookMachine({ push: reportHook("push") }, { build }));
+    await env.retry();
+    assert.deepEqual(env.host.log, ["session build", "push", "push", HOOK_TESTS]);
+  });
+
+  test("on exit goes on to the next station after a retry", async () => {
+    /** Neither the session nor the validators run again. */
+    const env = failingOnce("merge", "pass", "pass");
+    const build: StationSpec = { validators: ["tests"], harnessHooks: ["merge"], next: { pass: "review" } };
+    await env.start(hookMachine({ merge: exitHook("merge") }, { build, review: {} }));
+    await env.retry();
+    assert.deepEqual(env.host.log, ["session build", HOOK_TESTS, "merge", "merge", "session review"]);
+  });
+
+  test("on exit after a reported fail still carries the reason on after a retry", async () => {
+    /** The next station learns why the last one failed. */
+    const env = failingOnce("clean", "fail", "pass");
+    const hooks = { clean: exitHook("clean", { outcomes: ["fail"] }) };
+    await env.start(hookMachine(hooks, { build: { harnessHooks: ["clean"], next: { fail: "fix" } }, fix: {} }));
+    await env.retry();
+    assert.match(env.calls[1]?.prompt ?? "", /it broke/);
+  });
+
+  test("on exit after failed validators still carries them on after a retry", async () => {
+    /** The next station learns which command failed. */
+    const env = failingOnce("clean", "pass", "pass");
+    env.host.exits.set(HOOK_TESTS, [1]);
+    const hooks = { clean: exitHook("clean", { outcomes: ["fail"] }) };
+    const build: StationSpec = { validators: ["tests"], harnessHooks: ["clean"], next: { fail: "fix" } };
+    await env.start(hookMachine(hooks, { build, fix: {} }));
+    await env.retry();
+    assert.match(env.calls[1]?.prompt ?? "", /npm test/);
+  });
+
+  test("on exit after an answer still carries the answer on after a retry", async () => {
+    /** The user does not have to answer twice. */
+    const env = failingOnce("clean", "pass", "pass");
+    env.host.exits.set(HOOK_TESTS, [1]);
+    const hooks = { clean: exitHook("clean", { outcomes: ["fail"] }) };
+    const build: StationSpec = {
+      validators: ["tests"],
+      onValidatorFail: "halt",
+      harnessHooks: ["clean"],
+      next: { fail: "fix" },
+    };
+    await env.start(hookMachine(hooks, { build, fix: {} }));
+    await env.answer("update the tests");
+    await env.retry();
+    assert.match(env.calls[1]?.prompt ?? "", /update the tests/);
+  });
+
+  test("on exit after a halt still asks the station's question after a retry", async () => {
+    /** The question waits for the hook and is not lost. */
+    const env = failingOnce("waiting", "halt");
+    const hooks = { waiting: exitHook("waiting", { outcomes: ["halt"] }) };
+    await env.start(hookMachine(hooks, { build: { harnessHooks: ["waiting"] } }));
+    const end = await env.retry();
+    assert.deepEqual([end.outcome, end.question], ["halt", "Which one?"]);
+  });
+
+  test("on enter runs again before the new session when the station starts over", async () => {
+    /** Starting over replaces the session, not the hook that has to pass first. */
+    const env = hookEnv("halt", "pass");
+    env.host.exits.set("prepare", [0, 1, 0]);
+    await env.start(hookMachine({ prepare: enterHook("prepare") }, { build: { harnessHooks: ["prepare"] } }));
+    await env.answer("this one");
+    await env.retry(true);
+    assert.deepEqual(env.host.log, ["prepare", "session build", "prepare", "prepare", "session build"]);
+  });
+
+  test("on enter runs an earlier new-sessions-only hook when the station starts over", async () => {
+    /** A hook skipped on the continued session still runs once the retry starts a fresh one. */
+    const env = hookEnv("halt", "pass");
+    env.host.exits.set("check", [0, 1, 0]);
+    const hooks = {
+      setup: enterHook("setup", { onResume: false }),
+      check: enterHook("check"),
+    };
+    await env.start(hookMachine(hooks, { build: { harnessHooks: ["setup", "check"] } }));
+    await env.answer("this one");
+    await env.retry(true);
+    assert.deepEqual(env.host.log, ["setup", "check", "session build", "check", "setup", "check", "session build"]);
+  });
+
+  for (const moment of ["report", "exit"] as const) {
+    test(`on ${moment} leaves the enter hooks out when the station starts over`, async () => {
+      /** Starting over is not a new visit, so only the work and what follows it repeat. */
+      const env = failingOnce("broken", "pass", "pass");
+      const hooks = { prepare: enterHook("prepare"), broken: { on: moment, command: "broken" } };
+      await env.start(hookMachine(hooks, { build: { harnessHooks: ["prepare", "broken"] } }));
+      await env.retry(true);
+      assert.deepEqual(env.host.log, ["prepare", "session build", "broken", "session build", "broken"]);
+    });
+  }
+});
+
+describe("a hook that fails on ignore", () => {
+  const hooks = { push: reportHook("push", { onFail: "ignore" }), after: reportHook("after") };
+
+  test("lets the run carry on", async () => {
+    /** The hooks after it and the next station still run. */
+    const env = hookEnv("pass", "pass");
+    env.host.exits.set("push", [1]);
+    const build: StationSpec = { harnessHooks: ["push", "after"], next: { pass: "review" } };
+    await env.start(hookMachine(hooks, { build, review: {} }));
+    assert.deepEqual(env.host.log, ["session build", "push", "after", "session review"]);
+  });
+
+  test("is kept with the run under its station", async () => {
+    /** The pane reads the failure from the snapshot. */
+    const env = hookEnv("pass");
+    env.host.exits.set("push", [1]);
+    env.host.prints.set("push", "no remote");
+    await env.start(hookMachine(hooks, { build: { harnessHooks: ["push"] } }));
+    assert.deepEqual(env.latest().hookFailures, { build: [{ hook: "push", printed: "no remote" }] });
+  });
+
+  test("is dropped once a later visit's hook succeeds", async () => {
+    /** The pane shows how the station's latest visit went. */
+    const env = hookEnv("pass", "pass");
+    env.host.exits.set("prepare", [1, 0]);
+    env.host.exits.set(HOOK_TESTS, [1, 0]);
+    const build: StationSpec = { validators: ["tests"], harnessHooks: ["prepare"] };
+    await env.start(hookMachine({ prepare: enterHook("prepare", { onFail: "ignore" }) }, { build }));
+    const shown = (run: RunSnapshot): boolean => (run.hookFailures?.["build"] ?? []).length > 0;
+    assert.deepEqual([env.host.saves.some(shown), shown(env.latest())], [true, false]);
+  });
+
+  test("is dropped when the station starts over", async () => {
+    /** A fresh session does not keep ignored failures from the abandoned attempt. */
+    const env = hookEnv("pass", "pass");
+    env.host.exits.set("broken", [1, 0]);
+    env.host.exits.set("warn", [1, 0]);
+    const hooks = {
+      warn: reportHook("warn", { onFail: "ignore" }),
+      broken: reportHook("broken"),
+    };
+    await env.start(hookMachine(hooks, { build: { harnessHooks: ["warn", "broken"] } }));
+    assert.equal(env.latest().hookFailures?.["build"]?.length, 1);
+    await env.retry(true);
+    assert.equal(env.latest().hookFailures, undefined);
+  });
+
+  test("keeps the station running while report and exit hooks are still going", async () => {
+    /** A station does not show pass before its validators and exit hooks finish. */
+    const env = hookEnv("pass");
+    env.host.exits.set("warnReport", [1]);
+    env.host.exits.set("warnExit", [1]);
+    const hooks = {
+      warnReport: reportHook("warnReport", { onFail: "ignore" }),
+      warnExit: exitHook("warnExit", { onFail: "ignore" }),
+    };
+    await env.start(hookMachine(hooks, { build: { harnessHooks: ["warnReport", "warnExit"] } }));
+    const midRunSaves = env.host.saves.filter((run) => run.status === "running" && run.hookFailures?.["build"] !== undefined);
+    assert.deepEqual(
+      midRunSaves.map((run) => run.stations["build"]),
+      ["running", "running"],
+    );
+    assert.equal(env.latest().stations["build"], "pass");
+  });
+});
+
+describe("ending a run while a hook runs", () => {
+  /** A run whose enter hook runs until something stops it. */
+  async function midHook(): Promise<{ env: ReturnType<typeof hookEnv>; engineDone: Promise<RunEnd> }> {
+    const env = hookEnv("pass");
+    env.host.held.add("prepare");
+    const { engineDone } = await startHeld(
+      env,
+      hookMachine({ prepare: enterHook("prepare") }, { build: { harnessHooks: ["prepare"] } }),
+    );
+    assert.deepEqual(env.host.log, ["prepare"]);
+    return { env, engineDone };
+  }
+
+  test("stops the hook", async () => {
+    /** No script outlives its run. */
+    const { env } = await midHook();
+    await env.end();
+    assert.equal(env.host.shells[0]?.stopped, true);
+  });
+
+  test("ends the run as stopped, not paused", async () => {
+    /** A hook the user stopped did not break. */
+    const { env, engineDone } = await midHook();
+    await env.end();
+    assert.equal((await engineDone).outcome, "stopped");
+  });
+
+  test("starts no session after the hook", async () => {
+    /** Nothing of the run goes on. */
+    const { env, engineDone } = await midHook();
+    await env.end();
+    await engineDone;
+    assert.deepEqual(env.host.log, ["prepare"]);
+  });
+});
+
+describe("starting a machine that names an unknown harness hook", () => {
+  for (const [form, entry] of [["a name", "missing"], ["an override", { name: "missing" }]] as const) {
+    test(`is refused when the station lists it as ${form}`, async () => {
+      /** The engine checks a machine that did not come through the loader. */
+      const started = hookEnv("pass").start(hookMachine({}, { build: { harnessHooks: [entry] } }));
+      await assert.rejects(started, (error) => error instanceof UnknownHarnessHookError && error.harnessHook === "missing");
+    });
+  }
+
+  test("is refused when the station names a built-in object property", async () => {
+    /** Only harness hooks the machine itself defines count. */
+    const started = hookEnv("pass").start(hookMachine({}, { build: { harnessHooks: ["toString"] } }));
+    await assert.rejects(started, (error) => error instanceof UnknownHarnessHookError && error.harnessHook === "toString");
   });
 });

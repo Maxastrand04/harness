@@ -47,9 +47,9 @@ describe("the pane's view of a paused run", () => {
   });
 
   test("says what broke in different words for each step", () => {
-    /** The four steps read as four different problems. */
-    const steps: ProblemStep[] = ["start", "resume", "session", "validators"];
-    assert.equal(new Set(steps.map((step) => problemView(pausedOn(step)).summary)).size, 4);
+    /** The five steps read as five different problems. */
+    const steps: ProblemStep[] = ["start", "resume", "session", "validators", "hook"];
+    assert.equal(new Set(steps.map((step) => problemView(pausedOn(step)).summary)).size, 5);
   });
 
   test("offers starting over when the session cannot be resumed", () => {
@@ -57,7 +57,7 @@ describe("the pane's view of a paused run", () => {
     assert.equal(problemView(pausedOn("resume")).offersStartOver, true);
   });
 
-  for (const step of ["start", "session", "validators"] as const) {
+  for (const step of ["start", "session", "validators", "hook"] as const) {
     test(`does not offer starting over on the ${step} step`, () => {
       /** Repeating the step loses no work, so there is nothing to agree to. */
       assert.equal(problemView(pausedOn(step)).offersStartOver, false);

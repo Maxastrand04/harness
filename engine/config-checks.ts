@@ -1,5 +1,5 @@
 import { INPUT_NAME_PATTERN } from "./inputs.ts";
-import type { AgentHook, InputDeclaration, StationDefinition, ValidatorDefinition, ValidatorFailAction } from "./machine.ts";
+import type { AgentHook, HarnessHook, InputDeclaration, StationDefinition, ValidatorDefinition, ValidatorFailAction } from "./machine.ts";
 
 /** One runner's entry in the global config, before its missing lists are filled in. */
 export interface RunnerSource {
@@ -31,6 +31,7 @@ export interface GlobalConfig {
   readonly stateMachines: Readonly<Record<string, MachineSource>>;
   readonly keybindings?: Readonly<Record<string, string>>;
   readonly agentHooks?: Readonly<Record<string, AgentHook>>;
+  readonly harnessHooks?: Readonly<Record<string, HarnessHook>>;
   readonly onValidatorFail?: ValidatorFailAction;
   readonly stationRules?: readonly string[];
   readonly hosts?: Readonly<Record<string, unknown>>;
@@ -85,6 +86,13 @@ const visitLimit: Check = (value, at) =>
   typeof value === "number" && Number.isInteger(value) && value >= 1 ? [] : wrong(at, "must be a whole number of at least 1");
 
 const trueOrFalse: Check = (value, at) => (typeof value === "boolean" ? [] : wrong(at, "must be true or false"));
+
+/** One word out of a fixed set, which a wrong value's message lists. */
+function oneOf(...words: readonly [string, string, ...string[]]): Check {
+  const quoted = words.map((word) => `"${word}"`);
+  const message = `must be ${quoted.slice(0, -1).join(", ")} or ${quoted.at(-1)}`;
+  return (value, at) => (words.some((word) => word === value) ? [] : wrong(at, message));
+}
 
 /** A list whose every item passes `item`. `items` names them for the user. */
 function list(items: string, item: Check): Check {
@@ -141,8 +149,7 @@ const validator: Check = (value, at) => {
   return wrong(at, 'must be an object with either a "command" or a "ci" key');
 };
 
-const validatorFailAction: Check = (value, at) =>
-  value === "fail" || value === "halt" || value === "yolo" ? [] : wrong(at, 'must be "fail", "halt" or "yolo"');
+const validatorFailAction = oneOf("fail", "halt", "yolo");
 
 const runner = object({
   props: { allow: names, deny: names, extraFolders: names, budget: positiveNumber },
@@ -154,6 +161,32 @@ const agentHook = object({
   props: { event: nonEmptyText, matcher: anyText, command: nonEmptyText },
   extra: false,
 });
+
+const anyOutcomes = list("outcomes", oneOf("pass", "fail", "halt"));
+
+const outcomes: Check = (value, at) =>
+  Array.isArray(value) && value.length === 0 ? wrong(at, "must list at least one outcome") : anyOutcomes(value, at);
+
+/** The settings a harness hook's definition and a station's override both accept (ADR-0037). */
+const hookSettings = { outcomes, onFail: oneOf("halt", "ignore"), onResume: trueOrFalse };
+
+const harnessHook = object({
+  required: ["on", "command"],
+  props: { on: oneOf("enter", "report", "exit"), command: nonEmptyText, ...hookSettings },
+  extra: false,
+});
+
+const harnessHookOverride = object({
+  required: ["name"],
+  props: { name: nonEmptyText, ...hookSettings },
+  extra: false,
+});
+
+const harnessHookEntry: Check = (value, at) => {
+  if (typeof value === "string") return nonEmptyText(value, at);
+  if (isObject(value)) return harnessHookOverride(value, at);
+  return wrong(at, "must be a hook name or an object with a name");
+};
 
 const oneLine: Check = (value, at) =>
   isNonEmptyText(value) && !/[\r\n]/.test(value) ? [] : wrong(at, "must be a non-empty string on one line");
@@ -171,6 +204,7 @@ const station = object({
     rerunModel: nonEmptyText,
     allow: names,
     agentHooks: names,
+    harnessHooks: list("harness hook names or overrides", harnessHookEntry),
     validators: names,
     onValidatorFail: validatorFailAction,
   },
@@ -208,6 +242,7 @@ export const checkGlobal: Check = object({
     stations: object({ extra: station }),
     stateMachines: object({ extra: stateMachine }),
     agentHooks: object({ extra: agentHook }),
+    harnessHooks: object({ extra: harnessHook }),
     keybindings: object({ extra: anyText }),
     stationRules: names,
     onValidatorFail: validatorFailAction,

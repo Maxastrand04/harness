@@ -147,3 +147,29 @@ describe("a station's row", () => {
     assert.equal(rowOf(run, "build")?.note, "running");
   });
 });
+
+describe("ignored harness hook failures", () => {
+  const withFailure = (): RunSnapshot =>
+    runWith(
+      { build: "pass", review: "running" },
+      { hookFailures: { build: [{ hook: "push", printed: "no remote" }] } },
+    );
+
+  test("show right under their station", () => {
+    /** The user sees which station each failed hook belongs to. */
+    assert.deepEqual(
+      runSection(withFailure(), ENTERED).rows.map(({ text }) => text),
+      ["build", "  push", "review"],
+    );
+  });
+
+  test("show their symbol, colour, indented name and note", () => {
+    /** A failed hook row stands out in red beneath its station. */
+    assert.deepEqual(runSection(withFailure(), ENTERED).rows[1], {
+      symbol: "✗",
+      colour: RED,
+      text: "  push",
+      note: "hook failed",
+    });
+  });
+});

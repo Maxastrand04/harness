@@ -6,9 +6,10 @@ import type { GlobalConfig, MachineSource, StationSource, TransitionsSource } fr
 import type { ConfigProblem } from "./config.ts";
 import { InputNameClashError } from "./errors/input-name-clash.ts";
 import { UnknownVersionControlError } from "./errors/unknown-version-control.ts";
+import { overrideOf } from "./harness-hooks.ts";
 import { findInputClashes } from "./inputs.ts";
 import { RESUME } from "./machine.ts";
-import type { InputDeclaration, ValidatorDefinition } from "./machine.ts";
+import type { HarnessHook, HarnessHookSettings, HookMoment, InputDeclaration, ValidatorDefinition } from "./machine.ts";
 import { messageOf } from "./message.ts";
 
 /** Check that no two inputs in one `inputs` section map to the same environment variable. */
@@ -76,6 +77,7 @@ export async function nameProblems(lookup: NameLookup): Promise<NameProblem[]> {
     problems.push(...(await runnerProblems(name, station, lookup, askedRunners)));
     problems.push(...validatorProblems(name, station, validators));
     problems.push(...agentHookProblems(name, station, lookup));
+    problems.push(...harnessHookProblems(name, station, lookup));
   }
   return problems;
 }
@@ -180,6 +182,63 @@ function agentHookProblems(name: string, station: StationSource, lookup: NameLoo
       return [{ kind: "unsupported-agent-hook", pointer, message }];
     });
   });
+}
+
+/**
+ * Check that every harness hook's definition sets only what fits its moment.
+ * Call it on the whole section, so a hook no station lists is checked too.
+ *
+ * @param file The global config's path, which each problem names.
+ * @param harnessHooks The config's `harnessHooks` section, or `undefined` when it has none.
+ * @returns One problem per misplaced setting. Empty when there is none.
+ */
+export function harnessHookDefinitionProblems(
+  file: string,
+  harnessHooks: Readonly<Record<string, HarnessHook>> | undefined,
+): ConfigProblem[] {
+  return Object.entries(harnessHooks ?? {}).flatMap(([name, hook]) =>
+    misplacedHookSettingProblems(hook.on, hook, `/harnessHooks/${escapePointer(name)}`, `Harness hook "${name}"`).map(
+      (problem) => ({ ...problem, file }),
+    ),
+  );
+}
+
+/** Check that every harness hook a station lists is defined, and its overrides fit the hook's moment. */
+function harnessHookProblems(name: string, station: StationSource, lookup: NameLookup): NameProblem[] {
+  const defined = lookup.config.harnessHooks ?? {};
+  return (station.harnessHooks ?? []).flatMap((entry, index): NameProblem[] => {
+    const entryAt = `${stationPointer(name)}/harnessHooks/${index}`;
+    const { name: hookName, ...overrides } = overrideOf(entry);
+    const hook = ownValue(defined, hookName);
+    if (hook === undefined) {
+      const pointer = typeof entry === "string" ? entryAt : `${entryAt}/name`;
+      const message = `Station "${name}" names the harness hook "${hookName}", which the harnessHooks section does not define`;
+      return [{ kind: "unknown-harness-hook", pointer, message }];
+    }
+    return misplacedHookSettingProblems(hook.on, overrides, entryAt, `Station "${name}" for harness hook "${hookName}"`);
+  });
+}
+
+/** The harness hook settings that only mean something at some moments, and those moments. */
+const MOMENTS_OF_SETTINGS: readonly { setting: keyof HarnessHookSettings; moments: readonly HookMoment[] }[] = [
+  { setting: "outcomes", moments: ["report", "exit"] },
+  { setting: "onResume", moments: ["enter"] },
+];
+
+/** The settings at `at` that do not fit the hook's moment. `subject` names their owner for the user. */
+function misplacedHookSettingProblems(
+  moment: HookMoment,
+  settings: HarnessHookSettings,
+  at: string,
+  subject: string,
+): NameProblem[] {
+  return MOMENTS_OF_SETTINGS.filter(
+    ({ setting, moments }) => settings[setting] !== undefined && !moments.includes(moment),
+  ).map(({ setting, moments }) => ({
+    kind: "misplaced-hook-setting",
+    pointer: `${at}/${setting}`,
+    message: `${subject} sets "${setting}", which is only allowed on ${moments.join(" and ")} hooks`,
+  }));
 }
 
 export function unknownMachine(file: string, name: string, available: readonly string[]): ConfigProblem {

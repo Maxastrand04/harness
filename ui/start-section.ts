@@ -97,6 +97,7 @@ const PROBLEM_SUMMARIES: Readonly<Record<ProblemStep, string>> = {
   resume: "The station's session could not be resumed.",
   session: "The station's session ended before it reported.",
   validators: "The station's validators could not run.",
+  hook: "One of the station's harness hooks failed.",
 };
 
 /**
