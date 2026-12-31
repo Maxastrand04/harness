@@ -13,9 +13,10 @@ const NOT_STARTED = "Harness session has not started";
 
 /**
  * Load the harness into a Claude Code session. Claude Code calls it when the
- * mod loads. Once the session starts, it restores the folder's stored run and
- * registers the harness's commands and agent tools. It draws the pane, which
- * also starts runs, answers halts and retries or ends paused runs.
+ * mod loads. Once the session starts, it restores the folder's stored run,
+ * recovers it when a station was cut off, and registers the harness's commands
+ * and agent tools. It draws the pane, which also starts runs, answers halts and
+ * retries or ends paused runs.
  *
  * @param on Adds a hook to the session.
  * @returns Nothing.
@@ -32,6 +33,13 @@ export const register: Register = (on) => {
     control.runs = runs;
     control.chords = await loadKeybindings(host, (text) => void $.ui.toast(text));
     await restoreRun($, projectFolder);
+    if ((await $.env.get("HARNESS_CHILD")) !== "1") {
+      try {
+        await runs.recover();
+      } catch (error) {
+        void tellMainAgent($, `Could not recover run: ${messageOf(error)}`).catch(() => {});
+      }
+    }
     keepTimerTicking($);
 
     await $.command.register(RUN_COMMAND);

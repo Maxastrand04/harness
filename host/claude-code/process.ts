@@ -22,7 +22,7 @@ export function startProcess(
   args: readonly string[],
   environment: ProcessEnvironment = {},
 ): HostProcess {
-  const env = variablesToSet(environment);
+  const env = { ...variablesToSet(environment), HARNESS_CHILD: "1" };
   const argv = [...unsetting(environment), command, ...args];
   let child: ReturnType<EngineInterface["process"]["spawn"]> | undefined;
   let stopped = false;

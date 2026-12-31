@@ -486,7 +486,10 @@ describe("drawing the pane", () => {
 
   test("keeps a running station's timer across a reload", async ($, on) => {
     /** The timer counts from the stored start, not from the reload. */
-    const run = runWith({ build: "running" }, { enteredAt: ENTERED - 60_000 });
+    const run = runWith({ build: "running" }, {
+      enteredAt: ENTERED - 60_000,
+      session: { id: "s1", runner: "claude", model: "opus" },
+    });
     const it = await withStoredRun($, on, run);
     const pane = await mountPane($);
     await it.clock.advance(1_000);

@@ -226,6 +226,13 @@ class FakeHost implements Host {
     return this.currentTime;
   }
 
+  /** The host after its program died and started again. Only what it stored is left. */
+  restarted(): FakeHost {
+    const host = new FakeHost();
+    for (const [id, snapshot] of this.snapshots) host.snapshots.set(id, structuredClone(snapshot));
+    return host;
+  }
+
   private keepRunning(): HostProcess {
     const stopping = gate();
     const over = stopping.opened.then(() => this.exitGate);
@@ -3664,5 +3671,456 @@ describe("starting a machine that names an unknown harness hook", () => {
     /** Only harness hooks the machine itself defines count. */
     const started = hookEnv("pass").start(hookMachine({}, { build: { harnessHooks: ["toString"] } }));
     await assert.rejects(started, (error) => error instanceof UnknownHarnessHookError && error.harnessHook === "toString");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Recording a running session and recovering after the host dies
+// ---------------------------------------------------------------------------
+
+const RECOVERY_CONTINUE = /continue where you left off/i;
+const RECOVERY_SETUP = "npm ci";
+const RECOVERY_CHECK = "npm test";
+const RECOVERY_PLAN = machine(ONE_STATION);
+const RECOVERY_HOOKED: StateMachine = {
+  ...machine({ plan: { harnessHooks: ["setup"] } }),
+  harnessHooks: { setup: { on: "enter", command: RECOVERY_SETUP } },
+};
+
+const neverSettles = <T,>(): Promise<T> => new Promise<T>(() => {});
+const workingNamed = (id = "session-1"): Step => (request) => {
+  request.onSession(id);
+  return neverSettles();
+};
+const workingUnnamed: Step = () => neverSettles();
+const passesNamed = (id = "session-1"): Step => (request) => {
+  request.onSession(id);
+  return { ...pass(), sessionId: id };
+};
+const asksNamed = (question = "Which database?", id = "session-1"): Step => (request) => {
+  request.onSession(id);
+  return { ...halt(question), sessionId: id };
+};
+const answeredByAnother: Step = (request) => {
+  request.onSession("stranger");
+  return { ...pass(), sessionId: "stranger" };
+};
+
+function storedRun(host: FakeHost): RunSnapshot {
+  const [run] = host.snapshots.values();
+  assert.ok(run, "expected a stored run");
+  return structuredClone(run);
+}
+
+/** Start a run, let it go as far as it can, and then have the host die and start again. */
+async function killed(
+  { before, after = [] }: { readonly before: readonly Step[]; readonly after?: readonly Step[] },
+  m: StateMachine = RECOVERY_PLAN,
+) {
+  const runnerName = m.stations[m.start]?.runner ?? "fake";
+  const { runners, calls } = fakeRunners({ [runnerName]: [...before, ...after] });
+  const old = new FakeHost();
+  const { id } = await start(new Engine(old, {}), m, runners);
+  await settle();
+  assert.equal(storedRun(old).status, "running", "expected the host to die mid-station");
+  calls.length = 0;
+  return { id, runners, calls, host: old.restarted() };
+}
+
+/** Halt a run on its question, answer it, and have the host die once the answered run can go no further. */
+async function killedAfterAnswer(
+  { before, after = [] }: { readonly before: readonly Step[]; readonly after?: readonly Step[] },
+  m: StateMachine,
+  held: readonly string[],
+) {
+  const { runners, calls } = fakeRunners({ fake: [asksNamed(), ...before, ...after] });
+  const old = new FakeHost();
+  const engine = new Engine(old, {});
+  const { id, finished } = await start(engine, m, runners);
+  await finished;
+  for (const command of held) old.held.add(command);
+  await answer(engine, id, "Postgres", runners);
+  await settle();
+  assert.equal(storedRun(old).status, "running", "expected the host to die mid-station");
+  calls.length = 0;
+  return { id, runners, calls, host: old.restarted() };
+}
+
+const recover = (host: FakeHost, runners: RunnerTable): Promise<ActiveRun | undefined> =>
+  new Engine(host, {}).recover({ loadRunners: async () => runners });
+
+async function recoverToStop(host: FakeHost, runners: RunnerTable): Promise<RunEnd> {
+  const active = await recover(host, runners);
+  assert.ok(active, "expected a run to recover");
+  return active.finished;
+}
+
+describe("recording a session while it works", () => {
+  test("stores the session's id, runner and model before the session ends", async () => {
+    /** A host that dies later can find the session, and knows what it runs on. */
+    const { host } = await killed({ before: [workingNamed("session-1")] }, machine({ plan: { runner: "other", model: "m2" } }));
+    assert.deepEqual(storedRun(host).session, { id: "session-1", runner: "other", model: "m2" });
+  });
+
+  test("stores the id of a later station's session", async () => {
+    /** Every station can be found again, not only the first. */
+    const { host } = await killed({ before: [passesNamed("session-1"), workingNamed("session-2")] }, machine(TWO_STATIONS));
+    assert.equal(storedRun(host).session?.id, "session-2");
+  });
+});
+
+describe("recovering a station whose session had started", () => {
+  test("resumes the recorded session on the runner and model it had", async () => {
+    /** The session that did the work goes on with it (ADR-0008). */
+    const m = machine({ plan: { runner: "other", model: "m2" } });
+    const { host, runners, calls } = await killed({ before: [workingNamed()], after: [passesNamed()] }, m);
+    await recoverToStop(host, runners);
+    assert.deepEqual(
+      calls.map(({ runner, kind, sessionId, model }) => ({ runner, kind, sessionId, model })),
+      [{ runner: "other", kind: "resume", sessionId: "session-1", model: "m2" }],
+    );
+  });
+
+  test("tells the session to continue where it left off", async () => {
+    /** The session already holds its prompt, so it needs only a push. */
+    const { host, runners, calls } = await killed({ before: [workingNamed()], after: [passesNamed()] });
+    await recoverToStop(host, runners);
+    assert.match(calls[0]?.prompt ?? "", RECOVERY_CONTINUE);
+  });
+
+  test("hands back the run's own id", async () => {
+    /** The recovered run is the same run. */
+    const { id, host, runners } = await killed({ before: [workingNamed()], after: [passesNamed()] });
+    assert.equal((await recover(host, runners))?.id, id);
+  });
+
+  test("goes on to the next station", async () => {
+    /** The run carries on as if the host had never died. */
+    const { host, runners } = await killed({ before: [workingNamed()], after: [passesNamed(), passesNamed("session-2")] }, machine(TWO_STATIONS));
+    assert.deepEqual(await recoverToStop(host, runners), { outcome: "pass", station: "build", question: undefined });
+  });
+
+  test("does not count as a station visit", async () => {
+    /** A crash never brings a run closer to its visit limit. */
+    const { host, runners } = await killed({ before: [workingNamed()], after: [passesNamed()] });
+    await recoverToStop(host, runners);
+    assert.deepEqual(storedRun(host).visits, { plan: 1 });
+  });
+
+  test("is allowed on a station at its visit limit", async () => {
+    /** The last allowed visit may still be finished. */
+    const m = machine({ plan: { visitLimit: 1 } });
+    const { host, runners } = await killed({ before: [workingNamed()], after: [passesNamed()] }, m);
+    assert.equal((await recoverToStop(host, runners)).outcome, "pass");
+  });
+
+  test("keeps the time the station was entered", async () => {
+    /** The station's timer goes on from its real start (ADR-0029). */
+    const { host, runners } = await killed({ before: [workingNamed()], after: [workingNamed()] });
+    host.currentTime = 9_000;
+    await recover(host, runners);
+    await settle();
+    assert.equal(storedRun(host).enteredAt, 0);
+  });
+
+  test("does not run its enter hooks again", async () => {
+    /** The hooks had already let the session start. */
+    const { host, runners } = await killed({ before: [workingNamed()], after: [passesNamed()] }, RECOVERY_HOOKED);
+    await recoverToStop(host, runners);
+    assert.deepEqual(host.commands, []);
+  });
+
+  test("resumes the session when the host died during the validators", async () => {
+    /** The stored run does not say the session had reported, so the session reports again. */
+    const m: StateMachine = {
+      ...machine({ plan: { validators: ["tests"] } }),
+      validators: { tests: { command: RECOVERY_CHECK } },
+    };
+    const { runners, calls } = fakeRunners({ fake: [passesNamed(), passesNamed()] });
+    const old = new FakeHost();
+    old.held.add(RECOVERY_CHECK);
+    await start(new Engine(old, {}), m, runners);
+    await settle();
+    await recoverToStop(old.restarted(), runners);
+    assert.deepEqual(calls.map(({ kind }) => kind), ["run", "resume"]);
+  });
+
+  test("works again when the host dies a second time", async () => {
+    /** One crash does not use up the way back. */
+    const { host, runners, calls } = await killed({ before: [workingNamed()], after: [workingNamed(), passesNamed()] });
+    await recover(host, runners);
+    await settle();
+    await recoverToStop(host.restarted(), runners);
+    assert.deepEqual(calls.map(({ sessionId }) => sessionId), ["session-1", "session-1"]);
+  });
+});
+
+describe("recovering a station with no recorded session", () => {
+  test("pauses the run in that station", async () => {
+    /** Nobody knows how much a lost session did. */
+    const { host, runners } = await killed({ before: [workingUnnamed] });
+    assert.deepEqual(await recoverToStop(host, runners), { outcome: "paused", station: "plan", question: undefined });
+  });
+
+  test("starts no session on its own", async () => {
+    /** A new session could redo or fight work the lost one pushed (ADR-0008). */
+    const { host, runners, calls } = await killed({ before: [workingUnnamed] });
+    await recoverToStop(host, runners);
+    assert.deepEqual(calls, []);
+  });
+
+  test("pauses on the resume step", async () => {
+    /** That is the step the pane and the main agent offer starting over on. */
+    const { host, runners } = await killed({ before: [workingUnnamed] });
+    await recoverToStop(host, runners);
+    assert.equal(storedRun(host).problem?.step, "resume");
+  });
+
+  test("says that starting over is the way on", async () => {
+    /** A plain retry has nothing to resume, so the user is told what does work. */
+    const { host, runners } = await killed({ before: [workingUnnamed] });
+    await recoverToStop(host, runners);
+    assert.match(storedRun(host).problem?.printed ?? "", /start(ing)? over/i);
+  });
+
+  test("pauses again on a plain retry", async () => {
+    /** The main agent may retry without asking, so a plain retry must not start afresh. */
+    const { host, runners } = await killed({ before: [workingUnnamed], after: [passesNamed()] });
+    await recoverToStop(host, runners);
+    assert.equal((await retryToStop(storedRun(host).id, host, runners, false, {})).outcome, "paused");
+  });
+
+  test("runs the station in a new session once started over", async () => {
+    /** The user has agreed to a fresh start. */
+    const { host, runners, calls } = await killed({ before: [workingUnnamed], after: [passesNamed()] });
+    await recoverToStop(host, runners);
+    await retryToStop(storedRun(host).id, host, runners, true, {});
+    assert.deepEqual(calls.map(({ kind }) => kind), ["run"]);
+  });
+
+  test("runs its enter hooks again once started over", async () => {
+    /** The host may have died in the middle of one of them. */
+    const { runners } = fakeRunners({ fake: [passesNamed()] });
+    const old = new FakeHost();
+    old.held.add(RECOVERY_SETUP);
+    await start(new Engine(old, {}), RECOVERY_HOOKED, runners);
+    await settle();
+    const host = old.restarted();
+    await recoverToStop(host, runners);
+    await retryToStop(storedRun(host).id, host, runners, true, {});
+    assert.deepEqual(host.commands, [RECOVERY_SETUP]);
+  });
+});
+
+describe("recovering a session that cannot be resumed", () => {
+  for (const [what, step] of [
+    ["the resume fails", cannotResume()],
+    ["another session answers", answeredByAnother],
+  ] as const) {
+    test(`pauses on the resume step when ${what}`, async () => {
+      /** The run waits for someone instead of losing the session's work. */
+      const { host, runners } = await killed({ before: [workingNamed()], after: [step] });
+      await recoverToStop(host, runners);
+      assert.equal(storedRun(host).problem?.step, "resume");
+    });
+
+    test(`sends the continue message to the same session on a retry after ${what}`, async () => {
+      /** The cause may be fixed, and the session still holds the work. */
+      const { host, runners, calls } = await killed({ before: [workingNamed()], after: [step, passesNamed()] });
+      await recoverToStop(host, runners);
+      await retryToStop(storedRun(host).id, host, runners, false, {});
+      const { sessionId, prompt } = calls[1] ?? {};
+      assert.deepEqual([sessionId, RECOVERY_CONTINUE.test(prompt ?? "")], ["session-1", true]);
+    });
+  }
+
+  test("runs a new session once started over", async () => {
+    /** With the session gone for good, the user can agree to a fresh start. */
+    const { host, runners, calls } = await killed({ before: [workingNamed()], after: [cannotResume(), passesNamed()] });
+    await recoverToStop(host, runners);
+    await retryToStop(storedRun(host).id, host, runners, true, {});
+    assert.deepEqual(calls.map(({ kind }) => kind), ["resume", "run"]);
+  });
+});
+
+describe("recovering a station whose resumed session had not started", () => {
+  test("sends the user's answer", async () => {
+    /** The session never got the answer, and must not guess or ask again. */
+    const { host, runners, calls } = await killedAfterAnswer({ before: [], after: [passesNamed()] }, RECOVERY_HOOKED, [RECOVERY_SETUP]);
+    await recoverToStop(host, runners);
+    assert.deepEqual(calls.map(({ prompt }) => prompt), ["Postgres"]);
+  });
+
+  test("runs its enter hooks again", async () => {
+    /** The host died in the middle of one, so it may be half done. */
+    const { host, runners } = await killedAfterAnswer({ before: [], after: [passesNamed()] }, RECOVERY_HOOKED, [RECOVERY_SETUP]);
+    await recoverToStop(host, runners);
+    assert.deepEqual(host.commands, [RECOVERY_SETUP]);
+  });
+
+  test("sends the answer when the session was asked for but never came up", async () => {
+    /** Only the session's own id shows that it got going. */
+    const { host, runners, calls } = await killedAfterAnswer({ before: [workingUnnamed], after: [passesNamed()] }, RECOVERY_PLAN, []);
+    await recoverToStop(host, runners);
+    assert.deepEqual(calls.map(({ prompt }) => prompt), ["Postgres"]);
+  });
+
+  test("sends the failed validators", async () => {
+    /** The session learns what to fix, instead of being told to go on. */
+    const m: StateMachine = {
+      ...machine({ plan: { validators: ["unit-checks"] } }),
+      validators: { "unit-checks": { command: RECOVERY_CHECK } },
+    };
+    const { runners, calls } = fakeRunners({ fake: [passesNamed(), workingUnnamed, passesNamed()] });
+    const old = new FakeHost();
+    old.exits.set(RECOVERY_CHECK, [1]);
+    await start(new Engine(old, {}), m, runners);
+    await settle();
+    await recoverToStop(old.restarted(), runners);
+    assert.match(calls[2]?.prompt ?? "", /unit-checks/);
+  });
+
+  test("tells the session to continue when it had started", async () => {
+    /** It already has the answer, which is not sent twice. */
+    const { host, runners, calls } = await killedAfterAnswer({ before: [workingNamed()], after: [passesNamed()] }, RECOVERY_PLAN, []);
+    await recoverToStop(host, runners);
+    assert.match(calls[0]?.prompt ?? "", RECOVERY_CONTINUE);
+  });
+
+  test("still sends the answer on a retry after a broken config", async () => {
+    /** Pausing on the config does not lose the answer. */
+    const { host, runners, calls } = await killedAfterAnswer({ before: [workingUnnamed], after: [passesNamed()] }, RECOVERY_PLAN, []);
+    const active = await new Engine(host, {}).recover({ loadRunners: () => Promise.reject(new Error("bad config")) });
+    await active?.finished;
+    await retryToStop(storedRun(host).id, host, runners, false, {});
+    assert.deepEqual(calls.map(({ prompt }) => prompt), ["Postgres"]);
+  });
+});
+
+describe("recovering when there is nothing to recover", () => {
+  /** A host whose run was left halted, paused or ended, or that has none. */
+  async function left(state: "halted" | "paused" | "ended" | "no run") {
+    const step = { halted: asksNamed(), paused: cannotResume(), ended: passesNamed(), "no run": passesNamed() }[state];
+    const { runners, calls } = fakeRunners({ fake: [step] });
+    const old = new FakeHost();
+    if (state !== "no run") {
+      await (await start(new Engine(old, {}), RECOVERY_PLAN, runners)).finished;
+      assert.equal(storedRun(old).status, state);
+    }
+    calls.length = 0;
+    return { host: old.restarted(), runners, calls };
+  }
+
+  for (const state of ["halted", "paused", "ended", "no run"] as const) {
+    test(`hands back nothing for ${state}`, async () => {
+      /** The host learns that no run is on its way. */
+      const { host, runners } = await left(state);
+      assert.equal(await recover(host, runners), undefined);
+    });
+  }
+
+  for (const state of ["halted", "paused", "ended"] as const) {
+    test(`leaves a run that is ${state} as it was stored`, async () => {
+      /** Such a run waits for the user or is over, and no process of it died. */
+      const { host, runners } = await left(state);
+      const before = storedRun(host);
+      await recover(host, runners);
+      await settle();
+      assert.deepEqual(storedRun(host), before);
+    });
+  }
+
+  test("does not read the config", async () => {
+    /** A broken config is no concern of a host with nothing to recover. */
+    const { host } = await left("halted");
+    let reads = 0;
+    const loadRunners = async (): Promise<RunnerTable> => {
+      reads += 1;
+      return {};
+    };
+    await new Engine(host, {}).recover({ loadRunners });
+    assert.equal(reads, 0);
+  });
+
+  test("leaves a station the engine still has working", async () => {
+    /** Its session is alive, so a resume would put two processes on it. */
+    const { runners, calls } = fakeRunners({ fake: [workingNamed(), passesNamed()] });
+    const engine = new Engine(new FakeHost(), {});
+    await start(engine, RECOVERY_PLAN, runners);
+    await settle();
+    await engine.recover({ loadRunners: async () => runners });
+    await settle();
+    assert.deepEqual(calls.map(({ kind }) => kind), ["run"]);
+  });
+
+  test("resumes the session once when asked twice at the same time", async () => {
+    /** The second call finds the run working. */
+    const { host, runners, calls } = await killed({ before: [workingNamed()], after: [workingNamed(), workingNamed()] });
+    const engine = new Engine(host, {});
+    const loadRunners = async (): Promise<RunnerTable> => runners;
+    await Promise.all([engine.recover({ loadRunners }), engine.recover({ loadRunners })]);
+    await settle();
+    assert.equal(calls.length, 1);
+  });
+});
+
+describe("recovering on a config that no longer fits", () => {
+  /** Recover on runners that cannot be loaded, and wait until the run stops. */
+  async function onBrokenConfig(host: FakeHost): Promise<RunEnd | undefined> {
+    const loadRunners = () => Promise.reject(new Error('No runner "fake" in config.json'));
+    return (await new Engine(host, {}).recover({ loadRunners }))?.finished;
+  }
+
+  test("asks for the runners of the run's state machine", async () => {
+    /** The host reads the config for the machine that is running. */
+    const { host, runners } = await killed({ before: [workingNamed()], after: [passesNamed()] });
+    const asked: string[] = [];
+    const loadRunners = async (name: string): Promise<RunnerTable> => {
+      asked.push(name);
+      return runners;
+    };
+    await new Engine(host, {}).recover({ loadRunners });
+    assert.deepEqual(asked, ["test-machine"]);
+  });
+
+  test("pauses the run when the config is broken", async () => {
+    /** A refusal would leave it marked as running with nothing at work (ADR-0027). */
+    const { host } = await killed({ before: [workingNamed()] });
+    assert.equal((await onBrokenConfig(host))?.outcome, "paused");
+  });
+
+  test("keeps what is wrong with the config", async () => {
+    /** Whoever fixes it sees the config's own problem. */
+    const { host } = await killed({ before: [workingNamed()] });
+    await onBrokenConfig(host);
+    assert.equal(storedRun(host).problem?.printed, 'No runner "fake" in config.json');
+  });
+
+  test("continues the session on a retry once the config is fixed", async () => {
+    /** The session is still there, and only the config was in the way. */
+    const { host, runners, calls } = await killed({ before: [workingNamed()], after: [passesNamed()] });
+    await onBrokenConfig(host);
+    await retryToStop(storedRun(host).id, host, runners, false, {});
+    const { sessionId, prompt } = calls[0] ?? {};
+    assert.deepEqual([sessionId, RECOVERY_CONTINUE.test(prompt ?? "")], ["session-1", true]);
+  });
+
+  test("pauses the run when a station's runner is missing", async () => {
+    /** A runner taken out of the harness must not leave the run stuck. */
+    const { host } = await killed({ before: [workingNamed()] });
+    assert.equal((await recoverToStop(host, {})).outcome, "paused");
+  });
+
+  test("pauses the run when a CI validator's module is missing", async () => {
+    /** The same holds for the version control module. */
+    const { runners } = fakeRunners({ fake: [workingNamed()] });
+    const old = new FakeHost();
+    const m: StateMachine = {
+      ...machine({ plan: { validators: ["pipeline"] } }),
+      validators: { pipeline: { ci: "hub" } },
+    };
+    await start(new Engine(old, hub()), m, runners);
+    await settle();
+    assert.equal((await recoverToStop(old.restarted(), runners)).outcome, "paused");
   });
 });

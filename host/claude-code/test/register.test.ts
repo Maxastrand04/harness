@@ -213,6 +213,12 @@ const fails = (id = "s1"): Script => session({ result: "fail", reason: "broken b
 const asks = (question: string, id = "s1", denied: [string, Json][] = []): Script =>
   session({ result: "halt", reason: "needs input", question }, id, denied);
 const works = (): Script => ({ pieces: [], exit: 0, works: true });
+/** A session that gives its id and then works until it is stopped. */
+const worksAs = (id = "s1"): Script => ({
+  pieces: [`${JSON.stringify({ type: "system", subtype: "init", cwd: PROJECT, session_id: id })}\n`],
+  exit: 0,
+  works: true,
+});
 const PROBLEM_PRINTED = "You are not logged in";
 const cannotStart = (): Script => ({ pieces: [`${PROBLEM_PRINTED}\n`], exit: 1 });
 const sessionGone = (): Script => ({
@@ -1332,5 +1338,122 @@ describe("retrying a paused run", () => {
     await openAnew($, it);
     await call($, "retry", { run: id });
     expect(it.run?.outcome).toBe("pass");
+  });
+});
+
+/** A run whose session gave its id and was working when Claude Code died. */
+async function killedMidStation($: Engine, on: On, ...after: Script[]): Promise<{ it: World; id: string }> {
+  const it = world(on);
+  it.scripts.push(worksAs("s1"), ...after);
+  await open($);
+  return { it, id: await started($, it) };
+}
+
+describe("opening Claude Code after it died mid-station", () => {
+  test("resumes the station's session", async ($, on) => {
+    /** The session the dead host left is the one that goes on. */
+    const { it } = await killedMidStation($, on, passes());
+    await openAnew($, it);
+    expect(valuesOf(it.sessions[1], "--resume")).toEqual(["s1"]);
+  });
+
+  test("carries the run to its end", async ($, on) => {
+    /** The run is no longer stuck where it can only be ended. */
+    const { it } = await killedMidStation($, on, passes());
+    await openAnew($, it);
+    expect(it.run?.outcome).toBe("pass");
+  });
+
+  test("starts the session while the recovered station still works", async ($, on) => {
+    /** The user can chat at once, and does not wait for the station. */
+    const { it } = await killedMidStation($, on, worksAs("s1"));
+    await openAnew($, it);
+    expect([it.sessions.length, it.run?.status]).toEqual([2, "running"]);
+  });
+
+  test("uses a rule added to the config while Claude Code was closed", async ($, on) => {
+    /** Recovery reads the runner settings again (ADR-0027). */
+    const { it } = await killedMidStation($, on, passes());
+    const changed = configWith((config) => {
+      config.runners.claude.allow = ["Bash(deploy:*)"];
+    });
+    it.files.set(CONFIG, JSON.stringify(changed));
+    await openAnew($, it);
+    expect(valuesOf(it.sessions[1], "--allowedTools")).toContain("Bash(deploy:*)");
+  });
+
+  test("shows the run as paused when no session id was recorded", async ($, on) => {
+    /** The pane offers its buttons for a paused run instead of a timer that never stops. */
+    const it = world(on);
+    it.scripts.push(works());
+    await open($);
+    await started($, it);
+    await openAnew($, it);
+    expect(it.run?.status).toBe("paused");
+  });
+
+  test("tells the main agent when recovery pauses the run", async ($, on) => {
+    /** The main agent hears of the problem without anyone asking. */
+    const it = world(on);
+    it.scripts.push(works());
+    await open($);
+    const id = await started($, it);
+    await openAnew($, it);
+    expect(it.messages.at(-1)).toContain(`Run ${id} (quick) paused on a problem`);
+  });
+
+  test("marks child processes so a station's own session skips recovery", async ($, on) => {
+    /** A station's headless Claude session loads the mod in the same folder and must not recover its own run. */
+    const { it } = await killedMidStation($, on, passes());
+    expect(it.sessions[0]?.variables["HARNESS_CHILD"]).toBe("1");
+    it.variables["HARNESS_CHILD"] = "1";
+    await openAnew($, it);
+    expect(it.sessions).toHaveLength(1);
+  });
+
+  test("still registers tools and tells the main agent when recovery cannot save", async ($, on) => {
+    /** A broken store during recovery must not leave the session without harness commands and tools. */
+    const it = world(on);
+    it.scripts.push(works());
+    await open($);
+    await started($, it);
+    it.tools.length = 0;
+    it.commands.length = 0;
+    it.storeBroken = "the disk is full";
+    await openAnew($, it);
+    expect(it.tools).toEqual(["start", "answer", "retry", "end"]);
+    expect(it.commands).toEqual(["run", "harness"]);
+    expect(it.messages.at(-1)).toContain("the disk is full");
+  });
+});
+
+describe("opening Claude Code on a broken config after it died mid-station", () => {
+  test("pauses the run", async ($, on) => {
+    /** Nothing can resume the session yet, and the run must not look like it works. */
+    const { it } = await killedMidStation($, on);
+    it.files.set(CONFIG, "{");
+    await openAnew($, it);
+    expect(it.run?.status).toBe("paused");
+  });
+
+  test("gives the config's problems as the reason", async ($, on) => {
+    /** The user learns what to fix. */
+    const { it } = await killedMidStation($, on);
+    const broken = configWith((config) => {
+      config.stations.build.skil = "typo";
+    });
+    it.files.set(CONFIG, JSON.stringify(broken));
+    await openAnew($, it);
+    expect(it.run?.problem?.printed).toContain("skil");
+  });
+
+  test("resumes the session on a retry once the config is fixed", async ($, on) => {
+    /** Fixing the config is enough to carry the run on. */
+    const { it, id } = await killedMidStation($, on, passes());
+    it.files.set(CONFIG, "{");
+    await openAnew($, it);
+    it.files.set(CONFIG, JSON.stringify(globalConfig()));
+    await call($, "retry", { run: id });
+    expect(valuesOf(it.sessions[1], "--resume")).toEqual(["s1"]);
   });
 });

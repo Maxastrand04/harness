@@ -61,10 +61,8 @@ export const REPORT_SCHEMA = {
   },
 } as const;
 
-/** What a runner needs to start a station in a new session. */
-export interface StationRequest {
-  /** The full prompt: the skill call with its option lines, the run's inputs, and any carried reason. */
-  readonly prompt: string;
+/** What a runner needs for every session of a station, new or continued. */
+interface SessionRequest {
   /** The model name, in the runner's own spelling. */
   readonly model: string;
   /** Allow-list entries to add to the runner's own list for this session (ADR-0002). */
@@ -73,22 +71,29 @@ export interface StationRequest {
   readonly commands: readonly string[];
   /** The agent hooks the session runs with, beside any the user has set in the CLI itself. */
   readonly agentHooks: readonly AgentHook[];
+  /**
+   * Tell the engine which session the station runs in. The runner calls it once,
+   * as soon as its CLI has given the session's id and while the session still
+   * works, so that a host that dies later can find the session again (ADR-0008).
+   *
+   * @param sessionId The session's id, as the report will give it.
+   * @returns Nothing. The runner does not wait for the engine to save it.
+   */
+  readonly onSession: (sessionId: string) => void;
+}
+
+/** What a runner needs to start a station in a new session. */
+export interface StationRequest extends SessionRequest {
+  /** The full prompt: the skill call with its option lines, the run's inputs, and any carried reason. */
+  readonly prompt: string;
 }
 
 /** What a runner needs to continue a station's earlier session with a new message. */
-export interface ResumeRequest {
+export interface ResumeRequest extends SessionRequest {
   /** The session to continue, as an earlier report gave it. */
   readonly sessionId: string;
   /** The new message, such as the user's answer to a halt. */
   readonly prompt: string;
-  /** The model name, in the runner's own spelling. */
-  readonly model: string;
-  /** Allow-list entries to add to the runner's own list for this session. */
-  readonly allow: readonly string[];
-  /** Shell commands the session must be able to run. The runner turns them into its own rules (ADR-0009). */
-  readonly commands: readonly string[];
-  /** The agent hooks the session runs with, beside any the user has set in the CLI itself. */
-  readonly agentHooks: readonly AgentHook[];
 }
 
 /**

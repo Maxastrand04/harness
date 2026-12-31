@@ -11,8 +11,8 @@ import type { Host } from "../host.ts";
 
 /**
  * The one way into the engine for everything in the mod that starts, answers,
- * retries or ends a run, such as the slash command, the agent tools and the
- * pane. Holds the session's one engine (ADR-0024).
+ * retries, recovers or ends a run, such as the slash command, the agent tools
+ * and the pane. Holds the session's one engine (ADR-0024).
  */
 export class Runs {
   private readonly host: Host;
@@ -100,6 +100,21 @@ export class Runs {
       runners: runnerTable(config.runners),
     });
     this.watch(active.finished);
+  }
+
+  /**
+   * Carry on the project folder's run when an earlier session died while one of
+   * its stations worked. Call it once, when the session starts. Reads the runner
+   * settings from the config again (ADR-0027), then leaves the run working in
+   * the background.
+   *
+   * @returns Resolves once the run is working again or paused, or at once when there is nothing to recover.
+   */
+  async recover(): Promise<void> {
+    const active = await this.engine.recover({
+      loadRunners: async (machine) => runnerTable((await this.configFor(machine)).runners),
+    });
+    if (active !== undefined) this.watch(active.finished);
   }
 
   /**
