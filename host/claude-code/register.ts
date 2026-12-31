@@ -33,7 +33,13 @@ export const register: Register = (on) => {
     control.runs = runs;
     control.chords = await loadKeybindings(host, (text) => void $.ui.toast(text));
     await restoreRun($, projectFolder);
-    await runs.recover();
+    if ((await $.env.get("HARNESS_CHILD")) !== "1") {
+      try {
+        await runs.recover();
+      } catch (error) {
+        void tellMainAgent($, `Could not recover run: ${messageOf(error)}`).catch(() => {});
+      }
+    }
     keepTimerTicking($);
 
     await $.command.register(RUN_COMMAND);

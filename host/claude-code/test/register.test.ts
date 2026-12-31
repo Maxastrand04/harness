@@ -1401,6 +1401,30 @@ describe("opening Claude Code after it died mid-station", () => {
     await openAnew($, it);
     expect(it.messages.at(-1)).toContain(`Run ${id} (quick) paused on a problem`);
   });
+
+  test("marks child processes so a station's own session skips recovery", async ($, on) => {
+    /** A station's headless Claude session loads the mod in the same folder and must not recover its own run. */
+    const { it } = await killedMidStation($, on, passes());
+    expect(it.sessions[0]?.variables["HARNESS_CHILD"]).toBe("1");
+    it.variables["HARNESS_CHILD"] = "1";
+    await openAnew($, it);
+    expect(it.sessions).toHaveLength(1);
+  });
+
+  test("still registers tools and tells the main agent when recovery cannot save", async ($, on) => {
+    /** A broken store during recovery must not leave the session without harness commands and tools. */
+    const it = world(on);
+    it.scripts.push(works());
+    await open($);
+    await started($, it);
+    it.tools.length = 0;
+    it.commands.length = 0;
+    it.storeBroken = "the disk is full";
+    await openAnew($, it);
+    expect(it.tools).toEqual(["start", "answer", "retry", "end"]);
+    expect(it.commands).toEqual(["run", "harness"]);
+    expect(it.messages.at(-1)).toContain("the disk is full");
+  });
 });
 
 describe("opening Claude Code on a broken config after it died mid-station", () => {

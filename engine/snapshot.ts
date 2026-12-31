@@ -77,7 +77,7 @@ export interface StationResult {
 export interface StationEntry {
   /** Whether the station runs on its rerun settings, because it failed earlier in the run. */
   readonly rerun: boolean;
-  /** The message sent into the session being resumed, or `undefined` when the station starts a new one. */
+  /** The message still waiting for a resumed session, or `undefined` once the session has started or for a new one. */
   readonly message: string | undefined;
 }
 
