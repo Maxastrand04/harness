@@ -1,5 +1,6 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
+import { setImmediate as turn } from "node:timers/promises";
 
 import type { RunnerSettings } from "../engine/config.ts";
 import type { AgentHook } from "../engine/machine.ts";
@@ -21,10 +22,15 @@ const HOME = "/home/user";
 const PROJECT = "/work/repo";
 const SESSION = "0ea63afd-ede6-487f-b1d2-c303b1d2e7a4";
 
-/** What one scripted process prints, and the code it exits with. */
+/** What one scripted process prints, and the code it exits with. `"open"` keeps it running. */
 interface Script {
   readonly lines: readonly string[];
-  readonly exit: number;
+  readonly exit: number | "open";
+}
+
+/** Let everything that can move on without outside help do so. */
+async function settle(): Promise<void> {
+  for (let i = 0; i < 20; i += 1) await turn();
 }
 
 class FakeHost implements Host {
@@ -39,11 +45,13 @@ class FakeHost implements Host {
     this.started.push({ command, args: [...args] });
     const script = this.#scripts.shift();
     if (script === undefined) throw new Error("the fake host ran out of scripted processes");
+    const exited = script.exit === "open" ? new Promise<number>(() => {}) : Promise.resolve(script.exit);
     return {
       output: (async function* () {
         yield* script.lines;
+        if (script.exit === "open") await exited;
       })(),
-      exited: Promise.resolve(script.exit),
+      exited,
       stop() {},
     };
   }
@@ -966,4 +974,62 @@ describe("which agent hooks the Claude runner can run", () => {
       assert.match(claudeProblem(event) ?? "", new RegExp(event));
     });
   }
+});
+
+describe("a Claude session's id", () => {
+  const unknown: Script = {
+    lines: [
+      closing({
+        subtype: "error_during_execution",
+        is_error: true,
+        startup_failure_reason: "resume_target_not_found",
+        errors: ["No conversation found"],
+      }),
+    ],
+    exit: 1,
+  };
+
+  function watch(...scripts: Script[]) {
+    const told: string[] = [];
+    const request = {
+      prompt: "Do it.",
+      model: "sonnet",
+      allow: [],
+      commands: [],
+      agentHooks: [],
+      onSession: (id: string) => void told.push(id),
+    };
+    return { runner: runnerOn(new FakeHost(...scripts)), request, told };
+  }
+
+  test("is told while the session still works", async () => {
+    /** The engine hears it from the first message, not from the report. */
+    const { runner, request, told } = watch({ lines: [opening()], exit: "open" });
+    void runner.run(request);
+    await settle();
+    assert.deepEqual(told, [SESSION]);
+  });
+
+  test("is told while a resumed session still works", async () => {
+    /** The engine learns that its message's session has started up again. */
+    const { runner, request, told } = watch({ lines: [opening()], exit: "open" });
+    void runner.resume({ ...request, sessionId: SESSION });
+    await settle();
+    assert.deepEqual(told, [SESSION]);
+  });
+
+  test("is told once, though every message carries it", async () => {
+    /** One session is one notice. */
+    const { runner, request, told } = watch(session());
+    await runner.run(request);
+    assert.deepEqual(told, [SESSION]);
+  });
+
+  test("is told only by a resume that found its session", async () => {
+    /** Claude's refusal repeats the id it was asked for, which starts no session. */
+    const { runner, request, told } = watch(unknown, session());
+    await runner.resume({ ...request, sessionId: SESSION }).catch(() => {});
+    await runner.resume({ ...request, sessionId: SESSION });
+    assert.deepEqual(told, [SESSION]);
+  });
 });
