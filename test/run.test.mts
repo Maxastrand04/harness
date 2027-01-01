@@ -493,8 +493,9 @@ describe("starting a run", () => {
     const { runners } = fakeRunners({ fake: [pass(), pass()] });
     const run = await start(new Engine(host, hub()), machine(TWO_STATIONS), runners);
     await run.finished;
+    const places = host.saves.map(({ id, current, status }) => [id, current, status]);
     assert.deepEqual(
-      host.saves.map(({ id, current, status }) => [id, current, status]),
+      places.filter((place, at) => place.join() !== places[at - 1]?.join()),
       [
         [run.id, "plan", "running"],
         [run.id, "build", "running"],
@@ -508,7 +509,7 @@ describe("starting a run", () => {
     const { runners } = fakeRunners({ fake: [pass()] });
     const run = await start(new Engine(host, hub()), machine(ONE_STATION), runners);
     await run.finished;
-    assert.deepEqual(host.progress.map(({ id }) => id), [run.id, run.id]);
+    assert.deepEqual([...new Set(host.progress.map(({ id }) => id))], [run.id]);
   });
 
   test("the first snapshot saved names the start station as current", async () => {
@@ -3545,13 +3546,13 @@ describe("a hook that fails on halt", () => {
   });
 
   for (const moment of ["report", "exit"] as const) {
-    test(`on ${moment} leaves the enter hooks out when the station starts over`, async () => {
-      /** Starting over is not a new visit, so only the work and what follows it repeat. */
+    test(`on ${moment} runs the enter hooks again when the station starts over`, async () => {
+      /** The new session gets the setup its enter hooks do. */
       const env = failingOnce("broken", "pass", "pass");
       const hooks = { prepare: enterHook("prepare"), broken: { on: moment, command: "broken" } };
       await env.start(hookMachine(hooks, { build: { harnessHooks: ["prepare", "broken"] } }));
       await env.retry(true);
-      assert.deepEqual(env.host.log, ["prepare", "session build", "broken", "session build", "broken"]);
+      assert.deepEqual(env.host.log, ["prepare", "session build", "broken", "prepare", "session build", "broken"]);
     });
   }
 });
@@ -3614,10 +3615,7 @@ describe("a hook that fails on ignore", () => {
     };
     await env.start(hookMachine(hooks, { build: { harnessHooks: ["warnReport", "warnExit"] } }));
     const midRunSaves = env.host.saves.filter((run) => run.status === "running" && run.hookFailures?.["build"] !== undefined);
-    assert.deepEqual(
-      midRunSaves.map((run) => run.stations["build"]),
-      ["running", "running"],
-    );
+    assert.deepEqual([...new Set(midRunSaves.map((run) => run.stations["build"]))], ["running"]);
     assert.equal(env.latest().stations["build"], "pass");
   });
 });
@@ -3830,8 +3828,8 @@ describe("recovering a station whose session had started", () => {
     assert.deepEqual(host.commands, []);
   });
 
-  test("resumes the session when the host died during the validators", async () => {
-    /** The stored run does not say the session had reported, so the session reports again. */
+  test("does not resume the session when the host died during the validators", async () => {
+    /** The session had reported, so only the validators run again (ADR-0008). */
     const m: StateMachine = {
       ...machine({ plan: { validators: ["tests"] } }),
       validators: { tests: { command: RECOVERY_CHECK } },
@@ -3842,7 +3840,7 @@ describe("recovering a station whose session had started", () => {
     await start(new Engine(old, {}), m, runners);
     await settle();
     await recoverToStop(old.restarted(), runners);
-    assert.deepEqual(calls.map(({ kind }) => kind), ["run", "resume"]);
+    assert.deepEqual(calls.map(({ kind }) => kind), ["run"]);
   });
 
   test("works again when the host dies a second time", async () => {
@@ -3899,13 +3897,8 @@ describe("recovering a station with no recorded session", () => {
   });
 
   test("runs its enter hooks again once started over", async () => {
-    /** The host may have died in the middle of one of them. */
-    const { runners } = fakeRunners({ fake: [passesNamed()] });
-    const old = new FakeHost();
-    old.held.add(RECOVERY_SETUP);
-    await start(new Engine(old, {}), RECOVERY_HOOKED, runners);
-    await settle();
-    const host = old.restarted();
+    /** The new session gets the setup its enter hooks do. */
+    const { host, runners } = await killed({ before: [workingUnnamed], after: [passesNamed()] }, RECOVERY_HOOKED);
     await recoverToStop(host, runners);
     await retryToStop(storedRun(host).id, host, runners, true, {});
     assert.deepEqual(host.commands, [RECOVERY_SETUP]);

@@ -52,6 +52,10 @@ _Avoid_: Hook (say which kind), validator (a validator is run by the harness, af
 A named shell command the engine runs in the project root when a station is entered, when its session has reported or when its outcome is final, and which never changes that outcome.
 _Avoid_: Hook (say which kind), validator (a validator judges the station's work), station script
 
+**Part**:
+One piece of a **Station** visit with a state of its own: a **Harness hook**, the agent session or a **Validator**.
+_Avoid_: Step, substation, phase
+
 **Handler**:
 The harness's code for one kind of validator, which tells a station what its work has to meet and then judges that work.
 _Avoid_: Checker, adapter, validator (a validator is the named check, its handler is what runs it)
@@ -97,11 +101,11 @@ Repeating only the step a paused run broke on, after which the run carries on; n
 _Avoid_: Rerun, answer, restart
 
 **Start over**:
-A **Retry** that runs the station in a new session instead of the one it had, done only once the user has agreed.
+A **Retry** that runs the station again from its first enter **Harness hook**, in a new session instead of the one it had, done only once the user has agreed.
 _Avoid_: Restart, reset
 
 **Recovery**:
-What the engine does when a **Host** starts and finds a **Run** marked as running with nothing working on it: it resumes the **Station**'s **Runner** session, or pauses the run on a **Problem**; not counted as a station visit.
+What the engine does when a **Host** starts and finds a **Run** marked as running with nothing working on it: it carries on from the **Part** that had not finished, or pauses the run on a **Problem**; not counted as a station visit.
 _Avoid_: Retry (someone asks for a retry), restart, restore
 
 **Stopped**:
@@ -126,6 +130,7 @@ _Avoid_: Retry count, max loops
 - A **State machine** has one or more **Stations**; a **Station** can appear in many **State machines**
 - A `pass` or `fail` **Outcome** of a **Station** maps to at most one next **Station** in a given **State machine**, and `fail` may map to `resume`, which continues the same session; a station's own question maps to none, since the answer resumes the same **Station**
 - A **Validator halt** follows the **Station**'s `fail` transition once the user has answered
+- A **Station** visit has one **Part** per listed **Harness hook** and **Validator**, plus one for the agent session, in the order they run; a later visit replaces them
 - A **Station** reports zero or more **Denied calls** beside its **Outcome**, and they never change it; a **Run** keeps each distinct one under its **Station**, over all that station's visits
 - A **Host** runs many **Runs** over its life; a **Run** belongs to one **Host** and one **State machine**
 - A **Run** starts one **Runner** session per **Station** visit, except a visit that answers a station's own question or follows `resume`, which continues the earlier session

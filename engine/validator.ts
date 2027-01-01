@@ -38,6 +38,22 @@ export interface ValidatorOptions {
   readonly versionControls: VersionControlTable;
 }
 
+/** One validator starting or finishing, as it happens. */
+export interface ValidatorProgress {
+  /** The validator's name, a key in the machine's `validators`. */
+  readonly validator: string;
+  /** Its place in the station's `validators` list, counted from 0. */
+  readonly position: number;
+  /** `running` as it starts, then `pass` or `fail` as its verdict is in. */
+  readonly state: "running" | "pass" | "fail";
+}
+
+/** What it takes to run a station's validators and follow them as they go. */
+export interface ValidatorRunOptions extends ValidatorOptions {
+  /** Told of every start and verdict, and waited for before the validators go on. Nobody is told when missing. */
+  readonly onProgress?: (progress: ValidatorProgress) => Promise<void>;
+}
+
 /**
  * Refuse a machine with a CI validator no version control module can judge.
  * Call it before a run starts or continues.
@@ -70,15 +86,16 @@ export function validatorBriefs(options: ValidatorOptions): readonly ValidatorBr
 /**
  * Judge a station that reported pass by running every validator it names, in
  * order. Call it before following the station's pass transition. Can start
- * processes in the project root and take many minutes.
+ * processes in the project root and take many minutes. Tells `onProgress` as
+ * each validator starts and finishes.
  *
- * @param options The machine, the station, the host and the version control table.
+ * @param options The machine, the station, the host, the version control table and who to tell of progress.
  * @returns Every failure, in the order the validators ran. Empty when the station's pass stands.
  * @throws {UnknownValidatorError} The station names a validator the machine does not define.
  * @throws {UnknownVersionControlError} A CI validator of the station names a module the table lacks.
  * @throws {NoBranchError} The project folder has no current branch whose checks can be judged.
  */
-export async function runValidators(options: ValidatorOptions): Promise<readonly ValidatorFailure[]> {
+export async function runValidators(options: ValidatorRunOptions): Promise<readonly ValidatorFailure[]> {
   const failures: ValidatorFailure[] = [];
   for (const { validator, handler } of handlersOf(options)) {
     const verdict = await handler.judge();

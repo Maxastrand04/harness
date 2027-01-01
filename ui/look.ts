@@ -1,9 +1,9 @@
-import type { StationState } from "../engine/snapshot.ts";
+import type { PartState, StationState } from "../engine/snapshot.ts";
 
 /** A colour as six-digit hex, so it draws the same in every host and theme. */
 export type Hex = `#${string}`;
 
-/** How the pane shows a station in one state. */
+/** How the pane shows a station, or a part of its visit, in one state. */
 export interface StationLook {
   /** The symbols that lead the row, one character each. More than one turns through them, one a second. */
   readonly symbols: readonly string[];
@@ -32,4 +32,13 @@ export const STATION_LOOKS: Readonly<Record<StationState, StationLook>> = {
   halt: { symbols: ["✗"], colour: RED, word: "halted" },
   paused: { symbols: ["‖"], colour: YELLOW, word: "paused" },
   stopped: { symbols: ["■"], colour: YELLOW, word: "stopped" },
+};
+
+/** What the pane calls the agent session's row, which has no name of its own. */
+export const SESSION_LABEL = "session";
+
+/** How the pane shows a part of a station's visit, for each state it can be in. */
+export const PART_LOOKS: Readonly<Record<PartState, StationLook>> = {
+  ...STATION_LOOKS,
+  skipped: { symbols: ["-"], colour: undefined, word: "skipped" },
 };

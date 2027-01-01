@@ -79,8 +79,9 @@ export interface RetryRequest {
   /** The id of the paused run. */
   readonly id: string;
   /**
-   * `false` repeats the step that broke. `true` runs the station again in a new
-   * session, which may redo work, so pass it only once the user has agreed (ADR-0008).
+   * `false` repeats the step that broke. `true` runs the station again from its
+   * first enter hook in a new session, which may redo work, so pass it only once
+   * the user has agreed (ADR-0008).
    */
   readonly startOver: boolean;
   /** Every runner a station may name. */
@@ -91,7 +92,7 @@ export interface RetryRequest {
 export interface RecoverRequest {
   /**
    * Build the runner table for the run's state machine from the config as it is
-   * now (ADR-0027). The engine calls it only when there is a session to resume.
+   * now (ADR-0027). The engine calls it only when there is a part to carry on from.
    *
    * @param machine The state machine's name.
    * @returns Every runner a station may name. A rejection pauses the run on a problem that holds the error's message.
@@ -224,9 +225,9 @@ export class Engine {
 
   /**
    * Carry on the folder's run after the host died in the middle of a station.
-   * Call it once, when the host starts. Resumes the station's runner session in
-   * the background, or pauses the run on a problem, saving and sending progress
-   * at every transition (ADR-0008).
+   * Call it once, when the host starts. Carries on from the unfinished part of
+   * the station's visit in the background, or pauses the run on a problem,
+   * saving and sending progress at every transition (ADR-0008).
    *
    * @param request How to build the runner table.
    * @returns The run's id and a promise of where the run stops next, or `undefined` when the folder has no run to recover.

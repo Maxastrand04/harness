@@ -10,6 +10,42 @@ import type { ValidatorFailure } from "./validator.ts";
 export type StationState = "pending" | "running" | "paused" | "stopped" | Outcome;
 
 /**
+ * How far one part of a station's visit got. The states mean what they mean for
+ * a station, and `skipped` means the part does not apply to this visit.
+ */
+export type PartState = StationState | "skipped";
+
+/** A harness hook as one part of a station's visit. */
+export interface HookPart {
+  readonly kind: "hook";
+  /** The hook's name, a key in the machine's `harnessHooks`. */
+  readonly name: string;
+  /** The moment it runs at. */
+  readonly moment: HookMoment;
+  /** Its place in the station's `harnessHooks` list, counted from 0. */
+  readonly position: number;
+  readonly state: PartState;
+}
+
+/** The agent session as one part of a station's visit. */
+export interface SessionPart {
+  readonly kind: "session";
+  /** Its state, which is what the session reported once it has. */
+  readonly state: PartState;
+}
+
+/** A validator as one part of a station's visit. */
+export interface ValidatorPart {
+  readonly kind: "validator";
+  /** The validator's name, a key in the machine's `validators`. */
+  readonly name: string;
+  readonly state: PartState;
+}
+
+/** One piece of a station's visit with a state of its own, for the pane to show and a recovery to carry on from (ADR-0008). */
+export type StationPart = HookPart | SessionPart | ValidatorPart;
+
+/**
  * Whether the run is moving, waiting for an answer, waiting for a retry, or
  * over. A run ended by a visit limit is `ended`, not `halted`, since no answer
  * can continue it.
@@ -156,6 +192,12 @@ export interface RunSnapshot {
    * entry. Missing in a snapshot stored by a version that did not record it.
    */
   readonly hookFailures?: Readonly<Record<string, readonly IgnoredHookFailure[]>>;
+  /**
+   * Every configured part of each station's latest visit, in the order they
+   * run, keyed by station name. A station the run has not entered has no entry.
+   * Missing in a snapshot stored by a version that did not record it.
+   */
+  readonly parts?: Readonly<Record<string, readonly StationPart[]>>;
   /** How the run ended, once `status` is `ended`. */
   readonly outcome: RunOutcome | undefined;
   /** The runner session of the current station, once the runner has reported one. */
