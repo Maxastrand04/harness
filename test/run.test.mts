@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { setImmediate as turn } from "node:timers/promises";
 
 import type { Host, HostProcess, ProcessEnvironment } from "../host/host.ts";
-import type { AgentHook, HarnessHook, HarnessHookEntry, Outcome, StateMachine, StationDefinition } from "../engine/machine.ts";
-import type { RunProblem, RunSnapshot, RunStatus } from "../engine/snapshot.ts";
+import type { AgentHook, HarnessHook, HarnessHookEntry, HookMoment, Outcome, StateMachine, StationDefinition, ValidatorDefinition } from "../engine/machine.ts";
+import type { PartState, RunProblem, RunSnapshot, RunStatus, StationPart } from "../engine/snapshot.ts";
 import type {
   DeniedCall,
   ResumeRequest,
@@ -4115,5 +4115,786 @@ describe("recovering on a config that no longer fits", () => {
     await start(new Engine(old, hub()), m, runners);
     await settle();
     assert.equal((await recoverToStop(old.restarted(), runners)).outcome, "paused");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Per-part state
+// ---------------------------------------------------------------------------
+
+type PartReply = Pick<StationReport, "result"> & Partial<StationReport>;
+type PartStep = PartReply | Error | "works" | "never named";
+
+const PART_PASS: PartReply = { result: "pass" };
+const PART_FAIL: PartReply = { result: "fail", reason: "gave up" };
+const PART_ASK: PartReply = { result: "halt", question: "Which database?" };
+
+interface PartSessionCall {
+  readonly kind: "run" | "resume";
+  readonly prompt: string;
+}
+
+/** A runner whose sessions take the next step of the script. `works` runs until stopped, and `never named` does so without giving its id. */
+function partRunner(steps: readonly PartStep[]): { runners: RunnerTable; calls: PartSessionCall[] } {
+  const queue = [...steps];
+  const calls: PartSessionCall[] = [];
+  let sessions = 0;
+  const next = async (request: StationRequest | ResumeRequest, id: string, host: Host): Promise<StationReport> => {
+    const step = queue.shift();
+    if (step === undefined) throw new Error("the runner ran out of scripted steps");
+    if (step instanceof Error) throw step;
+    if (step !== "never named") request.onSession(id);
+    if (step === "works" || step === "never named") {
+      await host.startProcess("agent", []).exited;
+      return { reason: "done", question: undefined, denied: [], sessionId: id, ...PART_PASS };
+    }
+    return { reason: "done", question: undefined, denied: [], sessionId: id, ...step };
+  };
+  const runners: RunnerTable = {
+    fake: (host) => ({
+      run(request) {
+        calls.push({ kind: "run", prompt: request.prompt });
+        sessions += 1;
+        return next(request, `session-${sessions}`, host);
+      },
+      resume(request) {
+        calls.push({ kind: "resume", prompt: request.prompt });
+        return next(request, request.sessionId, host);
+      },
+      installed: async () => true,
+      agentHookProblem: () => undefined,
+      skillCall: (skill) => skill,
+    }),
+  };
+  return { runners, calls };
+}
+
+interface PartPlan {
+  readonly stations: Readonly<Record<string, Partial<StationDefinition>>>;
+  readonly hooks?: Readonly<Record<string, Omit<HarnessHook, "command">>>;
+  readonly validators?: Readonly<Record<string, ValidatorDefinition>>;
+  readonly visitLimit?: number;
+}
+
+/** A machine that starts at its first station. A hook's or validator's command is its own name. */
+function partMachine({ stations, hooks = {}, validators = {}, visitLimit = 5 }: PartPlan): StateMachine {
+  const listed = Object.values(stations).flatMap((station) => station.validators ?? []);
+  return {
+    name: "full",
+    start: Object.keys(stations)[0] ?? "",
+    defaultVisitLimit: visitLimit,
+    inputs: {},
+    stations: Object.fromEntries(
+      Object.entries(stations).map(([name, station]) => [
+        name,
+        { skill: name, runner: "fake", model: "opus", next: {}, ...station },
+      ]),
+    ),
+    harnessHooks: Object.fromEntries(Object.entries(hooks).map(([name, hook]) => [name, { ...hook, command: name }])),
+    validators: { ...Object.fromEntries(listed.map((name) => [name, { command: name }])), ...validators },
+  };
+}
+
+interface PartSetup {
+  /** What the sessions do, in order. */
+  readonly steps?: readonly PartStep[];
+  /** What each command exits with, one per time it runs. */
+  readonly exits?: Readonly<Record<string, readonly number[]>>;
+  /** Commands that run until stopped. */
+  readonly held?: readonly string[];
+  /** What the `hub` module's validator does each time it judges. */
+  readonly verdicts?: readonly (Verdict | Error)[];
+}
+
+/** Let the run go as far as it can. Gives where it stopped, or `undefined` while something still works. */
+async function reach(starting: Promise<ActiveRun | undefined>): Promise<RunEnd | undefined> {
+  const active = await starting;
+  let end: RunEnd | undefined;
+  active?.finished.then(
+    (reached) => {
+      end = reached;
+    },
+    () => {},
+  );
+  await settle();
+  return end;
+}
+
+/** One engine on one host, and what a test does to its run. */
+class PartBench {
+  readonly host = new FakeHost();
+  readonly engine: Engine;
+  readonly runners: RunnerTable;
+  readonly calls: PartSessionCall[];
+
+  constructor({ runners, calls }: ReturnType<typeof partRunner>, versionControls: VersionControlTable) {
+    this.runners = runners;
+    this.calls = calls;
+    this.engine = new Engine(this.host, versionControls);
+  }
+
+  latest(): RunSnapshot {
+    const run = [...this.host.snapshots.values()].at(-1);
+    assert.ok(run, "expected a stored run");
+    return run;
+  }
+
+  start(m: StateMachine): Promise<RunEnd | undefined> {
+    return reach(this.engine.start({ machine: m, inputs: {}, runners: this.runners }));
+  }
+
+  answer(text: string): Promise<RunEnd | undefined> {
+    return reach(this.engine.answer({ id: this.latest().id, answer: text, runners: this.runners }));
+  }
+
+  retry(startOver = false): Promise<RunEnd | undefined> {
+    return reach(this.engine.retry({ id: this.latest().id, startOver, runners: this.runners }));
+  }
+
+  recover(loadRunners = async (): Promise<RunnerTable> => this.runners): Promise<RunEnd | undefined> {
+    return reach(this.engine.recover({ loadRunners }));
+  }
+
+  /** The host's next life, after it died where the run is now. Only the stored run and the rest of the script are left. */
+  reborn(held: readonly string[] = [], change = (run: RunSnapshot): RunSnapshot => run): PartBench {
+    assert.equal(this.latest().status, "running", "expected the host to die mid-station");
+    const next = new PartBench({ runners: this.runners, calls: this.calls }, {});
+    for (const command of held) next.host.held.add(command);
+    const run = change(structuredClone(this.latest()));
+    next.host.snapshots.set(run.id, run);
+    this.calls.length = 0;
+    return next;
+  }
+
+  /** The host's next life, after it died right after the first save that shows the run moving with these parts. */
+  rebornAt(...parts: readonly string[]): PartBench {
+    const save = this.host.saves.find((run) => run.status === "running" && partsOf(run).join() === parts.join());
+    assert.ok(save, `expected a save with ${parts.join()}`);
+    const next = new PartBench({ runners: this.runners, calls: this.calls }, {});
+    next.host.snapshots.set(save.id, structuredClone(save));
+    this.calls.length = 0;
+    return next;
+  }
+}
+
+function partBench({ steps = [PART_PASS], exits = {}, held = [], verdicts = [] }: PartSetup = {}): PartBench {
+  const queue = [...verdicts];
+  const versionControls: VersionControlTable = {
+    hub: () => ({
+      requirement: "The hub must be green.",
+      commands: [],
+      judge: async (): Promise<Verdict> => {
+        const verdict = queue.shift() ?? { passed: true };
+        if (verdict instanceof Error) throw verdict;
+        return verdict;
+      },
+    }),
+  };
+  const made = new PartBench(partRunner(steps), versionControls);
+  for (const [command, codes] of Object.entries(exits)) made.host.exits.set(command, [...codes]);
+  for (const command of held) made.host.held.add(command);
+  return made;
+}
+
+const partLabelOf = (part: StationPart): string => (part.kind === "session" ? "session" : part.name);
+
+/** Each part of a station in order, as `name state`. */
+function partsOf(run: RunSnapshot | undefined, station = "build"): string[] {
+  return (run?.parts?.[station] ?? []).map((part) => `${partLabelOf(part)} ${part.state}`);
+}
+
+/** Every state the part at this place went through, as the saves show them, each listed once per change. */
+function partHistoryOf(host: FakeHost, index: number, station = "build"): PartState[] {
+  const states = host.saves.flatMap((run) => run.parts?.[station]?.[index]?.state ?? []);
+  return states.filter((state, at) => state !== states[at - 1]);
+}
+
+const PART_ENTER = { on: "enter" } as const;
+const PART_REPORT = { on: "report" } as const;
+const PART_EXIT = { on: "exit" } as const;
+const PART_EVERY = ["pass", "fail", "halt"] as const;
+const PART_MOMENTS: readonly HookMoment[] = ["enter", "report", "exit"];
+
+/** A station with one hook per moment and two validators. */
+const FULL_HOOKS = { setup: PART_ENTER, push: PART_REPORT, notify: PART_EXIT };
+const FULL_STATION = { harnessHooks: ["setup", "push", "notify"], validators: ["unit", "lint"] };
+const FULL_MACHINE = partMachine({ stations: { build: FULL_STATION }, hooks: FULL_HOOKS });
+const FULL_PENDING = ["setup pending", "session pending", "push pending", "unit pending", "lint pending", "notify pending"];
+
+/** A station whose middle validator can be made unable to run. */
+const HUB_BUILD = partMachine({
+  stations: { build: { harnessHooks: ["setup"], validators: ["unit", "ci", "lint"] } },
+  hooks: { setup: PART_ENTER },
+  validators: { ci: { ci: "hub" } },
+});
+const CANNOT_RUN = new Error("no branch");
+
+/** A station that asks about failed validators and hands them to `fix`, with an exit hook for each result. */
+const ASKING_MACHINE = partMachine({
+  stations: {
+    build: {
+      validators: ["lint"],
+      onValidatorFail: "halt",
+      harnessHooks: ["notify", "cleanup"],
+      next: { fail: "fix" },
+    },
+    fix: {},
+  },
+  hooks: { notify: { on: "exit", outcomes: ["halt"] }, cleanup: { on: "exit", outcomes: ["fail"] } },
+});
+
+describe("entering a station", () => {
+  test("records every configured part as pending, in the order they run", async () => {
+    /** The order is enter hooks, session, report hooks, validators, exit hooks, whatever order the hooks are listed in. */
+    const env = partBench();
+    const build = { harnessHooks: ["notify", "push", "setup"], validators: ["unit", "lint"] };
+    await env.start(partMachine({ stations: { build }, hooks: FULL_HOOKS }));
+    assert.deepEqual(env.host.saves[0]?.parts?.["build"], [
+      { kind: "hook", name: "setup", moment: "enter", position: 2, state: "pending" },
+      { kind: "session", state: "pending" },
+      { kind: "hook", name: "push", moment: "report", position: 1, state: "pending" },
+      { kind: "validator", name: "unit", state: "pending" },
+      { kind: "validator", name: "lint", state: "pending" },
+      { kind: "hook", name: "notify", moment: "exit", position: 0, state: "pending" },
+    ]);
+  });
+
+  test("shows the station itself as running while its parts are pending", async () => {
+    /** The station runs from the moment it is entered. */
+    const env = partBench();
+    await env.start(FULL_MACHINE);
+    const first = env.host.saves[0];
+    assert.deepEqual([first?.stations["build"], partsOf(first)], ["running", FULL_PENDING]);
+  });
+
+  test("records the session alone for a station with no hooks or validators", async () => {
+    /** Every station has a session. */
+    const env = partBench();
+    await env.start(partMachine({ stations: { build: {} } }));
+    assert.deepEqual(partsOf(env.host.saves[0]), ["session pending"]);
+  });
+
+  test("records nothing for a station the run has not reached", async () => {
+    /** A station gets its parts when it is entered. */
+    const env = partBench({ steps: ["works"] });
+    await env.start(partMachine({ stations: { build: { next: { pass: "review" } }, review: {} } }));
+    assert.deepEqual(Object.keys(env.latest().parts ?? {}), ["build"]);
+  });
+
+  test("keeps the parts of the station before it", async () => {
+    /** The pane still shows what failed in an earlier station. */
+    const env = partBench({ steps: [PART_PASS, PART_PASS] });
+    await env.start(partMachine({ stations: { build: { validators: ["unit"], next: { pass: "review" } }, review: {} } }));
+    assert.deepEqual([partsOf(env.latest()), partsOf(env.latest(), "review")], [["session pass", "unit pass"], ["session pass"]]);
+  });
+
+  test("replaces the parts of the station's previous visit with pending ones", async () => {
+    /** A station shows its latest visit only. */
+    const env = partBench({ steps: [PART_PASS, PART_PASS], exits: { lint: [1, 0] } });
+    await env.start(FULL_MACHINE);
+    assert.deepEqual(partsOf(env.host.saves.find(({ visits }) => visits["build"] === 2)), FULL_PENDING);
+  });
+});
+
+describe("a harness hook's state", () => {
+  for (const [index, moment] of [[0, "enter"], [2, "report"], [5, "exit"]] as const) {
+    test(`goes from pending to running to pass on ${moment}`, async () => {
+      /** A hook that exits 0 passed. */
+      const env = partBench();
+      await env.start(FULL_MACHINE);
+      assert.deepEqual(partHistoryOf(env.host, index), ["pending", "running", "pass"]);
+    });
+  }
+
+  test("is skipped for an enter hook that does not run on a continued session", async () => {
+    /** The user sees that the hook was left out on purpose. */
+    const env = partBench({ steps: [PART_ASK, PART_PASS] });
+    const hooks = { setup: { on: "enter", onResume: false }, check: PART_ENTER } as const;
+    await env.start(partMachine({ stations: { build: { harnessHooks: ["setup", "check"] } }, hooks }));
+    await env.answer("Postgres");
+    assert.deepEqual(partsOf(env.latest()), ["setup skipped", "check pass", "session pass"]);
+  });
+
+  test("is skipped for a report hook that does not match what the session reported", async () => {
+    /** A hook runs on pass alone unless it says otherwise. */
+    const env = partBench({ steps: [PART_FAIL] });
+    const hooks = { push: PART_REPORT, log: { on: "report", outcomes: ["fail"] } } as const;
+    await env.start(partMachine({ stations: { build: { harnessHooks: ["push", "log"] } }, hooks }));
+    assert.deepEqual(partsOf(env.latest()), ["session fail", "push skipped", "log pass"]);
+  });
+
+  test("is skipped for an exit hook that does not match the station's final outcome", async () => {
+    /** The session passed, but the failed validator made the outcome a halt. */
+    const env = partBench({ exits: { lint: [1] } });
+    const hooks = { publish: PART_EXIT, notify: { on: "exit", outcomes: ["halt"] } } as const;
+    const build = { validators: ["lint"], onValidatorFail: "halt", harnessHooks: ["publish", "notify"] } as const;
+    await env.start(partMachine({ stations: { build }, hooks }));
+    assert.deepEqual(partsOf(env.latest()), ["session pass", "lint fail", "publish skipped", "notify pass"]);
+  });
+
+  test("is kept apart for a hook the station lists twice", async () => {
+    /** Each entry has its own settings, so each has its own state. */
+    const env = partBench({ steps: [PART_FAIL] });
+    const twice = ["log", { name: "log", outcomes: ["fail"] }] as const;
+    await env.start(partMachine({ stations: { build: { harnessHooks: twice } }, hooks: { log: PART_REPORT } }));
+    assert.deepEqual(partsOf(env.latest()), ["session fail", "log skipped", "log pass"]);
+  });
+
+  for (const [moment, after] of [
+    ["enter", ["hook fail", "session pass", "unit pass"]],
+    ["report", ["session pass", "hook fail", "unit pass"]],
+    ["exit", ["session pass", "unit pass", "hook fail"]],
+  ] as const) {
+    test(`is fail when its failure is ignored on ${moment}, and the other parts still run`, async () => {
+      /** The failure is shown and the run goes on. */
+      const env = partBench({ exits: { hook: [1] } });
+      const hooks = { hook: { on: moment, onFail: "ignore" } } as const;
+      await env.start(partMachine({ stations: { build: { harnessHooks: ["hook"], validators: ["unit"] } }, hooks }));
+      assert.deepEqual(partsOf(env.latest()), after);
+    });
+  }
+});
+
+describe("the session's state", () => {
+  test("is running while the session works", async () => {
+    /** The enter hooks are done and nothing after the session has started. */
+    const env = partBench({ steps: ["works"] });
+    await env.start(FULL_MACHINE);
+    assert.deepEqual(partsOf(env.latest()).slice(0, 3), ["setup pass", "session running", "push pending"]);
+  });
+
+  for (const [reply, state] of [[PART_PASS, "pass"], [PART_FAIL, "fail"], [PART_ASK, "halt"]] as const) {
+    test(`is ${state} once the session reports it`, async () => {
+      /** The session's row shows what the session itself said. */
+      const env = partBench({ steps: [reply] });
+      await env.start(partMachine({ stations: { build: {} } }));
+      assert.deepEqual(partHistoryOf(env.host, 0), ["pending", "running", state]);
+    });
+  }
+
+  test("is saved before the first report hook has finished", async () => {
+    /** A host that dies in the hook still knows that the session reported. */
+    const env = partBench({ held: ["push"] });
+    await env.start(FULL_MACHINE);
+    assert.deepEqual(partsOf(env.latest()).slice(1, 3), ["session pass", "push running"]);
+  });
+});
+
+describe("a validator's state", () => {
+  test("goes from pending to running to pass when it passes", async () => {
+    /** Each validator is followed on its own. */
+    const env = partBench();
+    await env.start(FULL_MACHINE);
+    assert.deepEqual(partHistoryOf(env.host, 3), ["pending", "running", "pass"]);
+  });
+
+  test("is pending until the one before it has finished", async () => {
+    /** Validators run one at a time. */
+    const env = partBench({ held: ["unit"] });
+    await env.start(FULL_MACHINE);
+    assert.deepEqual(partsOf(env.latest()).slice(3, 5), ["unit running", "lint pending"]);
+  });
+
+  test("is fail when it rejects the work, and the ones after it still run", async () => {
+    /** Every validator runs before the engine acts on a failure (ADR-0009). */
+    const env = partBench({ steps: [PART_PASS, PART_FAIL], exits: { unit: [1] } });
+    await env.start(partMachine({ stations: { build: { validators: ["unit", "lint"], next: { fail: "fix" } }, fix: {} } }));
+    assert.deepEqual(partsOf(env.latest()), ["session pass", "unit fail", "lint pass"]);
+  });
+
+  for (const [reply, state] of [[PART_FAIL, "fail"], [PART_ASK, "halt"]] as const) {
+    test(`is skipped when the session reported ${state}`, async () => {
+      /** Validators only judge a pass. */
+      const env = partBench({ steps: [reply] });
+      await env.start(partMachine({ stations: { build: { validators: ["unit", "lint"] } } }));
+      assert.deepEqual(partsOf(env.latest()), [`session ${state}`, "unit skipped", "lint skipped"]);
+    });
+  }
+
+  test("is skipped at a station that runs no validators", async () => {
+    /** A station set to yolo shows that its validators were left out. */
+    const env = partBench();
+    await env.start(partMachine({ stations: { build: { validators: ["unit"], onValidatorFail: "yolo" } } }));
+    assert.deepEqual(partsOf(env.latest()), ["session pass", "unit skipped"]);
+  });
+});
+
+describe("the station's own state beside its parts", () => {
+  test("stays running until the last exit hook has finished", async () => {
+    /** The station is not done while a part of it works. */
+    const env = partBench({ held: ["notify"] });
+    await env.start(FULL_MACHINE);
+    assert.deepEqual([env.latest().stations["build"], partsOf(env.latest()).at(-1)], ["running", "notify running"]);
+  });
+
+  for (const [reply, outcome] of [[PART_PASS, "pass"], [PART_FAIL, "fail"], [PART_ASK, "halt"]] as const) {
+    test(`becomes ${outcome} once every part has finished`, async () => {
+      /** The final outcome comes after the last part. */
+      const env = partBench({ steps: [reply] });
+      const hooks = { notify: { on: "exit", outcomes: PART_EVERY } } as const;
+      await env.start(partMachine({ stations: { build: { harnessHooks: ["notify"] } }, hooks }));
+      const first = env.host.saves.find(({ stations }) => stations["build"] === outcome);
+      assert.deepEqual(partsOf(first), [`session ${outcome}`, "notify pass"]);
+    });
+  }
+});
+
+describe("a part that stops on a problem", () => {
+  for (const moment of PART_MOMENTS) {
+    test(`is paused with its station when it is ${moment === "report" ? "a" : "an"} ${moment} hook`, async () => {
+      /** The user sees which part to fix. */
+      const env = partBench({ exits: { hook: [1] } });
+      await env.start(partMachine({ stations: { build: { harnessHooks: ["hook"] } }, hooks: { hook: { on: moment } } }));
+      const hook = partsOf(env.latest()).find((part) => part.startsWith("hook"));
+      assert.deepEqual([env.latest().stations["build"], hook], ["paused", "hook paused"]);
+    });
+  }
+
+  for (const [what, error] of [
+    ["cannot start", new Error("claude: command not found")],
+    ["dies before it reports", new SessionDiedError("The session died", "session-1", "killed", [])],
+  ] as const) {
+    test(`is paused with its station when it is a session that ${what}`, async () => {
+      /** Nothing after the session has run. */
+      const env = partBench({ steps: [error] });
+      await env.start(FULL_MACHINE);
+      const [, session, push] = partsOf(env.latest());
+      assert.deepEqual([env.latest().stations["build"], session, push], ["paused", "session paused", "push pending"]);
+    });
+  }
+
+  test("is paused with its station when it is a validator that cannot run", async () => {
+    /** The validators around it keep the states they had. */
+    const env = partBench({ verdicts: [CANNOT_RUN] });
+    await env.start(HUB_BUILD);
+    assert.deepEqual(
+      [env.latest().stations["build"], partsOf(env.latest())],
+      ["paused", ["setup pass", "session pass", "unit pass", "ci paused", "lint pending"]],
+    );
+  });
+});
+
+describe("the parts of a run that is retried", () => {
+  test("stay passed before a hook that broke, which runs again", async () => {
+    /** Only the broken hook repeats. */
+    const env = partBench({ exits: { notify: [1, 0] } });
+    await env.start(FULL_MACHINE);
+    env.host.held.add("notify");
+    await env.retry();
+    assert.deepEqual(partsOf(env.latest()), [
+      "setup pass",
+      "session pass",
+      "push pass",
+      "unit pass",
+      "lint pass",
+      "notify running",
+    ]);
+  });
+
+  test("stay passed before a session that broke, which works again", async () => {
+    /** The enter hooks already let the session start. */
+    const env = partBench({ steps: [new SessionDiedError("The session died", "session-1", "killed", []), "works"] });
+    await env.start(FULL_MACHINE);
+    await env.retry();
+    assert.deepEqual(partsOf(env.latest()).slice(0, 2), ["setup pass", "session running"]);
+  });
+
+  test("are pending again for every validator when one could not run", async () => {
+    /** The fix may have changed what an earlier validator checked. */
+    const env = partBench({ verdicts: [CANNOT_RUN] });
+    await env.start(HUB_BUILD);
+    env.host.held.add("unit");
+    await env.retry();
+    assert.deepEqual(partsOf(env.latest()), ["setup pass", "session pass", "unit running", "ci pending", "lint pending"]);
+  });
+});
+
+describe("the parts of a station that starts over", () => {
+  for (const [what, setup, m] of [
+    ["an enter hook", { exits: { setup: [1, 0] } }, FULL_MACHINE],
+    ["the session", { steps: [new Error("no command"), PART_PASS] }, FULL_MACHINE],
+    ["a validator", { verdicts: [CANNOT_RUN], steps: [PART_PASS, PART_PASS] }, HUB_BUILD],
+    ["an exit hook", { exits: { notify: [1, 0] }, steps: [PART_PASS, PART_PASS] }, FULL_MACHINE],
+  ] as const) {
+    test(`are all pending again after ${what} broke`, async () => {
+      /** The abandoned attempt leaves nothing behind. */
+      const env = partBench(setup);
+      await env.start(m);
+      const before = env.host.saves.length;
+      await env.retry(true);
+      const states = env.host.saves[before]?.parts?.["build"]?.map(({ state }) => state) ?? [];
+      assert.deepEqual([states.length > 0, [...new Set(states)]], [true, ["pending"]]);
+    });
+  }
+
+  test("run from the enter hooks onward when a validator broke", async () => {
+    /** The new session gets the setup its enter hooks do. */
+    const env = partBench({ verdicts: [CANNOT_RUN], steps: [PART_PASS, PART_PASS] });
+    await env.start(HUB_BUILD);
+    await env.retry(true);
+    assert.deepEqual(env.host.commands, ["setup", "unit", "setup", "unit", "lint"]);
+  });
+
+  test("drop an ignored hook failure of the abandoned attempt", async () => {
+    /** The hook passes the second time, so nothing failed. */
+    const env = partBench({ exits: { warn: [1, 0], push: [1, 0] }, steps: [PART_PASS, PART_PASS] });
+    const hooks = { warn: { on: "report", onFail: "ignore" }, push: PART_REPORT } as const;
+    await env.start(partMachine({ stations: { build: { harnessHooks: ["warn", "push"] } }, hooks }));
+    await env.retry(true);
+    assert.deepEqual(partsOf(env.latest()), ["session pass", "warn pass", "push pass"]);
+  });
+});
+
+describe("ending a run mid-station", () => {
+  for (const [command, index, name] of [
+    ["setup", 0, "setup"],
+    [undefined, 1, "session"],
+    ["lint", 4, "lint"],
+  ] as const) {
+    test(`marks the running part as stopped when it is ${name}`, async () => {
+      /** The user sees where the run was cut off. */
+      const env = partBench({ steps: [command === undefined ? "works" : PART_PASS], held: command === undefined ? [] : [command] });
+      await env.start(FULL_MACHINE);
+      await env.engine.end(env.latest().id);
+      assert.deepEqual([env.latest().stations["build"], partsOf(env.latest())[index]], ["stopped", `${name} stopped`]);
+    });
+  }
+
+  test("marks the paused part as stopped", async () => {
+    /** Ending is the other way out of a pause. */
+    const env = partBench({ exits: { push: [1] } });
+    await env.start(FULL_MACHINE);
+    await env.engine.end(env.latest().id);
+    assert.deepEqual([env.latest().stations["build"], partsOf(env.latest())[2]], ["stopped", "push stopped"]);
+  });
+});
+
+describe("answering a halt about failed validators", () => {
+  test("sets the station's exit hooks back to pending", async () => {
+    /** They are picked again for the new outcome. */
+    const env = partBench({ exits: { lint: [1] }, steps: [PART_PASS, PART_PASS] });
+    await env.start(ASKING_MACHINE);
+    const before = env.host.saves.length;
+    await env.answer("Fix the imports");
+    assert.deepEqual(partsOf(env.host.saves[before]).slice(-2), ["notify pending", "cleanup pending"]);
+  });
+
+  test("skips an exit hook that ran for the halt but does not match the fail", async () => {
+    /** The parts show what the last round ran. */
+    const env = partBench({ exits: { lint: [1] }, steps: [PART_PASS, PART_PASS] });
+    await env.start(ASKING_MACHINE);
+    await env.answer("Fix the imports");
+    assert.deepEqual(partsOf(env.latest()), ["session pass", "lint fail", "notify skipped", "cleanup pass"]);
+  });
+});
+
+describe("recovering a station whose session had reported", () => {
+  for (const command of ["push", "lint", "notify"]) {
+    test(`does not resume the session when the host died in ${command}`, async () => {
+      /** The session has nothing left to do. */
+      const env = partBench({ held: [command], steps: [PART_PASS, PART_PASS] });
+      await env.start(FULL_MACHINE);
+      const next = env.reborn();
+      const end = await next.recover();
+      assert.deepEqual([end?.outcome, next.calls], ["pass", []]);
+    });
+  }
+
+  test("runs the interrupted hook again and none of the hooks before it", async () => {
+    /** It may be half done, and the ones before it are not. */
+    const env = partBench({ held: ["second"], steps: [PART_PASS, PART_PASS] });
+    const build = { harnessHooks: ["first", "second", "third"] };
+    await env.start(partMachine({ stations: { build }, hooks: { first: PART_REPORT, second: PART_REPORT, third: PART_REPORT } }));
+    const next = env.reborn();
+    await next.recover();
+    assert.deepEqual(next.host.commands, ["second", "third"]);
+  });
+
+  test("runs interrupted validators again from the first one", async () => {
+    /** The ones that had passed are pending again. */
+    const env = partBench({ held: ["lint"], steps: [PART_PASS, PART_PASS] });
+    await env.start(FULL_MACHINE);
+    const next = env.reborn(["unit"]);
+    await next.recover();
+    assert.deepEqual(partsOf(next.latest()).slice(3, 5), ["unit running", "lint pending"]);
+  });
+
+  test("still hands the user's answer on when the host died in an exit hook", async () => {
+    /** The answer was given once and must not be lost. */
+    const env = partBench({ exits: { lint: [1] }, steps: [PART_PASS, PART_PASS] });
+    await env.start(ASKING_MACHINE);
+    env.host.held.add("cleanup");
+    await env.answer("Fix the imports");
+    const next = env.reborn();
+    await next.recover();
+    assert.match(next.calls[0]?.prompt ?? "", /Fix the imports/);
+  });
+
+  test("still asks the session's question when the host died in an exit hook", async () => {
+    /** The session asked before the host died. */
+    const env = partBench({ held: ["notify"], steps: [PART_ASK, PART_PASS] });
+    const hooks = { notify: { on: "exit", outcomes: ["halt"] } } as const;
+    await env.start(partMachine({ stations: { build: { harnessHooks: ["notify"] } }, hooks }));
+    const end = await env.reborn().recover();
+    assert.deepEqual([end?.outcome, end?.question], ["halt", "Which database?"]);
+  });
+
+  test("leaves the validators out when the host died right after the session reported fail", async () => {
+    /** Validators only judge a pass, so they cannot turn the fail into one. */
+    const env = partBench({ steps: [PART_FAIL, PART_PASS] });
+    await env.start(partMachine({ stations: { build: { validators: ["unit"] } } }));
+    const next = env.rebornAt("session fail", "unit pending");
+    const end = await next.recover();
+    assert.deepEqual([end?.outcome, next.host.commands], ["fail", []]);
+  });
+
+  test("still acts on a failed validator when the host died right after its verdict", async () => {
+    /** The failure had not reached the station's outcome yet. */
+    const env = partBench({ exits: { lint: [1] }, steps: [PART_PASS, PART_PASS] });
+    await env.start(partMachine({ stations: { build: { validators: ["lint"], onValidatorFail: "halt" } } }));
+    const next = env.rebornAt("session pass", "lint fail");
+    next.host.exits.set("lint", [1]);
+    const end = await next.recover();
+    assert.equal(end?.outcome, "halt");
+  });
+
+  test("runs a broken hook again when the host died as its retry began", async () => {
+    /** The hook was still paused in the stored run. */
+    const env = partBench({ exits: { notify: [1, 0] }, steps: [PART_PASS, PART_PASS] });
+    await env.start(partMachine({ stations: { build: { harnessHooks: ["notify"] } }, hooks: { notify: PART_EXIT } }));
+    await env.retry();
+    const next = env.rebornAt("session pass", "notify paused");
+    await next.recover();
+    assert.deepEqual(next.host.commands, ["notify"]);
+  });
+});
+
+describe("recovering a station that died in an enter hook", () => {
+  const TWO_ENTER = partMachine({
+    stations: { build: { harnessHooks: ["first", "second"] } },
+    hooks: { first: PART_ENTER, second: PART_ENTER },
+  });
+
+  test("carries on from that hook and starts the session when none had started", async () => {
+    /** No agent work can be lost, so nobody has to be asked. */
+    const env = partBench({ held: ["second"] });
+    await env.start(TWO_ENTER);
+    const next = env.reborn();
+    await next.recover();
+    assert.deepEqual([next.host.commands, next.calls.map(({ kind }) => kind)], [["second"], ["run"]]);
+  });
+
+  test("carries on from that hook and sends the user's answer into the session", async () => {
+    /** The hook before it had already run for this visit. */
+    const env = partBench({ steps: [PART_ASK, PART_PASS] });
+    await env.start(TWO_ENTER);
+    env.host.held.add("second");
+    await env.answer("Postgres");
+    const next = env.reborn();
+    await next.recover();
+    assert.deepEqual([next.host.commands, next.calls], [["second"], [{ kind: "resume", prompt: "Postgres" }]]);
+  });
+});
+
+describe("recovering a session that was working", () => {
+  test("shows the session as running again and keeps its enter hooks passed", async () => {
+    /** The session picks up where it was. */
+    const env = partBench({ steps: ["works", "works"] });
+    await env.start(FULL_MACHINE);
+    const next = env.reborn();
+    await next.recover();
+    assert.deepEqual(partsOf(next.latest()).slice(0, 2), ["setup pass", "session running"]);
+  });
+
+  test("marks the session paused when its id was never recorded", async () => {
+    /** Nobody knows what it did, so the user has to agree to start over. */
+    const env = partBench({ steps: ["never named"] });
+    await env.start(FULL_MACHINE);
+    const next = env.reborn();
+    await next.recover();
+    assert.deepEqual(partsOf(next.latest()).slice(0, 2), ["setup pass", "session paused"]);
+  });
+});
+
+describe("recovering on a broken config", () => {
+  const broken = (): Promise<RunnerTable> => Promise.reject(new Error("bad config"));
+
+  for (const [command, index] of [["setup", 0], ["push", 2], ["lint", 4], ["notify", 5]] as const) {
+    test(`marks ${command} paused when the host died in it`, async () => {
+      /** The pause lands on the part that has not finished. */
+      const env = partBench({ held: [command] });
+      await env.start(FULL_MACHINE);
+      const next = env.reborn();
+      await next.recover(broken);
+      assert.equal(partsOf(next.latest())[index], `${command} paused`);
+    });
+  }
+
+  test("runs the unfinished enter hook on a retry, before the session starts", async () => {
+    /** The session must not start without its setup. */
+    const env = partBench({ held: ["setup"] });
+    await env.start(partMachine({ stations: { build: { harnessHooks: ["setup"] } }, hooks: { setup: PART_ENTER } }));
+    const next = env.reborn();
+    await next.recover(broken);
+    await next.retry();
+    assert.deepEqual([next.host.commands, next.calls.map(({ kind }) => kind)], [["setup"], ["run"]]);
+  });
+
+  test("runs the unfinished enter hook on a retry, before the answer is sent", async () => {
+    /** The answer waits for the hook, as it did before the host died. */
+    const env = partBench({ steps: [PART_ASK, PART_PASS] });
+    await env.start(partMachine({ stations: { build: { harnessHooks: ["setup"] } }, hooks: { setup: PART_ENTER } }));
+    env.host.held.add("setup");
+    await env.answer("Postgres");
+    const next = env.reborn();
+    await next.recover(broken);
+    await next.retry();
+    assert.deepEqual([next.host.commands, next.calls], [["setup"], [{ kind: "resume", prompt: "Postgres" }]]);
+  });
+
+  for (const command of ["push", "lint", "notify"]) {
+    test(`carries on from ${command} on a retry without resuming the session`, async () => {
+      /** The session had reported before the host died. */
+      const env = partBench({ held: [command], steps: [PART_PASS, PART_PASS] });
+      await env.start(FULL_MACHINE);
+      const next = env.reborn();
+      await next.recover(broken);
+      const end = await next.retry();
+      assert.deepEqual([end?.outcome, next.calls], ["pass", []]);
+    });
+  }
+
+  test("starts the session on a retry when the host died before it had started", async () => {
+    /** No agent work can be lost, so nobody has to agree to start over. */
+    const env = partBench({ steps: [PART_PASS, PART_PASS] });
+    await env.start(partMachine({ stations: { build: { harnessHooks: ["setup"] } }, hooks: { setup: PART_ENTER } }));
+    const next = env.rebornAt("setup pass", "session pending");
+    await next.recover(broken);
+    await next.retry();
+    assert.deepEqual(next.calls.map(({ kind }) => kind), ["run"]);
+  });
+
+  test("follows the outcome on a retry when the host died after the last part", async () => {
+    /** Every part had finished, so no part runs again. */
+    const env = partBench({ steps: [PART_PASS, PART_PASS] });
+    await env.start(partMachine({ stations: { build: {} } }));
+    const next = env.rebornAt("session pass");
+    await next.recover(broken);
+    const end = await next.retry();
+    assert.deepEqual([end?.outcome, next.calls, partsOf(next.latest())], ["pass", [], ["session pass"]]);
+  });
+});
+
+describe("recovering a run stored without parts", () => {
+  test("resumes its session and records parts from the next station on", async () => {
+    /** A run stored by an older version has only its session to go by. */
+    const env = partBench({ steps: ["works", PART_PASS, PART_PASS] });
+    await env.start(partMachine({ stations: { build: { next: { pass: "review" } }, review: {} } }));
+    const next = env.reborn([], ({ parts: _parts, ...old }) => old);
+    await next.recover();
+    assert.deepEqual(
+      [next.calls.map(({ kind }) => kind), partsOf(next.latest(), "review")],
+      [["resume", "run"], ["session pass"]],
+    );
   });
 });
