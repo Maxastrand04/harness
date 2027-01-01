@@ -1314,6 +1314,19 @@ describe("a snapshot the host cannot save", () => {
     const ending = await Promise.race([run.finished, settle()]);
     assert.equal(ending?.outcome, "stopped");
   });
+
+  for (const state of ["running", "pass", "fail"] as const) {
+    test(`fails the run instead of blaming the validator when it is a validator's ${state}`, async () => {
+      /** Nothing is wrong with the validator, so a pause would send the main agent to fix the wrong thing (ADR-0036). */
+      const env = partBench({ exits: { unit: [state === "fail" ? 1 : 0] } });
+      env.host.saveFails = (run) => run.status === "running" && partsOf(run).includes(`unit ${state}`);
+      const m = partMachine({ stations: { build: { validators: ["unit"] } } });
+      const run = await start(env.engine, m, env.runners);
+      const ending = await Promise.race([run.finished.catch((error: unknown) => error), settle()]);
+      assert.ok(ending instanceof Error && ending.message === SAVE_ERROR);
+      assert.equal(env.latest().problem, undefined);
+    });
+  }
 });
 
 describe("a resume the runner cannot continue", () => {
@@ -4797,6 +4810,20 @@ describe("recovering a station that died in an enter hook", () => {
 });
 
 describe("recovering a session that was working", () => {
+  test("starts a session that could not start when the host died as its retry began", async () => {
+    /** No session ever worked, so there is nothing to ask the user about. */
+    const env = partBench({ steps: [cannotStart(), "works", PART_PASS] });
+    await env.start(partMachine({ stations: { build: {} } }));
+    await env.retry();
+    const paused = env.host.saves.findIndex(({ status }) => status === "paused");
+    const retryBegan = env.host.saves[paused + 1];
+    assert.ok(retryBegan, "expected the retry to save the run");
+    const next = env.reborn([], () => structuredClone(retryBegan));
+    const end = await next.recover();
+    assert.equal(end?.outcome, "pass");
+    assert.deepEqual(next.calls.map(({ kind }) => kind), ["run"]);
+  });
+
   test("shows the session as running again and keeps its enter hooks passed", async () => {
     /** The session picks up where it was. */
     const env = partBench({ steps: ["works", "works"] });

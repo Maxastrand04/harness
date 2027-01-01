@@ -497,6 +497,7 @@ function retriedSnapshot(run: RunSnapshot, { step }: RunProblem, startOver: bool
     };
   }
   if (step === "validators") return withPartState(retried, isValidator, "pending");
+  if (step === "start") return withPartState(retried, isSession, "pending");
   return step === "session" ? withMessage(retried, GO_ON) : retried;
 }
 
@@ -680,22 +681,18 @@ async function validate(run: RunSnapshot, session: SessionRef, wiring: Wiring): 
   const { host, versionControls } = wiring;
   const { onValidatorFail } = stationNamed(run.machine, run.current);
   let current = withPartState(run, isValidator, onValidatorFail === "yolo" ? "skipped" : "pending");
-  let failures: readonly ValidatorFailure[];
-  try {
-    failures = await runValidators({
-      machine: run.machine,
-      station: run.current,
-      host,
-      versionControls,
-      onProgress: async ({ position, state }) => {
-        if (wiring.live.stopped) return;
-        current = withValidatorState(current, position, state);
-        await record(current, host);
-      },
-    });
-  } catch (error) {
-    return pause(current, { step: "validators", printed: messageOf(error) }, wiring);
-  }
+  const { failures, problem } = await runValidators({
+    machine: run.machine,
+    station: run.current,
+    host,
+    versionControls,
+    onProgress: async ({ position, state }) => {
+      if (wiring.live.stopped) return;
+      current = withValidatorState(current, position, state);
+      await record(current, host);
+    },
+  });
+  if (problem !== undefined) return pause(current, { step: "validators", printed: problem }, wiring);
   if (wiring.live.stopped) return stoppedEnd(current);
   wiring.prior = undefined;
   const outcome = outcomeAfter(failures, onValidatorFail);

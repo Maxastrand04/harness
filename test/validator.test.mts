@@ -9,7 +9,7 @@ import type { Rejection, Verdict } from "../engine/handler.ts";
 import type { StateMachine, StationDefinition } from "../engine/machine.ts";
 import type { RunSnapshot } from "../engine/snapshot.ts";
 import { requireVersionControls, runValidators, validatorBriefs } from "../engine/validator.ts";
-import type { ValidatorFailure, ValidatorOptions, ValidatorProgress } from "../engine/validator.ts";
+import type { ValidatorOptions, ValidatorProgress, ValidatorsResult } from "../engine/validator.ts";
 import type { Host, HostProcess } from "../host/host.ts";
 import { NoBranchError } from "../vc/errors/no-branch.ts";
 import type { VersionControlFactory, VersionControlTable } from "../vc/vc.ts";
@@ -117,31 +117,33 @@ function judge(
   validator: string,
   validators: StateMachine["validators"],
   versionControls: VersionControlTable,
-): Promise<readonly ValidatorFailure[]> {
+): Promise<ValidatorsResult> {
   const judged = { ...machine({ build: { validators: [validator] } }), validators };
   return runValidators({ machine: judged, station: "build", host: new FakeHost(), versionControls });
 }
 
 /** Judge a station whose only validator, `pipeline`, names the version control module `hub`. */
-function judgeCi(versionControls: VersionControlTable): Promise<readonly ValidatorFailure[]> {
+function judgeCi(versionControls: VersionControlTable): Promise<ValidatorsResult> {
   return judge("pipeline", { pipeline: { ci: "hub" } }, versionControls);
 }
 
 describe("a CI validator", () => {
   test("asks the module the validator names", async () => {
     const forge = moduleGiving({ ...REJECTED, reason: "wrong module" });
-    const failures = await judgeCi({ forge, hub: moduleGiving(REJECTED) });
+    const { failures } = await judgeCi({ forge, hub: moduleGiving(REJECTED) });
     assert.deepEqual(failures.map((failure) => failure.reason), [REJECTED.reason]);
   });
 
   test("returns the module's reason and commands under the validator's name", async () => {
-    assert.deepEqual(await judgeCi({ hub: moduleGiving(REJECTED) }), [
+    const { failures } = await judgeCi({ hub: moduleGiving(REJECTED) });
+    assert.deepEqual(failures, [
       { validator: "pipeline", reason: REJECTED.reason, commands: REJECTED.commands },
     ]);
   });
 
-  test("passes on the module's error when there is no branch", async () => {
-    await assert.rejects(judgeCi({ hub: moduleGiving(new NoBranchError("made-up cause")) }), NoBranchError);
+  test("gives the module's error as the problem when there is no branch", async () => {
+    const error = new NoBranchError("made-up cause");
+    assert.deepEqual(await judgeCi({ hub: moduleGiving(error) }), { failures: [], problem: error.message });
   });
 
   test("refuses to judge with a module the table lacks", async () => {
@@ -161,13 +163,13 @@ describe("a validator the machine does not define", () => {
 
 describe("running a station's validators", () => {
   test("gives a command failure and a CI failure the same shape", async () => {
-    const failures = await runValidators(options({ validators: ["unit-checks", "pipeline"] }));
+    const { failures } = await runValidators(options({ validators: ["unit-checks", "pipeline"] }));
     const shape = ["commands", "reason", "validator"];
     assert.deepEqual(failures.map((failure) => Object.keys(failure).sort()), [shape, shape]);
   });
 
   test("returns both kinds of failure in the order the station names them", async () => {
-    const failures = await runValidators(options({ validators: ["pipeline", "unit-checks"] }));
+    const { failures } = await runValidators(options({ validators: ["pipeline", "unit-checks"] }));
     assert.deepEqual(
       failures.map(({ validator, commands }) => [validator, commands]),
       [

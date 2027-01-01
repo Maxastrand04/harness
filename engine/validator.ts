@@ -3,8 +3,9 @@ import type { VersionControlTable } from "../vc/vc.ts";
 import { commandHandler } from "./command.ts";
 import { UnknownValidatorError } from "./errors/unknown-validator.ts";
 import { UnknownVersionControlError } from "./errors/unknown-version-control.ts";
-import type { ValidatorHandler } from "./handler.ts";
+import type { ValidatorHandler, Verdict } from "./handler.ts";
 import type { StateMachine, ValidatorDefinition } from "./machine.ts";
+import { messageOf } from "./message.ts";
 
 /** One validator that did not pass, holding what is needed to look into it but never its output (ADR-0009). */
 export interface ValidatorFailure {
@@ -54,6 +55,14 @@ export interface ValidatorRunOptions extends ValidatorOptions {
   readonly onProgress?: (progress: ValidatorProgress) => Promise<void>;
 }
 
+/** What came of running a station's validators. */
+export interface ValidatorsResult {
+  /** Every failure, in the order the validators ran. Empty when none rejected the work. */
+  readonly failures: readonly ValidatorFailure[];
+  /** Why a validator could not run at all, which keeps the ones after it from running. `undefined` when all of them ran. */
+  readonly problem: string | undefined;
+}
+
 /**
  * Refuse a machine with a CI validator no version control module can judge.
  * Call it before a run starts or continues.
@@ -90,20 +99,25 @@ export function validatorBriefs(options: ValidatorOptions): readonly ValidatorBr
  * each validator starts and finishes.
  *
  * @param options The machine, the station, the host, the version control table and who to tell of progress.
- * @returns Every failure, in the order the validators ran. Empty when the station's pass stands.
+ * @returns Every failure, and the problem when a validator could not run. The station's pass stands when there is neither.
  * @throws {UnknownValidatorError} The station names a validator the machine does not define.
  * @throws {UnknownVersionControlError} A CI validator of the station names a module the table lacks.
- * @throws {NoBranchError} The project folder has no current branch whose checks can be judged.
+ * @throws {Error} `onProgress` rejected, with the error it rejected with.
  */
-export async function runValidators(options: ValidatorRunOptions): Promise<readonly ValidatorFailure[]> {
+export async function runValidators(options: ValidatorRunOptions): Promise<ValidatorsResult> {
   const failures: ValidatorFailure[] = [];
   for (const [position, { validator, handler }] of handlersOf(options).entries()) {
     await options.onProgress?.({ validator, position, state: "running" });
-    const verdict = await handler.judge();
+    let verdict: Verdict;
+    try {
+      verdict = await handler.judge();
+    } catch (error) {
+      return { failures, problem: messageOf(error) };
+    }
     await options.onProgress?.({ validator, position, state: verdict.passed ? "pass" : "fail" });
     if (!verdict.passed) failures.push({ validator, reason: verdict.reason, commands: verdict.commands });
   }
-  return failures;
+  return { failures, problem: undefined };
 }
 
 /** One validator a station is judged by, with the handler that runs it. */
