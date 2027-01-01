@@ -37,8 +37,24 @@ The agent the user chats with in the host, which can start, answer, retry and en
 _Avoid_: Orchestrator, chat agent, station (a station is a session the engine started)
 
 **Run**:
-One pass of a state machine in one project folder, from its start station until it ends.
+One pass of a state machine in one folder, the project folder or a **Worktree**, from its start station until it ends.
 _Avoid_: Job, execution, session (a session belongs to a runner)
+
+**Owner**:
+The **Host** session that started a **Run** or took it over, and the only one that can answer, retry, recover or end it; it stays the owner until the run ends or the session's process is gone.
+_Avoid_: Claim, lock, holder
+
+**Take over**:
+Becoming the **Owner** of a run whose owner's process is gone.
+_Avoid_: Steal, claim, adopt
+
+**Worktree**:
+An extra folder of the same git repo with its own checked-out branch, which a **Run** works in when the **Repo config** turns worktrees on.
+_Avoid_: Workspace, clone, checkout
+
+**Setup command**:
+A shell command from the **Repo config** that the engine runs in a new run's **Worktree** before the first **Station**, such as one that installs dependencies.
+_Avoid_: Harness hook (that belongs to a station), init script
 
 **Validator**:
 A named check the orchestrator runs after a station, either a shell command that passes on exit 0 or the CI checks a version control module reads, defined by a state machine or by a repo's repo config.
@@ -61,7 +77,7 @@ The harness's code for one kind of validator, which tells a station what its wor
 _Avoid_: Checker, adapter, validator (a validator is the named check, its handler is what runs it)
 
 **Version control module**:
-The harness's code for one version control service, such as GitHub, which a CI validator names to have the checks on the current work read.
+The harness's code for one version control tool or service: git's makes and removes **Worktrees**, and GitHub's reads the checks on the current work for a CI validator that names it.
 _Avoid_: Provider, git integration
 
 **Input**:
@@ -73,7 +89,7 @@ The one JSON file holding a user's runners, stations, state machines and host se
 _Avoid_: User config, userConfig, settings
 
 **Repo config**:
-The `.harness/` folder inside a project repo, whose `config.json` defines that repo's validators; a repo without one adds none.
+The `.harness/` folder inside a project repo, whose `config.json` defines that repo's validators and says whether its runs work in worktrees; a repo without one adds no validators and uses no worktrees.
 _Avoid_: Project settings, `.config`
 
 **State machine**:
@@ -139,8 +155,9 @@ _Avoid_: Retry count, max loops
 - A **Station** lists zero or more **Harness hooks**, defined once in the **Global config**, and may override a hook's settings but not its moment or command; the engine runs them and the **Runner** never does
 - A **Validator** is run by exactly one **Handler**, and a **Version control module** gives the **Handler** for its service's CI checks
 - A CI **Validator** names exactly one **Version control module**; a **Run** with no CI **Validator** uses none
-- A project folder has at most one **Run** that has not ended
+- A folder has at most one **Run** that has not ended, so runs at the same time each need a **Worktree**
 - A **Host** serves one project folder
+- A **Run** that has not ended has exactly one **Owner**; a **Host** session can own many **Runs**, each in a folder of its own
 - A **Run** has one id, made when it starts, which names it wherever it is stored, answered, ended or reported
 - A **State machine** declares zero or more **Inputs**; a **Run** gets a value for every required one and for none the **State machine** does not declare
 - A **Run** reads one **Global config** and the **Repo config** of the repo it runs in; its **State machine** stays as it was at the start, while the **Runner** settings are read again at every answer, **Retry** and **Recovery**

@@ -1,6 +1,6 @@
 # ADR-0010: State machines ship their own validators
 
-**Decision:** A state machine MAY define validators next to its own config, and a repo's `.harness/` MUST hold only validators specific to that repo; when both define a name, the repo's MUST win.
+**Decision:** A state machine MAY define validators next to its own config, and validators in a repo's `.harness/` MUST be only those specific to that repo; when both define a name, the repo's MUST win.
 
 **Reason:** The alternative was keeping every validator in `.harness/`. It lost because checks that belong to a state machine, such as a commit subject rule or an acceptance command, are the same in every repo, and copying them into each repo's `.harness/` would let the copies drift apart.
 
@@ -8,4 +8,4 @@
 
 **Scope:** `engine/`
 
-**Date:** 2026-12-17
+**Date:** 2027-01-01
