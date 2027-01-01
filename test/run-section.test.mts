@@ -1,7 +1,8 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 
-import type { RunSnapshot, StationState } from "../engine/snapshot.ts";
+import type { HookMoment } from "../engine/machine.ts";
+import type { PartState, RunSnapshot, StationPart, StationState } from "../engine/snapshot.ts";
 import { runSection } from "../ui/run-section.ts";
 import type { Row } from "../ui/section.ts";
 
@@ -171,5 +172,130 @@ describe("ignored harness hook failures", () => {
       text: "  push",
       note: "hook failed",
     });
+  });
+});
+
+const hookPart = (name: string, state: PartState, moment: HookMoment = "enter"): StationPart => ({
+  kind: "hook",
+  name,
+  moment,
+  position: 0,
+  state,
+});
+const sessionPart = (state: PartState): StationPart => ({ kind: "session", state });
+const validatorPart = (name: string, state: PartState): StationPart => ({ kind: "validator", name, state });
+
+/** A run in `build`, with `review` after it, whose `build` has these parts. */
+function runWithParts(build: StationState, parts: readonly StationPart[], changes: Partial<RunSnapshot> = {}): RunSnapshot {
+  return runWith({ build, review: "pending" }, { current: "build", parts: { build: parts }, ...changes });
+}
+
+const textsOf = (run: RunSnapshot): string[] => runSection(run, ENTERED).rows.map(({ text }) => text);
+
+/** One part in each way a finished visit can leave it. */
+const MIXED_PARTS = [
+  hookPart("setup", "pass"),
+  hookPart("warn", "fail"),
+  sessionPart("pass"),
+  validatorPart("unit", "pass"),
+  validatorPart("lint", "fail"),
+  hookPart("notify", "skipped", "exit"),
+];
+const ALL_PART_ROWS = ["build", "  setup", "  warn", "  session", "  unit", "  lint", "  notify", "review"];
+const FAILING_PART_ROWS = ["build", "  warn", "  lint", "review"];
+
+describe("the parts of an active station", () => {
+  for (const [state, changes] of [
+    ["running", { status: "running" }],
+    ["paused", { status: "paused" }],
+    ["halt", { status: "halted" }],
+    ["stopped", { status: "ended", outcome: "stopped" }],
+  ] as const) {
+    test(`all show in order while the station is ${state}`, () => {
+      /** The user sees every part of the station the run stands in, or was ended in. */
+      assert.deepEqual(textsOf(runWithParts(state, MIXED_PARTS, changes)), ALL_PART_ROWS);
+    });
+  }
+
+  test("include the session of a station with no hooks or validators", () => {
+    /** A bare station still shows what works in it. */
+    assert.deepEqual(textsOf(runWithParts("running", [sessionPart("running")])), ["build", "  session", "review"]);
+  });
+
+  for (const [state, symbol, colour, note] of [
+    ["pending", "○", undefined, "not started"],
+    ["pass", "✓", GREEN, "done"],
+    ["fail", "✗", RED, "failed"],
+    ["halt", "✗", RED, "halted"],
+    ["paused", "‖", YELLOW, "paused"],
+    ["stopped", "■", YELLOW, "stopped"],
+    ["skipped", "-", undefined, "skipped"],
+  ] as const) {
+    test(`have the look of their state when ${state}`, () => {
+      /** A part uses the symbols, colours and words the stations use, plus one for skipped. */
+      const run = runWithParts("running", [validatorPart("lint", state)]);
+      assert.deepEqual(rowOf(run, "  lint"), { symbol, colour, text: "  lint", note });
+    });
+  }
+
+  test("show no timer on a running part", () => {
+    /** Only the station's row counts up. */
+    assert.equal(rowOf(runWithParts("running", [sessionPart("running")]), "  session", ENTERED + 65_000)?.note, "running");
+  });
+
+  test("turn a running part's symbol every second", () => {
+    /** The spinner shows which part works. */
+    const run = runWithParts("running", [sessionPart("running")]);
+    const first = rowOf(run, "  session", ENTERED)?.symbol;
+    assert.notEqual(rowOf(run, "  session", ENTERED + 1_000)?.symbol, first);
+  });
+
+  test("show an ignored hook failure once", () => {
+    /** The run also keeps what the hook printed, which adds no second row. */
+    const run = runWithParts("running", [hookPart("warn", "fail"), sessionPart("running")], {
+      hookFailures: { build: [{ hook: "warn", printed: "no remote" }] },
+    });
+    assert.deepEqual(textsOf(run), ["build", "  warn", "  session", "review"]);
+  });
+});
+
+describe("the parts of a station that is no longer active", () => {
+  test("collapse to the failing ones once the run has moved on", () => {
+    /** What went well takes no space. */
+    const moved = { current: "review", stations: { build: "fail", review: "running" }, status: "running" } as const;
+    assert.deepEqual(textsOf(runWithParts("fail", MIXED_PARTS, moved)), FAILING_PART_ROWS);
+  });
+
+  for (const outcome of ["pass", "fail"] as const) {
+    test(`collapse to the failing ones once the run ended in ${outcome}`, () => {
+      /** The last station collapses too. */
+      assert.deepEqual(textsOf(runWithParts(outcome, MIXED_PARTS, { status: "ended", outcome })), FAILING_PART_ROWS);
+    });
+  }
+
+  test("keep a failed session", () => {
+    /** The session itself can be what failed. */
+    const parts = [hookPart("setup", "pass"), sessionPart("fail"), validatorPart("unit", "skipped")];
+    const run = runWithParts("fail", parts, { status: "ended", outcome: "fail" });
+    assert.deepEqual(textsOf(run), ["build", "  session", "review"]);
+  });
+
+  test("collapse to the failing ones when a visit limit ended the run", () => {
+    /** A run ended by a visit limit is over, so its last station collapses too. */
+    const run = runWithParts("halt", MIXED_PARTS, { status: "ended", outcome: "halt" });
+    assert.deepEqual(textsOf(run), FAILING_PART_ROWS);
+  });
+});
+
+describe("a stored run with parts for only some stations", () => {
+  test("shows a station without parts as its row alone", () => {
+    /** A run started on an older version has no parts for the stations it had already left. */
+    const run = runWithParts("pass", [], {
+      current: "review",
+      stations: { build: "pass", review: "running" },
+      status: "running",
+      parts: { review: [sessionPart("running")] },
+    });
+    assert.deepEqual(textsOf(run), ["build", "review", "  session"]);
   });
 });

@@ -3,8 +3,9 @@ import type { VersionControlTable } from "../vc/vc.ts";
 import { commandHandler } from "./command.ts";
 import { UnknownValidatorError } from "./errors/unknown-validator.ts";
 import { UnknownVersionControlError } from "./errors/unknown-version-control.ts";
-import type { ValidatorHandler } from "./handler.ts";
+import type { ValidatorHandler, Verdict } from "./handler.ts";
 import type { StateMachine, ValidatorDefinition } from "./machine.ts";
+import { messageOf } from "./message.ts";
 
 /** One validator that did not pass, holding what is needed to look into it but never its output (ADR-0009). */
 export interface ValidatorFailure {
@@ -36,6 +37,30 @@ export interface ValidatorOptions {
   readonly host: Host;
   /** Every version control module a CI validator may name. */
   readonly versionControls: VersionControlTable;
+}
+
+/** One validator starting or finishing, as it happens. */
+export interface ValidatorProgress {
+  /** The validator's name, a key in the machine's `validators`. */
+  readonly validator: string;
+  /** Its place in the station's `validators` list, counted from 0. */
+  readonly position: number;
+  /** `running` as it starts, then `pass` or `fail` as its verdict is in. */
+  readonly state: "running" | "pass" | "fail";
+}
+
+/** What it takes to run a station's validators and follow them as they go. */
+export interface ValidatorRunOptions extends ValidatorOptions {
+  /** Told of every start and verdict, and waited for before the validators go on. Nobody is told when missing. */
+  readonly onProgress?: (progress: ValidatorProgress) => Promise<void>;
+}
+
+/** What came of running a station's validators. */
+export interface ValidatorsResult {
+  /** Every failure, in the order the validators ran. Empty when none rejected the work. */
+  readonly failures: readonly ValidatorFailure[];
+  /** Why a validator could not run at all, which keeps the ones after it from running. `undefined` when all of them ran. */
+  readonly problem: string | undefined;
 }
 
 /**
@@ -70,21 +95,29 @@ export function validatorBriefs(options: ValidatorOptions): readonly ValidatorBr
 /**
  * Judge a station that reported pass by running every validator it names, in
  * order. Call it before following the station's pass transition. Can start
- * processes in the project root and take many minutes.
+ * processes in the project root and take many minutes. Tells `onProgress` as
+ * each validator starts and finishes.
  *
- * @param options The machine, the station, the host and the version control table.
- * @returns Every failure, in the order the validators ran. Empty when the station's pass stands.
+ * @param options The machine, the station, the host, the version control table and who to tell of progress.
+ * @returns Every failure, and the problem when a validator could not run. The station's pass stands when there is neither.
  * @throws {UnknownValidatorError} The station names a validator the machine does not define.
  * @throws {UnknownVersionControlError} A CI validator of the station names a module the table lacks.
- * @throws {NoBranchError} The project folder has no current branch whose checks can be judged.
+ * @throws {Error} `onProgress` rejected, with the error it rejected with.
  */
-export async function runValidators(options: ValidatorOptions): Promise<readonly ValidatorFailure[]> {
+export async function runValidators(options: ValidatorRunOptions): Promise<ValidatorsResult> {
   const failures: ValidatorFailure[] = [];
-  for (const { validator, handler } of handlersOf(options)) {
-    const verdict = await handler.judge();
+  for (const [position, { validator, handler }] of handlersOf(options).entries()) {
+    await options.onProgress?.({ validator, position, state: "running" });
+    let verdict: Verdict;
+    try {
+      verdict = await handler.judge();
+    } catch (error) {
+      return { failures, problem: messageOf(error) };
+    }
+    await options.onProgress?.({ validator, position, state: verdict.passed ? "pass" : "fail" });
     if (!verdict.passed) failures.push({ validator, reason: verdict.reason, commands: verdict.commands });
   }
-  return failures;
+  return { failures, problem: undefined };
 }
 
 /** One validator a station is judged by, with the handler that runs it. */
