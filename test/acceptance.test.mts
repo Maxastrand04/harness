@@ -221,6 +221,16 @@ class Bench {
     this.calls.length = 0;
     return next;
   }
+
+  /** The host's next life, after it died right after the first save that shows the run moving with these parts. */
+  rebornAt(...parts: readonly string[]): Bench {
+    const save = this.host.saves.find((run) => run.status === "running" && partsOf(run).join() === parts.join());
+    assert.ok(save, `expected a save with ${parts.join()}`);
+    const next = new Bench({ runners: this.runners, calls: this.calls }, {});
+    next.host.stored.set(save.id, structuredClone(save));
+    this.calls.length = 0;
+    return next;
+  }
 }
 
 function bench({ steps = [PASS], exits = {}, held = [], verdicts = [] }: Setup = {}): Bench {
@@ -704,6 +714,35 @@ describe("recovering a station whose session had reported", () => {
     const end = await env.reborn().recover();
     assert.deepEqual([end?.outcome, end?.question], ["halt", "Which database?"]);
   });
+
+  test("leaves the validators out when the host died right after the session reported fail", async () => {
+    /** Validators only judge a pass, so they cannot turn the fail into one. */
+    const env = bench({ steps: [FAIL, PASS] });
+    await env.start(machineOf({ stations: { build: { validators: ["unit"] } } }));
+    const next = env.rebornAt("session fail", "unit pending");
+    const end = await next.recover();
+    assert.deepEqual([end?.outcome, next.host.commands], ["fail", []]);
+  });
+
+  test("still acts on a failed validator when the host died right after its verdict", async () => {
+    /** The failure had not reached the station's outcome yet. */
+    const env = bench({ exits: { lint: [1] }, steps: [PASS, PASS] });
+    await env.start(machineOf({ stations: { build: { validators: ["lint"], onValidatorFail: "halt" } } }));
+    const next = env.rebornAt("session pass", "lint fail");
+    next.host.exits.set("lint", [1]);
+    const end = await next.recover();
+    assert.equal(end?.outcome, "halt");
+  });
+
+  test("runs a broken hook again when the host died as its retry began", async () => {
+    /** The hook was still paused in the stored run. */
+    const env = bench({ exits: { notify: [1, 0] }, steps: [PASS, PASS] });
+    await env.start(machineOf({ stations: { build: { harnessHooks: ["notify"] } }, hooks: { notify: EXIT } }));
+    await env.retry();
+    const next = env.rebornAt("session pass", "notify paused");
+    await next.recover();
+    assert.deepEqual(next.host.commands, ["notify"]);
+  });
 });
 
 describe("recovering a station that died in an enter hook", () => {
@@ -800,6 +839,26 @@ describe("recovering on a broken config", () => {
       assert.deepEqual([end?.outcome, next.calls], ["pass", []]);
     });
   }
+
+  test("starts the session on a retry when the host died before it had started", async () => {
+    /** No agent work can be lost, so nobody has to agree to start over. */
+    const env = bench({ steps: [PASS, PASS] });
+    await env.start(machineOf({ stations: { build: { harnessHooks: ["setup"] } }, hooks: { setup: ENTER } }));
+    const next = env.rebornAt("setup pass", "session pending");
+    await next.recover(broken);
+    await next.retry();
+    assert.deepEqual(next.calls.map(({ kind }) => kind), ["run"]);
+  });
+
+  test("follows the outcome on a retry when the host died after the last part", async () => {
+    /** Every part had finished, so no part runs again. */
+    const env = bench({ steps: [PASS, PASS] });
+    await env.start(machineOf({ stations: { build: {} } }));
+    const next = env.rebornAt("session pass");
+    await next.recover(broken);
+    const end = await next.retry();
+    assert.deepEqual([end?.outcome, next.calls, partsOf(next.latest())], ["pass", [], ["session pass"]]);
+  });
 });
 
 describe("recovering a run stored without parts", () => {

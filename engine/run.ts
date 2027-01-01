@@ -236,14 +236,15 @@ export class Engine {
    */
   async recover(request: RecoverRequest): Promise<ActiveRun | undefined> {
     return this.inTurn(async () => {
-      const run = await this.host.loadUnfinished();
-      if (run?.status !== "running" || this.working.has(run.id)) return undefined;
+      const stored = await this.host.loadUnfinished();
+      if (stored?.status !== "running" || this.working.has(stored.id)) return undefined;
 
+      const run = withValidatorsSettled(stored);
       const parts = run.parts?.[run.current];
       if (parts === undefined) return this.recoverLegacy(run, request);
 
-      const unfinished = parts.find((part) => part.state === "running" || part.state === "pending");
-      if (unfinished?.kind === "session" && unfinished.state === "running" && run.session === undefined) {
+      const unfinished = parts.find(isUnfinished);
+      if (unfinished?.kind === "session" && unfinished.state !== "pending" && run.session === undefined) {
         return this.pauseRecovery(run, { step: "resume", printed: NO_SESSION_PROBLEM });
       }
 
@@ -317,7 +318,7 @@ export class Engine {
     if (unfinished?.kind === "validator") {
       return this.pauseRecovery(withFirstUnfinishedValidatorPaused(run), { step: "validators", printed });
     }
-    return this.pauseRecovery(run, { step: "resume", printed });
+    return this.pauseRecovery(run, { step: run.session === undefined ? "start" : "resume", printed });
   }
 
   /** Pause a run that cannot be recovered after the host died. */
@@ -560,6 +561,7 @@ async function repeatStep(
   if (hook?.moment === "report" && isReported(run)) return runFromReport(run, hook.position, wiring);
   if (hook?.moment === "exit" && isReported(run)) return runFromExit(run, hook.position, wiring);
   if (step === "validators" && run.session !== undefined) return validate(run, run.session, wiring);
+  if (isReported(run) && visitFinished(run)) return followOutcome(run, wiring);
   return work(run, wiring);
 }
 
@@ -576,7 +578,7 @@ function recoverFromPart(run: RunSnapshot, unfinished: StationPart | undefined, 
   if (unfinished?.kind === "hook" && unfinished.moment === "exit" && isReported(run)) {
     return runFromExit(run, unfinished.position, wiring);
   }
-  if (unfinished === undefined && isReported(run)) return runFromExit(run, Number.MAX_SAFE_INTEGER, wiring);
+  if (unfinished === undefined && isReported(run)) return followOutcome(run, wiring);
   return work(run, wiring);
 }
 
@@ -761,10 +763,14 @@ async function validate(run: RunSnapshot, session: SessionRef, wiring: Wiring): 
 async function runFromExit(reported: ReportedRun, startPosition: number, wiring: Wiring): Promise<RunEnd> {
   const { outcome } = reported.result;
   const { run, stoppedAt } = await runHooks(reported, { moment: "exit", outcome, startPosition }, wiring);
-  if (stoppedAt !== undefined) return stoppedAt;
+  return stoppedAt ?? followOutcome(run, wiring);
+}
+
+/** Take the run where the current station's final outcome sends it. */
+async function followOutcome(run: ReportedRun, wiring: Wiring): Promise<RunEnd> {
+  const { outcome, question, reason, validators } = run.result;
   if (outcome === "pass") return followPass(run, wiring);
   if (outcome === "fail") return followFail(run, wiring);
-  const { question, reason, validators } = run.result;
   return halt({ ...withStationState(run, "halt"), haltedOn: validators }, question ?? reason, wiring);
 }
 
@@ -1050,7 +1056,33 @@ function withStoppedActivePart<R extends RunSnapshot>(run: R): R {
   );
 }
 
+/** Whether a part still has to run. A part is paused in a running run only until its retry gets to it. */
+function isUnfinished({ state }: StationPart): boolean {
+  return state === "pending" || state === "running" || state === "paused";
+}
+
+/** Whether every part of the current station's visit has run. `false` for a run stored without parts. */
+function visitFinished(run: RunSnapshot): boolean {
+  const parts = run.parts?.[run.current];
+  return parts !== undefined && !parts.some(isUnfinished);
+}
+
+/**
+ * A killed run with its validators in line with what the session reported. They
+ * are skipped unless it passed, and all pending again when one failed but the
+ * host died before the station's result said so.
+ */
+function withValidatorsSettled(run: RunSnapshot): RunSnapshot {
+  if (run.result === undefined) return run;
+  const validators = (run.parts?.[run.current] ?? []).filter((part) => part.kind === "validator");
+  const unfinished = validators.some(isUnfinished);
+  if (run.result.outcome !== "pass") return unfinished ? withAllValidatorsState(run, "skipped") : run;
+  const failed = validators.some(({ state }) => state === "fail");
+  return failed && !unfinished ? withAllValidatorsState(run, "pending") : run;
+}
+
 function withPausedPart<R extends RunSnapshot>(run: R, breakage: Breakage): R {
+  if (visitFinished(run)) return run;
   if (breakage.step === "hook" && breakage.hook !== undefined) {
     return withHookPartState(run, breakage.hook.moment, breakage.hook.position, "paused");
   }
