@@ -97,9 +97,7 @@ export function validatorBriefs(options: ValidatorOptions): readonly ValidatorBr
  */
 export async function runValidators(options: ValidatorRunOptions): Promise<readonly ValidatorFailure[]> {
   const failures: ValidatorFailure[] = [];
-  const handlers = handlersOf(options);
-  for (let position = 0; position < handlers.length; position += 1) {
-    const { validator, handler } = handlers[position]!;
+  for (const [position, { validator, handler }] of handlersOf(options).entries()) {
     await options.onProgress?.({ validator, position, state: "running" });
     const verdict = await handler.judge();
     await options.onProgress?.({ validator, position, state: verdict.passed ? "pass" : "fail" });

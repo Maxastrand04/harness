@@ -22,10 +22,11 @@ import { INPUT_NAME_PATTERN, findInputClashes, inputEnvironment } from "./inputs
 import { LiveRun } from "./live.ts";
 import { messageOf } from "./message.ts";
 import { RESUME, stationNamed } from "./machine.ts";
-import type { AgentHook, HookMoment, Outcome, StateMachine } from "./machine.ts";
+import type { AgentHook, HookMoment, Outcome, StateMachine, StationDefinition } from "./machine.ts";
 import { failureBlock, stationPrompt } from "./prompt.ts";
 import type {
   AnsweredQuestion,
+  BrokenHook,
   CarriedFailure,
   IgnoredHookFailure,
   PartState,
@@ -217,10 +218,7 @@ export class Engine {
       const wiring = this.wiringFor(run, request.runners, run.problem);
       const retried = retriedSnapshot(run, run.problem, request.startOver);
       await record(retried, wiring.host);
-      const sessionLost = run.problem.step === "resume" && run.session === undefined;
-      const ending = sessionLost
-        ? retryLostSession(retried, request.startOver, wiring)
-        : repeatStep(retried, run.problem, request.startOver, wiring);
+      const ending = request.startOver ? runFromEnter(retried, 0, wiring) : repeatStep(retried, run.problem, wiring);
       return this.track(run.id, ending, wiring.live);
     });
   }
@@ -239,19 +237,8 @@ export class Engine {
       const stored = await this.host.loadUnfinished();
       if (stored?.status !== "running" || this.working.has(stored.id)) return undefined;
 
-      const run = withValidatorsSettled(stored);
-      const parts = run.parts?.[run.current];
-      if (parts === undefined) return this.recoverLegacy(run, request);
-
-      const unfinished = parts.find(isUnfinished);
-      if (unfinished?.kind === "session" && unfinished.state !== "pending" && run.session === undefined) {
-        return this.pauseRecovery(run, { step: "resume", printed: NO_SESSION_PROBLEM });
-      }
-
-      const toResume =
-        unfinished?.kind === "session" && run.session !== undefined && run.entry?.message === undefined
-          ? withMessage(run, GO_ON)
-          : run;
+      const { run, unfinished, step, sessionLost } = recoveryOf(stored);
+      if (sessionLost) return this.pauseRecovery(run, { step: "resume", printed: NO_SESSION_PROBLEM });
 
       let runners: RunnerTable;
       try {
@@ -259,11 +246,13 @@ export class Engine {
         requireRunners(run.machine, runners);
         requireVersionControls(run.machine, this.versionControls);
       } catch (error) {
-        return this.pauseRecoveryOnPart(toResume, unfinished, messageOf(error));
+        const paused = withPartState(run, (part) => part === unfinished, "paused");
+        return this.pauseRecovery(paused, { ...step, printed: messageOf(error) });
       }
 
-      const wiring = this.wiringFor(toResume, runners, undefined);
-      const ending = recoverFromPart(toResume, unfinished, wiring);
+      const wiring = this.wiringFor(run, runners, undefined);
+      const answerWaits = currentParts(stored) === undefined && stored.entry?.message !== undefined;
+      const ending = answerWaits ? runFromEnter(run, 0, wiring) : repeatStep(run, step, wiring);
       return this.track(run.id, ending, wiring.live);
     });
   }
@@ -284,41 +273,6 @@ export class Engine {
       if (run === undefined || run.status === "ended") throw new NoUnfinishedRunError(id);
       await record(stoppedSnapshot(run), this.host);
     });
-  }
-
-  /** Recover a snapshot stored without per-part state by resuming its session, as before. */
-  private async recoverLegacy(run: RunSnapshot, request: RecoverRequest): Promise<ActiveRun> {
-    if (run.session === undefined) return this.pauseRecovery(run, { step: "resume", printed: NO_SESSION_PROBLEM });
-
-    const messagePending = run.entry?.message !== undefined;
-    const toResume = messagePending ? run : withMessage(run, GO_ON);
-    let runners: RunnerTable;
-    try {
-      runners = await request.loadRunners(run.machine.name);
-      requireRunners(run.machine, runners);
-      requireVersionControls(run.machine, this.versionControls);
-    } catch (error) {
-      return this.pauseRecovery(toResume, { step: "resume", printed: messageOf(error) });
-    }
-
-    const wiring = this.wiringFor(toResume, runners, undefined);
-    const ending = messagePending ? runFromEnter(toResume, 0, wiring) : work(toResume, wiring);
-    return this.track(run.id, ending, wiring.live);
-  }
-
-  /** Pause a run whose recovery hit a problem on a specific unfinished part. */
-  private pauseRecoveryOnPart(run: RunSnapshot, unfinished: StationPart | undefined, printed: string): Promise<ActiveRun> {
-    if (unfinished?.kind === "hook") {
-      return this.pauseRecovery(run, {
-        step: "hook",
-        printed,
-        hook: { name: unfinished.name, moment: unfinished.moment, position: unfinished.position },
-      });
-    }
-    if (unfinished?.kind === "validator") {
-      return this.pauseRecovery(withFirstUnfinishedValidatorPaused(run), { step: "validators", printed });
-    }
-    return this.pauseRecovery(run, { step: run.session === undefined ? "start" : "resume", printed });
   }
 
   /** Pause a run that cannot be recovered after the host died. */
@@ -457,7 +411,7 @@ function withAnswer(run: RunSnapshot, answer: string): RunSnapshot {
 /** The halted snapshot running again, with the user's answer about its failed validators making the station's outcome a fail. */
 function withFailedValidatorsAnswered(run: RunSnapshot, session: SessionRef, answer: string): ReportedRun {
   return {
-    ...withMomentHooksState(withStationState(run, "running"), "exit", "pending"),
+    ...withPartState(withStationState(run, "running"), isExitHook, "pending"),
     status: "running",
     session,
     question: undefined,
@@ -483,10 +437,9 @@ function withFailure(run: RunSnapshot, carried: CarriedFailure): RunSnapshot {
 /** The snapshot ended by the user. A station that was running or paused counts as stopped too. */
 function stoppedSnapshot(run: RunSnapshot): RunSnapshot {
   const state = run.stations[run.current];
-  const cutOff = state === "running" || state === "paused";
-  const stopped = cutOff ? withStoppedActivePart(withStationState(run, "stopped")) : run;
+  const cutOff = isCutOff({ state });
   return {
-    ...stopped,
+    ...(cutOff ? withPartState(withStationState(run, "stopped"), isCutOff, "stopped") : run),
     status: "ended",
     outcome: "stopped",
     question: undefined,
@@ -516,7 +469,7 @@ async function runFromEnter(run: RunSnapshot, startPosition: number, wiring: Wir
 /** Let the station the run has entered do its work, and drive the run on from there. */
 async function work(run: RunSnapshot, wiring: Wiring): Promise<RunEnd> {
   if (wiring.live.stopped) return stoppedEnd(run);
-  const running = withSessionPartState(run, "running");
+  const running = withPartState(run, isSession, "running");
   await record(running, wiring.host);
   if (wiring.live.stopped) return stoppedEnd(running);
   const { session, entry } = running;
@@ -536,27 +489,25 @@ function retriedSnapshot(run: RunSnapshot, { step }: RunProblem, startOver: bool
   const retried: RunSnapshot = { ...withStationState(run, "running"), status: "running", problem: undefined };
   if (startOver) {
     return {
-      ...withResetParts(withMessage(retried, undefined)),
+      ...withMessage(retried, undefined),
+      parts: partsOnEntry(run, run.current),
       session: undefined,
       result: undefined,
       hookFailures: withoutStationHookFailures(run.hookFailures, run.current),
     };
   }
-  if (step === "validators") return withAllValidatorsState(retried, "pending");
+  if (step === "validators") return withPartState(retried, isValidator, "pending");
   return step === "session" ? withMessage(retried, GO_ON) : retried;
 }
 
-/**
- * Repeat the step a retried run broke on, and drive the run on from there. A
- * station that starts over runs from its enter hooks onward in a new session.
- */
-async function repeatStep(
-  run: RunSnapshot,
-  { step, hook }: RunProblem,
-  startOver: boolean,
-  wiring: Wiring,
-): Promise<RunEnd> {
-  if (startOver) return runFromEnter(run, 0, wiring);
+/** The step of a station's visit to repeat, and its harness hook when it is one. */
+type VisitStep = Pick<RunProblem, "step" | "hook">;
+
+/** Repeat the step a run broke on or was killed in, and drive the run on from there. */
+async function repeatStep(run: RunSnapshot, { step, hook }: VisitStep, wiring: Wiring): Promise<RunEnd> {
+  if (step === "resume" && run.session === undefined) {
+    return pause(run, { step: "resume", printed: NO_SESSION_PROBLEM }, wiring);
+  }
   if (hook?.moment === "enter") return runFromEnter(run, hook.position, wiring);
   if (hook?.moment === "report" && isReported(run)) return runFromReport(run, hook.position, wiring);
   if (hook?.moment === "exit" && isReported(run)) return runFromExit(run, hook.position, wiring);
@@ -565,30 +516,39 @@ async function repeatStep(
   return work(run, wiring);
 }
 
-/** Carry on a recovered station from the first part of its visit that had not finished. */
-function recoverFromPart(run: RunSnapshot, unfinished: StationPart | undefined, wiring: Wiring): Promise<RunEnd> {
-  if (unfinished?.kind === "hook" && unfinished.moment === "enter") return runFromEnter(run, unfinished.position, wiring);
-  if (unfinished?.kind === "session") return work(run, wiring);
-  if (unfinished?.kind === "hook" && unfinished.moment === "report" && isReported(run)) {
-    return runFromReport(run, unfinished.position, wiring);
-  }
-  if (unfinished?.kind === "validator" && run.session !== undefined) {
-    return validate(withAllValidatorsState(run, "pending"), run.session, wiring);
-  }
-  if (unfinished?.kind === "hook" && unfinished.moment === "exit" && isReported(run)) {
-    return runFromExit(run, unfinished.position, wiring);
-  }
-  if (unfinished === undefined && isReported(run)) return followOutcome(run, wiring);
-  return work(run, wiring);
+/** Where a killed station carries on from (ADR-0008). */
+interface Recovery {
+  /** The stored run, ready to carry on. */
+  readonly run: RunSnapshot;
+  /** The first part that still has to run. `undefined` when every part has, and for a run stored without parts. */
+  readonly unfinished: StationPart | undefined;
+  /** The step that runs the unfinished part. */
+  readonly step: VisitStep;
+  /** Whether a session may have worked whose id was never recorded, so that only starting over can run the station. */
+  readonly sessionLost: boolean;
 }
 
-/**
- * Retry a station whose session was never recorded. Only starting over can run
- * it, and does so from its enter hooks, since the host may have died in one.
- */
-function retryLostSession(run: RunSnapshot, startOver: boolean, wiring: Wiring): Promise<RunEnd> {
-  if (startOver) return runFromEnter(run, 0, wiring);
-  return pause(run, { step: "resume", printed: NO_SESSION_PROBLEM }, wiring);
+function recoveryOf(stored: RunSnapshot): Recovery {
+  const run = withValidatorsSettled(stored);
+  const parts = currentParts(run);
+  const unfinished = parts?.find(isUnfinished);
+  const inSession = parts === undefined || unfinished?.kind === "session";
+  const interrupted = inSession && run.session !== undefined && run.entry?.message === undefined;
+  return {
+    run: interrupted ? withMessage(run, GO_ON) : run,
+    unfinished,
+    step: stepOf(run, unfinished),
+    sessionLost: inSession && run.session === undefined && unfinished?.state !== "pending",
+  };
+}
+
+function stepOf(run: RunSnapshot, unfinished: StationPart | undefined): VisitStep {
+  if (unfinished?.kind === "hook") {
+    const { name, moment, position } = unfinished;
+    return { step: "hook", hook: { name, moment, position } };
+  }
+  if (unfinished?.kind === "validator") return { step: "validators" };
+  return { step: run.session === undefined ? "start" : "resume" };
 }
 
 /** Saves a station's run once, as soon as its runner tells which session it works in (ADR-0008). */
@@ -694,7 +654,7 @@ async function follow(run: RunSnapshot, report: StationReport, session: SessionR
     answer: undefined,
   };
   const denied = deniedAfter(run, report.denied);
-  const reported: ReportedRun = { ...withSessionPartState(run, report.result), session, denied, result };
+  const reported: ReportedRun = { ...withPartState(run, isSession, report.result), session, denied, result };
   await record(reported, wiring.host);
   return runFromReport(reported, 0, wiring);
 }
@@ -705,7 +665,7 @@ async function runFromReport(reported: ReportedRun, startPosition: number, wirin
   const { run, stoppedAt } = await runHooks(reported, { moment: "report", outcome, startPosition }, wiring);
   if (stoppedAt !== undefined) return stoppedAt;
   if (outcome === "pass") return validate(run, run.session, wiring);
-  return runFromExit(withAllValidatorsState(run, "skipped"), 0, wiring);
+  return runFromExit(withPartState(run, isValidator, "skipped"), 0, wiring);
 }
 
 /** The run's denied calls, with those of the current station's latest visit added under its name. */
@@ -718,14 +678,8 @@ function deniedAfter(run: RunSnapshot, added: readonly DeniedCall[]): RunSnapsho
 async function validate(run: RunSnapshot, session: SessionRef, wiring: Wiring): Promise<RunEnd> {
   if (wiring.live.stopped) return stoppedEnd(run);
   const { host, versionControls } = wiring;
-  const station = stationNamed(run.machine, run.current);
-  if (station.onValidatorFail === "yolo") {
-    const skipped = withAllValidatorsState(run, "skipped");
-    const judged = { reason: run.result?.reason ?? "", question: undefined, validators: [], answer: undefined };
-    return runFromExit({ ...skipped, session, result: { ...judged, outcome: "pass" } }, 0, wiring);
-  }
-  let current = run;
-  let runningPosition: number | undefined;
+  const { onValidatorFail } = stationNamed(run.machine, run.current);
+  let current = withPartState(run, isValidator, onValidatorFail === "yolo" ? "skipped" : "pending");
   let failures: readonly ValidatorFailure[];
   try {
     failures = await runValidators({
@@ -735,28 +689,33 @@ async function validate(run: RunSnapshot, session: SessionRef, wiring: Wiring): 
       versionControls,
       onProgress: async ({ position, state }) => {
         if (wiring.live.stopped) return;
-        runningPosition = state === "running" ? position : undefined;
-        current = withValidatorPartState(current, position, state);
+        current = withValidatorState(current, position, state);
         await record(current, host);
       },
     });
   } catch (error) {
-    const paused = runningPosition !== undefined ? withValidatorPartState(current, runningPosition, "paused") : current;
-    return pause(paused, { step: "validators", printed: messageOf(error) }, wiring);
+    return pause(current, { step: "validators", printed: messageOf(error) }, wiring);
   }
   if (wiring.live.stopped) return stoppedEnd(current);
   wiring.prior = undefined;
-  const reported = { ...current, session };
-  const judged = { reason: run.result?.reason ?? "", question: undefined, validators: failures, answer: undefined };
-  if (failures.length === 0) {
-    return runFromExit({ ...reported, result: { ...judged, outcome: "pass" } }, 0, wiring);
-  }
-  if (station.onValidatorFail === "halt") {
-    const question = validatorQuestion(run.current, failures);
-    const result: StationResult = { ...judged, outcome: "halt", question };
-    return runFromExit({ ...reported, result }, 0, wiring);
-  }
-  return runFromExit({ ...reported, result: { ...judged, outcome: "fail" } }, 0, wiring);
+  const outcome = outcomeAfter(failures, onValidatorFail);
+  const result: StationResult = {
+    outcome,
+    reason: run.result?.reason ?? "",
+    question: outcome === "halt" ? validatorQuestion(run.current, failures) : undefined,
+    validators: failures,
+    answer: undefined,
+  };
+  return runFromExit({ ...current, session, result }, 0, wiring);
+}
+
+/** What a station's validators make of its pass. */
+function outcomeAfter(
+  failures: readonly ValidatorFailure[],
+  onValidatorFail: StationDefinition["onValidatorFail"],
+): Outcome {
+  if (failures.length === 0) return "pass";
+  return onValidatorFail === "halt" ? "halt" : "fail";
 }
 
 /** Run the station's exit hooks from `startPosition`, then follow the final outcome. */
@@ -814,35 +773,31 @@ async function runHooks<R extends RunSnapshot>(
 ): Promise<HookedRun<R>> {
   const resumes = run.session !== undefined && run.entry?.message !== undefined;
   const occasion: HookOccasion = { station: run.current, moment, outcome, resumes };
-  const dueByPosition = new Map(dueHooks(run.machine, occasion).map((hook) => [hook.position, hook]));
-  const entries = stationNamed(run.machine, run.current).harnessHooks ?? [];
+  const due = dueHooks(run.machine, occasion);
   let current = run;
-  for (let position = 0; position < entries.length; position += 1) {
-    if (position < startPosition) continue;
-    const { name } = overrideOf(entries[position]!);
-    if (run.machine.harnessHooks?.[name]?.on !== moment) continue;
-    const hook = dueByPosition.get(position);
+  for (const listed of hooksAt(run.machine, run.current, moment)) {
+    if (listed.position < startPosition) continue;
+    const isListed = isHookAt(listed.position);
+    const hook = due.find(({ position }) => position === listed.position);
     if (hook === undefined) {
-      current = withHookPartState(current, moment, position, "skipped");
+      current = withPartState(current, isListed, "skipped");
       continue;
     }
     if (wiring.live.stopped) return { run: current, stoppedAt: stoppedEnd(current) };
-    current = withHookPartState(current, moment, position, "running");
+    current = withPartState(current, isListed, "running");
     await record(current, wiring.host);
     const printed = await runHook(hook, occasion, wiring.host);
     if (wiring.live.stopped) return { run: current, stoppedAt: stoppedEnd(current) };
     if (printed !== undefined && hook.onFail === "halt") {
-      const stoppedAt = await pause(current, { step: "hook", printed, hook: { name, moment, position } }, wiring);
+      const stoppedAt = await pause(current, { step: "hook", printed, hook: listed }, wiring);
       return { run: current, stoppedAt };
     }
     wiring.prior = undefined;
-    if (printed !== undefined) {
-      current = withIgnoredHookFailure(withHookPartState(current, moment, position, "fail"), { hook: name, printed });
-      await record(current, wiring.host);
-    } else {
-      current = withHookPartState(current, moment, position, "pass");
-      await record(current, wiring.host);
-    }
+    current =
+      printed === undefined
+        ? withPartState(current, isListed, "pass")
+        : withIgnoredHookFailure(withPartState(current, isListed, "fail"), { hook: listed.name, printed });
+    await record(current, wiring.host);
   }
   return { run: current, stoppedAt: undefined };
 }
@@ -963,97 +918,70 @@ function enteredSnapshot({ run, station, resume }: Visit, enteredAt: number): Ru
     entry: { rerun, message: resume?.message },
     result: undefined,
     hookFailures: withoutStationHookFailures(run.hookFailures, station),
-    parts: { ...run.parts, [station]: initialParts(run.machine, station) },
+    parts: partsOnEntry(run, station),
     stations: { ...run.stations, [station]: "running" },
     visits: { ...run.visits, [station]: (run.visits[station] ?? 0) + 1 },
     session: resume?.session,
   };
 }
 
-/** Every configured part of one station visit, in the order they run, all pending. */
-function initialParts(machine: StateMachine, stationName: string): StationPart[] {
-  const station = stationNamed(machine, stationName);
+/** The run's parts as it enters a station, with every configured part of that visit pending, in the order they run. */
+function partsOnEntry({ machine, parts }: RunSnapshot, station: string): RunSnapshot["parts"] {
   const hooks = (moment: HookMoment): StationPart[] =>
-    (station.harnessHooks ?? []).flatMap((entry, position): StationPart[] => {
-      const { name } = overrideOf(entry);
-      return machine.harnessHooks?.[name]?.on === moment
-        ? [{ kind: "hook", name, moment, position, state: "pending" }]
-        : [];
-    });
-  const validators: StationPart[] = (station.validators ?? []).map((name) => ({
-    kind: "validator",
-    name,
-    state: "pending",
-  }));
-  return [...hooks("enter"), { kind: "session", state: "pending" }, ...hooks("report"), ...validators, ...hooks("exit")];
-}
-
-function mapParts<R extends RunSnapshot>(run: R, update: (parts: readonly StationPart[]) => readonly StationPart[]): R {
-  const existing = run.parts?.[run.current];
-  if (existing === undefined) return run;
-  return { ...run, parts: { ...run.parts, [run.current]: update(existing) } };
-}
-
-function withResetParts<R extends RunSnapshot>(run: R): R {
-  return { ...run, parts: { ...run.parts, [run.current]: initialParts(run.machine, run.current) } };
-}
-
-function withHookPartState<R extends RunSnapshot>(
-  run: R,
-  moment: HookMoment,
-  position: number,
-  state: PartState,
-): R {
-  return mapParts(run, (parts) =>
-    parts.map((part) =>
-      part.kind === "hook" && part.moment === moment && part.position === position ? { ...part, state } : part,
-    ),
+    hooksAt(machine, station, moment).map((hook) => ({ kind: "hook", ...hook, state: "pending" }));
+  const validators = (stationNamed(machine, station).validators ?? []).map(
+    (name): StationPart => ({ kind: "validator", name, state: "pending" }),
   );
+  const session: StationPart = { kind: "session", state: "pending" };
+  return { ...parts, [station]: [...hooks("enter"), session, ...hooks("report"), ...validators, ...hooks("exit")] };
 }
 
-function withMomentHooksState<R extends RunSnapshot>(run: R, moment: HookMoment, state: PartState): R {
-  return mapParts(run, (parts) =>
-    parts.map((part) => (part.kind === "hook" && part.moment === moment ? { ...part, state } : part)),
-  );
-}
-
-function withSessionPartState<R extends RunSnapshot>(run: R, state: PartState): R {
-  return mapParts(run, (parts) => parts.map((part) => (part.kind === "session" ? { ...part, state } : part)));
-}
-
-function withValidatorPartState<R extends RunSnapshot>(run: R, index: number, state: PartState): R {
-  return mapParts(run, (parts) => {
-    let seen = 0;
-    return parts.map((part) => {
-      if (part.kind !== "validator") return part;
-      const match = seen === index;
-      seen += 1;
-      return match ? { ...part, state } : part;
-    });
+/** Every harness hook a station lists for one moment, whether or not it is due. */
+function hooksAt(machine: StateMachine, station: string, moment: HookMoment): BrokenHook[] {
+  return (stationNamed(machine, station).harnessHooks ?? []).flatMap((entry, position) => {
+    const { name } = overrideOf(entry);
+    return machine.harnessHooks?.[name]?.on === moment ? [{ name, moment, position }] : [];
   });
 }
 
-function withAllValidatorsState<R extends RunSnapshot>(run: R, state: PartState): R {
-  return mapParts(run, (parts) => parts.map((part) => (part.kind === "validator" ? { ...part, state } : part)));
+/** The parts of the current station's visit, or `undefined` for a run stored without them. */
+function currentParts(run: RunSnapshot): readonly StationPart[] | undefined {
+  return run.parts?.[run.current];
 }
 
-function withFirstUnfinishedValidatorPaused<R extends RunSnapshot>(run: R): R {
-  return mapParts(run, (parts) => {
-    let marked = false;
-    return parts.map((part) => {
-      if (!marked && part.kind === "validator" && (part.state === "running" || part.state === "pending")) {
-        marked = true;
-        return { ...part, state: "paused" };
-      }
-      return part;
-    });
-  });
+/** The run with this state on every part of the current station's visit that `matches`. */
+function withPartState<R extends RunSnapshot>(run: R, matches: (part: StationPart) => boolean, state: PartState): R {
+  const parts = currentParts(run);
+  if (parts === undefined) return run;
+  const updated = parts.map((part) => (matches(part) ? { ...part, state } : part));
+  return { ...run, parts: { ...run.parts, [run.current]: updated } };
 }
 
-function withStoppedActivePart<R extends RunSnapshot>(run: R): R {
-  return mapParts(run, (parts) =>
-    parts.map((part) => (part.state === "running" || part.state === "paused" ? { ...part, state: "stopped" } : part)),
-  );
+function withValidatorState(run: RunSnapshot, position: number, state: PartState): RunSnapshot {
+  const validator = currentParts(run)?.filter(isValidator)[position];
+  return withPartState(run, (part) => part === validator, state);
+}
+
+function isSession({ kind }: StationPart): boolean {
+  return kind === "session";
+}
+
+function isValidator({ kind }: StationPart): boolean {
+  return kind === "validator";
+}
+
+function isExitHook(part: StationPart): boolean {
+  return part.kind === "hook" && part.moment === "exit";
+}
+
+/** Matches the harness hook at this place in the station's `harnessHooks` list. */
+function isHookAt(position: number): (part: StationPart) => boolean {
+  return (part) => part.kind === "hook" && part.position === position;
+}
+
+/** Whether ending the run cuts a station or part in this state off. */
+function isCutOff({ state }: { readonly state: PartState | undefined }): boolean {
+  return state === "running" || state === "paused";
 }
 
 /** Whether a part still has to run. A part is paused in a running run only until its retry gets to it. */
@@ -1063,8 +991,7 @@ function isUnfinished({ state }: StationPart): boolean {
 
 /** Whether every part of the current station's visit has run. `false` for a run stored without parts. */
 function visitFinished(run: RunSnapshot): boolean {
-  const parts = run.parts?.[run.current];
-  return parts !== undefined && !parts.some(isUnfinished);
+  return currentParts(run)?.some(isUnfinished) === false;
 }
 
 /**
@@ -1074,22 +1001,19 @@ function visitFinished(run: RunSnapshot): boolean {
  */
 function withValidatorsSettled(run: RunSnapshot): RunSnapshot {
   if (run.result === undefined) return run;
-  const validators = (run.parts?.[run.current] ?? []).filter((part) => part.kind === "validator");
+  const validators = (currentParts(run) ?? []).filter(isValidator);
   const unfinished = validators.some(isUnfinished);
-  if (run.result.outcome !== "pass") return unfinished ? withAllValidatorsState(run, "skipped") : run;
+  if (run.result.outcome !== "pass") return unfinished ? withPartState(run, isValidator, "skipped") : run;
   const failed = validators.some(({ state }) => state === "fail");
-  return failed && !unfinished ? withAllValidatorsState(run, "pending") : run;
+  return failed && !unfinished ? withPartState(run, isValidator, "pending") : run;
 }
 
-function withPausedPart<R extends RunSnapshot>(run: R, breakage: Breakage): R {
+/** The run with the part that broke paused. Nothing is paused when every part has run. */
+function withPausedPart(run: RunSnapshot, { step, hook }: VisitStep): RunSnapshot {
   if (visitFinished(run)) return run;
-  if (breakage.step === "hook" && breakage.hook !== undefined) {
-    return withHookPartState(run, breakage.hook.moment, breakage.hook.position, "paused");
-  }
-  if (breakage.step === "start" || breakage.step === "resume" || breakage.step === "session") {
-    return withSessionPartState(run, "paused");
-  }
-  return run;
+  if (hook !== undefined) return withPartState(run, isHookAt(hook.position), "paused");
+  if (step === "validators") return withPartState(run, (part) => isValidator(part) && part.state === "running", "paused");
+  return withPartState(run, isSession, "paused");
 }
 
 function visitLimit(machine: StateMachine, name: string): number {

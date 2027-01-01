@@ -1,13 +1,13 @@
 import type { IgnoredHookFailure, RunSnapshot, StationPart, StationState } from "../engine/snapshot.ts";
 import { PART_LOOKS, PROBLEM_COLOUR, SESSION_LABEL, STATION_LOOKS } from "./look.ts";
+import type { StationLook } from "./look.ts";
 import type { Row, Section } from "./section.ts";
 
 /**
- * Say what the pane shows about a run: its state machine's name, how many
- * stations passed, and a row per station with its state. Indented rows under a
- * station show the parts of its visit, all of them while it is active and only
- * the failing ones after. Call it at every drawing. While a station runs, its
- * row changes every second.
+ * Say what the pane shows about a run: a row per station, with indented rows
+ * for the parts of its visit. An active station shows every part, any other
+ * only the failing ones. Call it at every drawing, since a running row changes
+ * every second.
  *
  * @param run The folder's latest run, or `undefined` when it has had none.
  * @param now The time now, in milliseconds since the epoch.
@@ -45,9 +45,8 @@ function childRows(run: RunSnapshot, station: string, now: number): Row[] {
 
 function partRow(part: StationPart, now: number): Row {
   const look = PART_LOOKS[part.state];
-  const symbol = look.symbols[wholeSeconds(now) % look.symbols.length];
   const label = part.kind === "session" ? SESSION_LABEL : part.name;
-  return { symbol, colour: look.colour, text: `  ${label}`, note: look.word };
+  return { symbol: symbolAt(look, now), colour: look.colour, text: `  ${label}`, note: look.word };
 }
 
 function hookFailureRow({ hook }: IgnoredHookFailure): Row {
@@ -56,9 +55,12 @@ function hookFailureRow({ hook }: IgnoredHookFailure): Row {
 
 function stationRow(name: string, state: StationState, enteredAt: number | undefined, now: number): Row {
   const look = STATION_LOOKS[state];
-  const symbol = look.symbols[wholeSeconds(now) % look.symbols.length];
   const note = state === "running" && enteredAt !== undefined ? `${look.word} ${formatElapsed(now - enteredAt)}` : look.word;
-  return { symbol, colour: look.colour, text: name, note };
+  return { symbol: symbolAt(look, now), colour: look.colour, text: name, note };
+}
+
+function symbolAt({ symbols }: StationLook, now: number): string | undefined {
+  return symbols[wholeSeconds(now) % symbols.length];
 }
 
 /** A time as a station's timer shows it, such as `1m 05s` or `1h 02m`. A negative one counts as zero. */
