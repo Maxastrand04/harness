@@ -1,5 +1,5 @@
-import type { IgnoredHookFailure, RunSnapshot, StationState } from "../engine/snapshot.ts";
-import { PROBLEM_COLOUR, STATION_LOOKS } from "./look.ts";
+import type { IgnoredHookFailure, RunSnapshot, StationPart, StationState } from "../engine/snapshot.ts";
+import { PART_LOOKS, PROBLEM_COLOUR, SESSION_LABEL, STATION_LOOKS } from "./look.ts";
 import type { Row, Section } from "./section.ts";
 
 /**
@@ -30,9 +30,24 @@ export function runSection(run: RunSnapshot | undefined, now: number): Section {
     note: `${done} of ${names.length} done`,
     rows: names.flatMap((name) => [
       stationRow(name, run.stations[name] ?? "pending", run.enteredAt, now),
-      ...(run.hookFailures?.[name] ?? []).map(hookFailureRow),
+      ...childRows(run, name, now),
     ]),
   };
+}
+
+function childRows(run: RunSnapshot, station: string, now: number): Row[] {
+  const parts = run.parts?.[station];
+  if (parts === undefined) return (run.hookFailures?.[station] ?? []).map(hookFailureRow);
+  const expanded = run.current === station && (run.status !== "ended" || run.outcome === "stopped");
+  const visible = expanded ? parts : parts.filter((part) => part.state === "fail");
+  return visible.map((part) => partRow(part, now));
+}
+
+function partRow(part: StationPart, now: number): Row {
+  const look = PART_LOOKS[part.state];
+  const symbol = look.symbols[wholeSeconds(now) % look.symbols.length];
+  const label = part.kind === "session" ? SESSION_LABEL : part.name;
+  return { symbol, colour: look.colour, text: `  ${label}`, note: look.word };
 }
 
 function hookFailureRow({ hook }: IgnoredHookFailure): Row {
