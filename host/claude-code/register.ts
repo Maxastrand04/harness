@@ -66,8 +66,7 @@ export const register: Register = (on) => {
   on("command.run", { command: RUN_COMMAND.name }, async ($, e) => {
     if (runs === undefined) return { text: NOT_STARTED };
     try {
-      const id = await startInPane($, runs, parseRunCommand(e.args ?? ""), control);
-      return { text: `Started run ${id}` };
+      return { text: await startInPane($, runs, parseRunCommand(e.args ?? ""), control) };
     } catch (error) {
       return { text: messageOf(error) };
     }
@@ -80,8 +79,7 @@ export const register: Register = (on) => {
         branch?: string;
         inputs?: Readonly<Record<string, string>>;
       };
-      const id = await startInPane($, started, { machine, branch, inputs }, control);
-      return `Started run ${id}`;
+      return startInPane($, started, { machine, branch, inputs }, control);
     }),
   );
 
@@ -135,7 +133,7 @@ async function isStationSession($: EngineInterface): Promise<boolean> {
   return (await $.env.get("HARNESS_CHILD")) === "1";
 }
 
-/** Start a run, clear pane state and open the pane on it. A refused start opens nothing. */
+/** Start a run, open a cleared pane on it and say which run started. A refused start opens nothing. */
 async function startInPane(
   $: EngineInterface,
   runs: Runs,
@@ -148,7 +146,7 @@ async function startInPane(
   const id = await runs.start(request);
   control.reset();
   await openPane($);
-  return id;
+  return `Started run ${id}`;
 }
 
 /** What a tool call gives the main agent: the work's reply, or why it was refused. */
