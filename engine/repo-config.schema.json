@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/Maxastrand04/harness/engine/repo-config.schema.json",
   "title": "Harness repo config",
-  "description": "A repo's `.harness/config.json`: validators specific to this repo, which win over a state machine's on a name clash (ADR-0010).",
+  "description": "A repo's `.harness/config.json`: validators specific to this repo, which win over a state machine's on a name clash (ADR-0010), and whether its runs work in worktrees (ADR-0039).",
   "type": "object",
   "additionalProperties": false,
   "properties": {
@@ -10,6 +10,11 @@
     "validators": {
       "type": "object",
       "additionalProperties": { "$ref": "config.schema.json#/$defs/validator" }
+    },
+    "worktrees": {
+      "type": "boolean",
+      "default": false,
+      "description": "Whether every run in this project works in a git worktree of its own, on the branch its start names (ADR-0039)."
     }
   }
 }

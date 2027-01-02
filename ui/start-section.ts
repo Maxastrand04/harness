@@ -26,9 +26,11 @@ export interface MachineChoice {
 
 /** One field of the start form. */
 export interface FormField {
-  /** The input's name. */
+  /** What the field is for. A state machine may declare an input named `branch`, so the name alone can't tell. */
+  readonly kind: "branch" | "input";
+  /** The input's name, or `branch` for the branch. */
   readonly name: string;
-  /** What the field is called, marking a required input. */
+  /** What the field is called, marking one that has to be filled in. */
   readonly label: string;
 }
 
@@ -71,13 +73,16 @@ export function machineChoices(machines: readonly MachineSummary[]): readonly Ma
 }
 
 /**
- * Say which fields the start form shows for a state machine.
+ * Say which fields the start form shows for a state machine. Call it at every
+ * drawing of the form.
  *
  * @param machine The state machine the user picked.
- * @returns One field per declared input, in declaration order.
+ * @param worktrees Whether the project's runs work in worktrees, so that a start has to name a branch.
+ * @returns The branch's field first when worktrees are on, then one field per declared input, in declaration order.
  */
-export function formFields(machine: MachineSummary): readonly FormField[] {
+export function formFields(machine: MachineSummary, worktrees: boolean): readonly FormField[] {
   return Object.entries(machine.inputs).map(([name, { required }]) => ({
+    kind: "input",
     name,
     label: required ? `${name} (required)` : name,
   }));

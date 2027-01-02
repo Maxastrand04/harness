@@ -61,6 +61,7 @@ export class LiveRun {
       readTextFile: (path) => host.readTextFile(path),
       environmentVariable: (name) => host.environmentVariable(name),
       homeFolder: () => host.homeFolder(),
+      folderExists: (path) => host.folderExists(path),
       startProcess: (command, args, environment) =>
         this.stopRequested
           ? refusedProcess()

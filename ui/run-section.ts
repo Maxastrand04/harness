@@ -1,14 +1,12 @@
-import type { IgnoredHookFailure, Ownership, PartState, RunSnapshot, StationPart } from "../engine/snapshot.ts";
-import { INTERRUPTED_LOOK, PART_LOOKS, PROBLEM_COLOUR, SESSION_LABEL } from "./look.ts";
+import type { Ownership, PartState, RunSnapshot, StationPart } from "../engine/snapshot.ts";
+import { INTERRUPTED_LOOK, PART_LOOKS, SESSION_LABEL } from "./look.ts";
 import type { StationLook } from "./look.ts";
 import type { Row, Section } from "./section.ts";
 
 /**
- * Say what the pane shows about a run: a row per station, with indented rows
- * for the parts of its visit. An active station shows every part, any other
- * only the failing ones. Call it at every drawing, since a running row changes
- * every second. A run another session owns shows only that, and one whose owner
- * is gone shows its cut-off station as interrupted.
+ * Say what the pane shows about a run: its worktree's name on top when it has
+ * one, then a row per station with indented rows for the parts of its visit. Call
+ * it at every drawing, since a running row changes every second.
  *
  * @param run The folder's latest run, or `undefined` when it has had none.
  * @param now The time now, in milliseconds since the epoch.
@@ -30,6 +28,7 @@ export function runSection(
   const moment: Moment = { now, ownerGone: ownership === "gone" };
 
   return {
+    above: undefined,
     title: run.machine.name,
     note: `${done} of ${names.length} done`,
     rows: names.flatMap((name) => [stationRow(run, name, moment), ...childRows(run, name, moment)]),
@@ -46,12 +45,11 @@ interface Moment {
 
 /** A section with one line of text and no run. */
 function messageSection(text: string): Section {
-  return { title: "Harness", note: undefined, rows: [{ symbol: undefined, colour: undefined, text, note: undefined }] };
+  return { above: undefined, title: "Harness", note: undefined, rows: [{ symbol: undefined, colour: undefined, text, note: undefined }] };
 }
 
 function childRows(run: RunSnapshot, station: string, moment: Moment): Row[] {
-  const parts = run.parts?.[station];
-  if (parts === undefined) return (run.hookFailures?.[station] ?? []).map(hookFailureRow);
+  const parts = run.parts[station] ?? [];
   const expanded = run.current === station && (run.status !== "ended" || run.outcome === "stopped");
   const visible = expanded ? parts : parts.filter((part) => part.state === "fail");
   return visible.map((part) => partRow(part, moment));
@@ -61,10 +59,6 @@ function partRow(part: StationPart, moment: Moment): Row {
   const label = part.kind === "session" ? SESSION_LABEL : part.name;
   const look = lookOf(part.state, moment);
   return { symbol: symbolAt(look, moment.now), colour: look.colour, text: `  ${label}`, note: look.word };
-}
-
-function hookFailureRow({ hook }: IgnoredHookFailure): Row {
-  return { symbol: "✗", colour: PROBLEM_COLOUR, text: `  ${hook}`, note: "hook failed" };
 }
 
 function stationRow({ stations, enteredAt }: RunSnapshot, name: string, moment: Moment): Row {

@@ -40,6 +40,10 @@ class FakeHost implements Host {
     return this.env.get(name);
   }
 
+  async folderExists(): Promise<boolean> {
+    return true;
+  }
+
   async homeFolder(): Promise<string> {
     return HOME;
   }

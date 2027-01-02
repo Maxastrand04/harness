@@ -14,6 +14,7 @@ const ENTERED = 1_000_000;
 const GREEN = "#22c55e";
 const PROJECT = "/work/shop";
 const CONFIG = "/home/user/.config/harness/config.json";
+const REPO_CONFIG = `${PROJECT}/.harness/config.json`;
 /** A tool only the tests call, whose round trip lets the mod's background work move on. */
 const PING = "mcp__test__ping";
 
@@ -36,6 +37,8 @@ interface World {
   refusesPanes: boolean;
   /** The text of the global config file, or `undefined` when there is no such file. */
   config: string | undefined;
+  /** The text of the project's repo config, or `undefined` when there is no such file. */
+  repoConfig: string | undefined;
   /** How many times the mod read the global config file. */
   configReads: number;
 }
@@ -101,6 +104,12 @@ function runWith(stations: Record<string, StationState>, changes: Partial<RunSna
     problem: undefined,
     outcome: undefined,
     session: undefined,
+    folder: { path: "/work/shop", worktree: undefined },
+    owner: { processId: THIS_PROCESS, startedAt: THIS_START },
+    entry: { rerun: false, message: undefined },
+    result: undefined,
+    hookFailures: {},
+    parts: {},
     denied: {},
     ...changes,
   };
@@ -117,6 +126,7 @@ function world(on: On, env: Record<string, string> = { HOME: "/home/user" }): Wo
     scripts: [],
     refusesPanes: false,
     config: CONFIGURED,
+    repoConfig: undefined,
     configReads: 0,
   };
   mock.env(on, env);
@@ -136,18 +146,20 @@ function world(on: On, env: Record<string, string> = { HOME: "/home/user" }): Wo
   });
 
   on("fs.read", (_, e) => {
+    if (e.path === REPO_CONFIG && it.repoConfig !== undefined) return { value: it.repoConfig };
     if (e.path === CONFIG && it.config !== undefined) {
       it.configReads += 1;
       return { value: it.config };
     }
     return { deny: "ENOENT" };
   });
-  on("fs.exists", (_, e) => ({ value: e.path === CONFIG && it.config !== undefined }));
-  on("fs.stat", (_, e) =>
-    e.path === CONFIG && it.config !== undefined
-      ? { value: { kind: "file", size: it.config.length, mtimeMs: 0, isLink: false, version: 1 } }
-      : { deny: "ENOENT" },
-  );
+  on("fs.exists", (_, e) => ({ value: e.path === PROJECT || (e.path === CONFIG && it.config !== undefined) }));
+  on("fs.stat", (_, e) => {
+    const known = { mtimeMs: 0, isLink: false, version: 1 };
+    if (e.path === PROJECT) return { value: { kind: "dir", size: 0, ...known } };
+    if (e.path === CONFIG && it.config !== undefined) return { value: { kind: "file", size: it.config.length, ...known } };
+    return { deny: "ENOENT" };
+  });
 
   on("store.get", (_, e) => {
     const { value, version } = it.store.get(e.key) ?? { value: undefined, version: 0 };
@@ -627,6 +639,23 @@ describe("starting a run from the pane", () => {
     await press($, pane, "machine:ticketed");
     expect(await pane.find({ key: "input:note" })).toBeDefined();
   });
+
+  for (const [when, repoConfig] of [
+    ["there is no repo config", undefined],
+    ["the repo config turns worktrees off", '{ "worktrees": false }'],
+    ["the repo config can't be read", "{"],
+  ] as const) {
+    test(`shows its inputs and no branch field when ${when}`, async ($, on) => {
+      /** Only a project with worktrees on asks for a branch. */
+      const { it, pane } = await listed($, on);
+      it.repoConfig = repoConfig;
+      await press($, pane, "machine:ticketed");
+      expect([await pane.find({ key: "input:ticket" }), await pane.find({ key: "branch" })]).toEqual([
+        expect.anything(),
+        undefined,
+      ]);
+    });
+  }
 
   test("marks a required input", async ($, on) => {
     const { pane } = await listed($, on);
@@ -1226,6 +1255,7 @@ describe("the focused control on a new screen", () => {
     const unfinished = run === undefined || run.status === "ended" ? undefined : { run, ownership: "this-session" };
     control.runs = {
       machines: async () => listed,
+      worktrees: async () => ({ ok: true, worktrees: false }),
       folderRun: async () => unfinished,
     } as unknown as PaneControl["runs"];
     const element = () => null;

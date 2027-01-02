@@ -106,8 +106,11 @@ function world(on: On, config: Json | string = globalConfig()): World {
     const text = it.files.get(e.path);
     return text === undefined ? { deny: "ENOENT" } : { value: text };
   });
-  on("fs.exists", (_, e) => ({ value: it.files.has(e.path) }));
+  on("fs.exists", (_, e) => ({ value: it.files.has(e.path) || e.path === PROJECT || e.path === OTHER_PROJECT }));
   on("fs.stat", (_, e) => {
+    if (e.path === PROJECT || e.path === OTHER_PROJECT) {
+      return { value: { kind: "dir", size: 0, mtimeMs: 0, isLink: false, version: 1 } };
+    }
     const text = it.files.get(e.path);
     if (text === undefined) return { deny: "ENOENT" };
     return { value: { kind: "file", size: text.length, mtimeMs: 0, isLink: false, version: 1 } };
@@ -1538,6 +1541,11 @@ function othersRun(status: "running" | "halted" | "paused", changes: Partial<Run
         : undefined,
     outcome: undefined,
     session: { id: "s1", runner: "claude", model: "opus" },
+    folder: { path: "/work/shop", worktree: undefined },
+    entry: { rerun: false, message: undefined },
+    result: undefined,
+    hookFailures: {},
+    parts: {},
     denied: {},
     ...changes,
   };

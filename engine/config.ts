@@ -210,6 +210,24 @@ export async function readKeybindings(host: Host): Promise<KeybindingsResult> {
   return { ok: true, keybindings: { ...config?.keybindings } };
 }
 
+/** The reader's answer: whether the project's runs work in worktrees, or the problems that keep its repo config from being read. */
+export type WorktreesResult =
+  | { readonly ok: true; readonly worktrees: boolean }
+  | { readonly ok: false; readonly problems: readonly ConfigProblem[] };
+
+/**
+ * Read from a project's repo config whether its runs work in worktrees
+ * (ADR-0039). Call it before a start, to know whether it has to name a branch,
+ * and when drawing the start form.
+ *
+ * @param host The host the repo config is read through.
+ * @param projectFolder The absolute path of the project folder, never of a run's worktree.
+ * @returns Whether worktrees are on, or the problems found reading the file.
+ */
+export async function readWorktrees(host: Host, projectFolder: string): Promise<WorktreesResult> {
+  throw new Error("Not implemented");
+}
+
 // ---------------------------------------------------------------------------
 // Building what the loader returns
 // ---------------------------------------------------------------------------

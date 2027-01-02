@@ -1,12 +1,13 @@
 import type { EngineInterface, Register } from "claude-code";
 import { messageOf } from "../../engine/message.ts";
+import { parseRunCommand } from "../run-command.ts";
+import { Runs } from "../runs.ts";
+import type { RunRequest } from "../runs.ts";
 import { claudeCodeHost, restoreRun } from "./host.ts";
 import { loadKeybindings } from "./keybindings.ts";
 import { handleFocus, handleKey } from "./keys.ts";
 import { tellMainAgent } from "./message.ts";
 import { PANE_ID, PaneControl, drawPane, keepTimerTicking, openPane } from "./pane.tsx";
-import { parseRunCommand } from "./run-command.ts";
-import { Runs } from "./runs.ts";
 import { ANSWER_TOOL, END_TOOL, PANE_COMMAND, RETRY_TOOL, RUN_COMMAND, START_TOOL, TAKE_OVER_TOOL } from "./tools.ts";
 
 const NOT_STARTED = "Harness session has not started";
@@ -65,8 +66,7 @@ export const register: Register = (on) => {
   on("command.run", { command: RUN_COMMAND.name }, async ($, e) => {
     if (runs === undefined) return { text: NOT_STARTED };
     try {
-      const { machine, inputs } = parseRunCommand(e.args ?? "");
-      const id = await startInPane($, runs, machine, inputs, control);
+      const id = await startInPane($, runs, parseRunCommand(e.args ?? ""), control);
       return { text: `Started run ${id}` };
     } catch (error) {
       return { text: messageOf(error) };
@@ -76,7 +76,7 @@ export const register: Register = (on) => {
   on("tool.call", { tool: "mcp__harness__start" }, ($, e) =>
     toolResult(runs, async (started) => {
       const { machine, inputs = {} } = e as unknown as { machine: string; inputs?: Readonly<Record<string, string>> };
-      const id = await startInPane($, started, machine, inputs, control);
+      const id = await startInPane($, started, { machine, branch: undefined, inputs }, control);
       return { id };
     }),
   );
@@ -136,14 +136,13 @@ async function isStationSession($: EngineInterface): Promise<boolean> {
 async function startInPane(
   $: EngineInterface,
   runs: Runs,
-  machine: string,
-  inputs: Readonly<Record<string, string>>,
+  request: RunRequest,
   control: PaneControl,
 ): Promise<string> {
   if (await isStationSession($)) {
     throw new Error("A station's own agent session cannot start a run.");
   }
-  const id = await runs.start(machine, inputs);
+  const id = await runs.start(request);
   control.reset();
   await openPane($);
   return id;

@@ -7,7 +7,7 @@ import { runSection } from "../../ui/run-section.ts";
 import type { Row } from "../../ui/section.ts";
 import { PANE_LABELS, formFields, haltView, machineChoices, problemView } from "../../ui/start-section.ts";
 import type { Action, ResolvedKeybindings } from "../keybindings.ts";
-import type { Runs } from "./runs.ts";
+import type { Runs } from "../runs.ts";
 import { currentRun } from "./state.ts";
 
 /** The pane's id, which Claude Code opens it under and asks for its drawing by. */
@@ -344,7 +344,7 @@ function pickedMachine(listed: ListResult | undefined, screen: Screen): MachineS
 
 /** The key of a start form's first control. */
 function firstOfForm(machine: MachineSummary): string {
-  const [field] = formFields(machine);
+  const [field] = formFields(machine, false);
   return field === undefined ? "start" : `input:${field.name}`;
 }
 
@@ -418,8 +418,8 @@ function MachineList({
 function StartForm({ machine, ...part }: PartProps & { machine: MachineSummary }): RenderElement {
   const { elements, control, redraw } = part;
   const { Box, Text, Button, Input } = elements;
-  const fields = formFields(machine);
-  const start = (): Promise<void> => attempt(part, () => control.runs?.start(machine.name, filled(control.values)));
+  const fields = formFields(machine, false);
+  const start = (): Promise<void> => attempt(part, () => control.runs?.start({ machine: machine.name, branch: undefined, inputs: filled(control.values) }));
   return (
     <Box flexDirection="column">
       <Text bold>{machine.name}</Text>

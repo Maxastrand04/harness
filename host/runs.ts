@@ -1,18 +1,28 @@
-import { listMachines, loadConfig } from "../../engine/config.ts";
-import type { ListResult, LoadedConfig } from "../../engine/config.ts";
-import { messageOf } from "../../engine/message.ts";
-import { Engine } from "../../engine/run.ts";
-import type { FolderRun } from "../../engine/run.ts";
-import type { RunSnapshot } from "../../engine/snapshot.ts";
-import type { RunnerTable } from "../../runner/runner.ts";
-import { runnerTable } from "../../runner/table.ts";
-import { VERSION_CONTROLS } from "../../vc/table.ts";
-import { ConfigProblemsError } from "../errors/config-problems.ts";
-import type { Host } from "../host.ts";
+import { listMachines, loadConfig } from "../engine/config.ts";
+import type { ListResult, LoadedConfig, WorktreesResult } from "../engine/config.ts";
+import { messageOf } from "../engine/message.ts";
+import { Engine } from "../engine/run.ts";
+import type { FolderRun } from "../engine/run.ts";
+import type { RunSnapshot } from "../engine/snapshot.ts";
+import type { RunnerTable } from "../runner/runner.ts";
+import { runnerTable } from "../runner/table.ts";
+import { VERSION_CONTROLS } from "../vc/table.ts";
+import { ConfigProblemsError } from "./errors/config-problems.ts";
+import type { Host } from "./host.ts";
+
+/** What the user or the main agent asks for when starting a run, from the run command, the start form or the start tool. */
+export interface RunRequest {
+  /** The state machine's name in the config. */
+  readonly machine: string;
+  /** The branch the run works on, or `undefined` when none was named. */
+  readonly branch: string | undefined;
+  /** The run's inputs, keyed by input name. */
+  readonly inputs: Readonly<Record<string, string>>;
+}
 
 /**
- * The one way into the engine for everything in the mod that starts, answers,
- * retries, recovers, takes over or ends a run, such as the slash command, the agent tools
+ * The one way into the engine for everything in a host that starts, answers,
+ * retries, recovers, takes over or ends a run, such as a command, the agent tools
  * and the pane. Holds the session's one engine (ADR-0024).
  */
 export class Runs {
@@ -36,13 +46,20 @@ export class Runs {
   }
 
   /**
-   * Start a run in the project folder. Loads the config, then leaves the run's
-   * stations working in the background. If the run later breaks because its
-   * snapshot can't be saved, the main agent gets a message saying so.
+   * Start a run, in a worktree on the named branch when the project's repo
+   * config turns worktrees on, and in the project folder when it does not
+   * (ADR-0039). Leaves the run's stations working in the background. If the run
+   * later breaks because its snapshot can't be saved, the main agent gets a
+   * message saying so.
    *
-   * @param machine The state machine's name in the config.
-   * @param inputs The run's inputs, keyed by name.
+   * @param request The state machine, the branch and the inputs.
    * @returns The new run's id, while its first station works.
+   * @throws {WorktreesOffError} A branch is named while worktrees are off.
+   * @throws {MissingBranchError} No branch is named while worktrees are on.
+   * @throws {NoRepoError} Worktrees are on and the project folder is in no git repo.
+   * @throws {UnknownBranchError} The branch exists neither locally nor on the remote.
+   * @throws {BranchInUseError} The branch is checked out in a folder the harness did not make.
+   * @throws {WorktreeFailedError} The worktree could not be made.
    * @throws {ConfigProblemsError} The config has problems, or defines no state machine with this name.
    * @throws {RunInProgressError} This session owns a run in the project folder that has not ended.
    * @throws {RunOwnedElsewhereError} Another session owns a run in the project folder that has not ended.
@@ -51,11 +68,12 @@ export class Runs {
    * @throws {MissingInputError} A required input has no value.
    * @throws {UnknownInputError} The state machine does not declare one of the inputs.
    */
-  async start(machine: string, inputs: Readonly<Record<string, string>>): Promise<string> {
+  async start({ machine, inputs }: RunRequest): Promise<string> {
     const config = await this.configFor(machine);
     const active = await this.engine.start({
       machine: config.machine,
       inputs,
+      folder: { path: this.projectFolder, worktree: undefined },
       runners: runnerTable(config.runners),
     });
     this.watch(active.finished);
@@ -73,6 +91,7 @@ export class Runs {
    * @throws {RunOwnedElsewhereError} Another session owns the run.
    * @throws {OwnerGoneError} The run's owner is gone, and it has to be taken over first.
    * @throws {UnidentifiedSessionError} The process this session runs in could not be identified.
+   * @throws {RunFolderMissingError} The folder the run works in no longer exists.
    * @throws {ConfigProblemsError} The config has problems, or no longer defines the run's state machine.
    */
   async answer(id: string, answer: string): Promise<void> {
@@ -95,6 +114,7 @@ export class Runs {
    * @throws {RunOwnedElsewhereError} Another session owns the run.
    * @throws {OwnerGoneError} The run's owner is gone, and it has to be taken over first.
    * @throws {UnidentifiedSessionError} The process this session runs in could not be identified.
+   * @throws {RunFolderMissingError} The folder the run works in no longer exists.
    * @throws {ConfigProblemsError} The config has problems, or no longer defines the run's state machine.
    */
   async retry(id: string, startOver: boolean): Promise<void> {
@@ -170,6 +190,16 @@ export class Runs {
    */
   async machines(): Promise<ListResult> {
     return listMachines(this.host);
+  }
+
+  /**
+   * Find out whether the project's runs work in worktrees, for a form that
+   * starts a run and has to ask for a branch when they do.
+   *
+   * @returns Whether worktrees are on, or the problems that keep the repo config from being read.
+   */
+  async worktrees(): Promise<WorktreesResult> {
+    throw new Error("Not implemented");
   }
 
   /** Build the runner table from the config as it is now, or throw the config's problems. */

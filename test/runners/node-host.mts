@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
+import { stat } from "node:fs/promises";
 
 import type { Host, HostProcess, ProcessEnvironment } from "../../host/host.ts";
 import { COULD_NOT_START, NO_SUCH_COMMAND, STOPPED } from "../../host/process.ts";
@@ -31,9 +32,9 @@ export class NodeHost implements Host {
   }
 
   /** Start a process. Its output comes once it has ended, stdout before stderr. */
-  startProcess(command: string, args: readonly string[], environment: ProcessEnvironment = {}): HostProcess {
+  startProcess(command: string, args: readonly string[], environment: ProcessEnvironment = {}, folder = this.#project): HostProcess {
     const child = spawn(command, [...args], {
-      cwd: this.#project,
+      cwd: folder,
       env: { ...this.#environment, HOME: this.#home, ...environment },
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -49,7 +50,7 @@ export class NodeHost implements Host {
       child.on("close", (code) => resolve(code ?? STOPPED));
     }).finally(() => this.#running.delete(child));
     const lines = exited.then(() => {
-      this.printed = [stdout, stderr].flatMap((text) => text.split("\n")).filter((line) => line !== "");
+      this.printed = [stdout, stderr].flatMap((text) => (text === "" ? [] : text.replace(/\n$/, "").split("\n")));
       return this.printed;
     });
     return {
@@ -64,6 +65,10 @@ export class NodeHost implements Host {
   /** Stop every process still running, so one that hangs can't outlive its test. */
   stopAll(): void {
     for (const child of this.#running) child.kill("SIGKILL");
+  }
+
+  async folderExists(path: string): Promise<boolean> {
+    return (await stat(path).catch(() => undefined))?.isDirectory() ?? false;
   }
 
   async homeFolder(): Promise<string> {

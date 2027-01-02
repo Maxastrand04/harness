@@ -80,6 +80,10 @@ export function claudeCodeHost($: EngineInterface, projectFolder: string): Host 
       return home;
     },
 
+    async folderExists() {
+      throw new Error("Not implemented");
+    },
+
     startProcess: (command, args, environment) => startProcess($, projectFolder, command, args, environment),
 
     async wait(milliseconds) {

@@ -1,4 +1,5 @@
-import { RunCommandError } from "../errors/run-command.ts";
+import { RunCommandError } from "./errors/run-command.ts";
+import type { RunRequest } from "./runs.ts";
 
 /** A word as typed, up to the next space outside quotes. An unclosed quote matches nothing. */
 const WORD = /^(?:"[^"]*"|'[^']*'|[^\s"'])+(?=\s|$)/;
@@ -6,24 +7,17 @@ const WORD = /^(?:"[^"]*"|'[^']*'|[^\s"'])+(?=\s|$)/;
 const PAIR = /^((?:"[^"]*"|'[^']*'|[^"'=])*)=(.*)$/s;
 const QUOTED = /"([^"]*)"|'([^']*)'/g;
 
-/** What the user typed after `/run`, taken apart. */
-export interface RunCommand {
-  /** The state machine's name. Empty when the user typed nothing. */
-  readonly machine: string;
-  /** The inputs' values, keyed by input name. */
-  readonly inputs: Readonly<Record<string, string>>;
-}
-
 /**
  * Take apart what the user typed after `/run`, which is a state machine's name
- * and then `input=value` pairs. Single or double quotes hold a value with
- * spaces together. Call it before starting the run.
+ * and then `input=value` pairs, with `--branch <name>` before, between or after
+ * the pairs. Single or double quotes hold a value with spaces together. Call it
+ * before starting the run.
  *
  * @param typed Everything after the command's name, as typed.
- * @returns The state machine's name and the inputs.
- * @throws {RunCommandError} A word after the name is no `input=value` pair, an input is given twice, or a quote is never closed.
+ * @returns The run to start. Its state machine's name is empty when the user typed nothing.
+ * @throws {RunCommandError} A word after the name is no `input=value` pair, an input or the branch is given twice, `--branch` has no name after it, or a quote is never closed.
  */
-export function parseRunCommand(typed: string): RunCommand {
+export function parseRunCommand(typed: string): RunRequest {
   const [machine = "", ...pairs] = wordsIn(typed);
   const inputs: Record<string, string> = {};
   for (const pair of pairs) {
@@ -32,7 +26,7 @@ export function parseRunCommand(typed: string): RunCommand {
     if (Object.hasOwn(inputs, name)) throw new RunCommandError(name, "Duplicate input");
     inputs[name] = value;
   }
-  return { machine: withoutQuotes(machine), inputs };
+  return { machine: withoutQuotes(machine), branch: undefined, inputs };
 }
 
 /** The words as typed, with their quotes. */

@@ -40,6 +40,8 @@ export interface GlobalConfig {
 /** The shape of a repo config that `checkRepo` finds nothing wrong with. */
 export interface RepoConfig {
   readonly validators?: Readonly<Record<string, ValidatorDefinition>>;
+  /** Whether every run in the project works in a worktree of its own (ADR-0039). Off when missing. */
+  readonly worktrees?: boolean;
 }
 
 /** One thing wrong with a value, and the JSON Pointer to it. */

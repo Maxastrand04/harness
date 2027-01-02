@@ -4,7 +4,7 @@ import { setImmediate as turn } from "node:timers/promises";
 
 import type { Host, HostProcess, OwnerPresence, ProcessEnvironment } from "../host/host.ts";
 import type { AgentHook, HarnessHook, HarnessHookEntry, HookMoment, Outcome, StateMachine, StationDefinition, ValidatorDefinition } from "../engine/machine.ts";
-import type { PartState, RunOwner, RunProblem, RunSnapshot, RunStatus, StationPart } from "../engine/snapshot.ts";
+import type { PartState, RunFolder, RunOwner, RunProblem, RunSnapshot, RunStatus, StationPart } from "../engine/snapshot.ts";
 import type {
   DeniedCall,
   ResumeRequest,
@@ -46,6 +46,8 @@ import type { VersionControlTable } from "../vc/vc.ts";
 
 /** What every failing command prints, which no prompt may hold. */
 const PRINTED = "AssertionError: 41 is not 42";
+/** Where a run works with worktrees off. */
+const PROJECT_FOLDER: RunFolder = { path: "/work/shop", worktree: undefined };
 /** What a host that cannot save says. */
 const SAVE_ERROR = "disk full";
 
@@ -185,6 +187,10 @@ class FakeHost implements Host {
 
   async environmentVariable(): Promise<string | undefined> {
     return undefined;
+  }
+
+  async folderExists(): Promise<boolean> {
+    return true;
   }
 
   async homeFolder(): Promise<string> {
@@ -394,7 +400,7 @@ function start(
   runners: RunnerTable,
   inputs: Record<string, string> = {},
 ): Promise<ActiveRun> {
-  return engine.start({ machine: m, inputs, runners });
+  return engine.start({ machine: m, inputs, folder: PROJECT_FOLDER, runners });
 }
 
 /** Start a run and wait until it ends or halts. */
@@ -2502,6 +2508,7 @@ describe("recording when a station started", () => {
     const { runners } = fakeRunners({ fake: [pass(), pass()] });
     const engine = new Engine(host, hub());
     const { id, finished } = await engine.start({
+      folder: PROJECT_FOLDER,
       machine: machine(TWO_STATIONS),
       inputs: {},
       runners,
@@ -3621,7 +3628,7 @@ describe("a hook that fails on ignore", () => {
     env.host.exits.set(HOOK_TESTS, [1, 0]);
     const build: StationSpec = { validators: ["tests"], harnessHooks: ["prepare"] };
     await env.start(hookMachine({ prepare: enterHook("prepare", { onFail: "ignore" }) }, { build }));
-    const shown = (run: RunSnapshot): boolean => (run.hookFailures?.["build"] ?? []).length > 0;
+    const shown = (run: RunSnapshot): boolean => (run.hookFailures["build"] ?? []).length > 0;
     assert.deepEqual([env.host.saves.some(shown), shown(env.latest())], [true, false]);
   });
 
@@ -3635,9 +3642,9 @@ describe("a hook that fails on ignore", () => {
       broken: reportHook("broken"),
     };
     await env.start(hookMachine(hooks, { build: { harnessHooks: ["warn", "broken"] } }));
-    assert.equal(env.latest().hookFailures?.["build"]?.length, 1);
+    assert.equal(env.latest().hookFailures["build"]?.length, 1);
     await env.retry(true);
-    assert.equal(env.latest().hookFailures, undefined);
+    assert.deepEqual(env.latest().hookFailures, {});
   });
 
   test("keeps the station running while report and exit hooks are still going", async () => {
@@ -3650,7 +3657,7 @@ describe("a hook that fails on ignore", () => {
       warnExit: exitHook("warnExit", { onFail: "ignore" }),
     };
     await env.start(hookMachine(hooks, { build: { harnessHooks: ["warnReport", "warnExit"] } }));
-    const midRunSaves = env.host.saves.filter((run) => run.status === "running" && run.hookFailures?.["build"] !== undefined);
+    const midRunSaves = env.host.saves.filter((run) => run.status === "running" && run.hookFailures["build"] !== undefined);
     assert.deepEqual([...new Set(midRunSaves.map((run) => run.stations["build"]))], ["running"]);
     assert.equal(env.latest().stations["build"], "pass");
   });
@@ -4276,7 +4283,7 @@ class PartBench {
   }
 
   start(m: StateMachine): Promise<RunEnd | undefined> {
-    return reach(this.engine.start({ machine: m, inputs: {}, runners: this.runners }));
+    return reach(this.engine.start({ machine: m, inputs: {}, folder: PROJECT_FOLDER, runners: this.runners }));
   }
 
   answer(text: string): Promise<RunEnd | undefined> {
@@ -4947,20 +4954,6 @@ describe("recovering on a broken config", () => {
   });
 });
 
-describe("recovering a run stored without parts", () => {
-  test("resumes its session and records parts from the next station on", async () => {
-    /** A run stored by an older version has only its session to go by. */
-    const env = partBench({ steps: ["works", PART_PASS, PART_PASS] });
-    await env.start(partMachine({ stations: { build: { next: { pass: "review" } }, review: {} } }));
-    const next = env.reborn([], ({ parts: _parts, ...old }) => old);
-    await next.recover();
-    assert.deepEqual(
-      [next.calls.map(({ kind }) => kind), partsOf(next.latest(), "review")],
-      [["resume", "run"], ["session pass"]],
-    );
-  });
-});
-
 // ---------------------------------------------------------------------------
 // Run ownership across sessions in the same folder
 // ---------------------------------------------------------------------------
@@ -5084,7 +5077,7 @@ const OWNER_MACHINE: StateMachine = {
   validators: {},
 };
 
-const startIn = ({ engine, runners }: FolderSession) => engine.start({ machine: OWNER_MACHINE, inputs: {}, runners });
+const startIn = ({ engine, runners }: FolderSession) => engine.start({ machine: OWNER_MACHINE, inputs: {}, folder: PROJECT_FOLDER, runners });
 const recoverIn = ({ engine, runners }: FolderSession) => engine.recover({ loadRunners: async () => runners });
 const takeOverIn = ({ engine, runners }: FolderSession, id: string) =>
   engine.takeOver({ id, loadRunners: async () => runners });
@@ -5198,15 +5191,6 @@ describe("opening a session once the owner is gone", () => {
     /** The system reuses process ids, so the start time has to match too. */
     const { folder } = await runOwnedByA("asks");
     folder.processes.set(SESSION_A.processId, "Fri Jan  1 15:30:00 2027");
-    await recoverIn(folderSession(folder, SESSION_B));
-    assert.deepEqual(folder.run.owner, SESSION_B);
-  });
-
-  test("takes over a run stored without an owner", async () => {
-    /** A run stored without an owner belongs to nobody. */
-    const { folder, id } = await runOwnedByA("asks");
-    const { owner: _, ...ownerless } = folder.run;
-    folder.snapshots.set(id, ownerless);
     await recoverIn(folderSession(folder, SESSION_B));
     assert.deepEqual(folder.run.owner, SESSION_B);
   });
