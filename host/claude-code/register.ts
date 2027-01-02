@@ -120,13 +120,12 @@ export const register: Register = (on) => {
       const { run } = e as unknown as { run: string };
       const snapshot = await started.takeOver(run);
       control.reset();
-      return {
-        id: snapshot.id,
-        status: snapshot.status,
-        station: snapshot.current,
-        ...(snapshot.question !== undefined ? { question: snapshot.question } : {}),
-        ...(snapshot.problem !== undefined ? { problem: snapshot.problem } : {}),
-      };
+      const { id, status, current, question, problem } = snapshot;
+      return [
+        `Took over run ${id}. It is ${status} at station "${current}".`,
+        ...(question === undefined ? [] : [`Question: ${question}`]),
+        ...(problem === undefined ? [] : [`Problem at step "${problem.step}": ${problem.printed}`]),
+      ].join("\n");
     });
   });
 };
