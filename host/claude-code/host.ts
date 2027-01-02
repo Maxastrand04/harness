@@ -80,7 +80,17 @@ export function claudeCodeHost($: EngineInterface, projectFolder: string): Host 
       return home;
     },
 
-    startProcess: (command, args, environment) => startProcess($, projectFolder, command, args, environment),
+    async folderExists(path) {
+      try {
+        return (await $.fs.stat(path)).kind === "dir";
+      } catch (error) {
+        if (isNotFound(error)) return false;
+        throw error;
+      }
+    },
+
+    startProcess: (command, args, environment, folder = projectFolder) =>
+      startProcess($, folder, command, args, environment),
 
     async wait(milliseconds) {
       await $.clock.sleep(milliseconds);

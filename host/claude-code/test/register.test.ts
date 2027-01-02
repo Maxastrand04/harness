@@ -106,8 +106,11 @@ function world(on: On, config: Json | string = globalConfig()): World {
     const text = it.files.get(e.path);
     return text === undefined ? { deny: "ENOENT" } : { value: text };
   });
-  on("fs.exists", (_, e) => ({ value: it.files.has(e.path) }));
+  on("fs.exists", (_, e) => ({ value: it.files.has(e.path) || e.path === PROJECT || e.path === OTHER_PROJECT }));
   on("fs.stat", (_, e) => {
+    if (e.path === PROJECT || e.path === OTHER_PROJECT) {
+      return { value: { kind: "dir", size: 0, mtimeMs: 0, isLink: false, version: 1 } };
+    }
     const text = it.files.get(e.path);
     if (text === undefined) return { deny: "ENOENT" };
     return { value: { kind: "file", size: text.length, mtimeMs: 0, isLink: false, version: 1 } };
@@ -487,6 +490,13 @@ describe("starting a run with /run", () => {
     expect(await type($, "")).toMatch(/full.*quick.*once/s);
   });
 
+  test("gives the start the branch named", async ($, on) => {
+    /** With worktrees off the refusal names the branch, which shows it got there. */
+    world(on);
+    await open($);
+    expect(await type($, "quick --branch login")).toMatch(/"login".*worktrees are off/);
+  });
+
   test("prints why a run was refused", async ($, on) => {
     /** A refusal from the engine reaches the user who typed the command. */
     world(on);
@@ -520,6 +530,14 @@ describe("starting a run with the start tool", () => {
     await open($);
     await started($, it, "full", { ticket: "42" });
     expect(it.sessions[0]?.variables["HARNESS_INPUT_TICKET"]).toBe("42");
+  });
+
+  test("gives the start the branch named", async ($, on) => {
+    /** The main agent can name a branch too. */
+    world(on);
+    await open($);
+    const reply = await call($, "start", { machine: "quick", branch: "login" });
+    expect(reply).toEqual({ failed: true, text: expect.stringMatching(/login.*worktrees are off/) });
   });
 
   test("refuses a run without a required input", async ($, on) => {
@@ -1538,6 +1556,11 @@ function othersRun(status: "running" | "halted" | "paused", changes: Partial<Run
         : undefined,
     outcome: undefined,
     session: { id: "s1", runner: "claude", model: "opus" },
+    folder: { path: "/work/shop", worktree: undefined },
+    entry: { rerun: false, message: undefined },
+    result: undefined,
+    hookFailures: {},
+    parts: {},
     denied: {},
     ...changes,
   };

@@ -4,7 +4,7 @@ import type { CommandSpec, ToolSpec } from "claude-code";
 export const RUN_COMMAND: CommandSpec = {
   name: "run",
   description: "Start a run of a state machine from your harness config",
-  argumentHint: '<state machine> [input=value] [input="two words"]',
+  argumentHint: '<state machine> [--branch name] [input=value] [input="two words"]',
 };
 
 /** The command the user opens the pane with, whether or not the folder has had a run. */
@@ -24,6 +24,11 @@ export const START_TOOL: ToolSpec = {
     required: ["machine"],
     properties: {
       machine: { type: "string", description: "The state machine's name in the config." },
+      branch: {
+        type: "string",
+        description:
+          "The existing branch the run works on, in a folder of its own. Required when the project's .harness/config.json sets worktrees to true, and refused otherwise. Use the branch the user or your instructions named, and never make one up.",
+      },
       inputs: {
         type: "object",
         additionalProperties: { type: "string" },

@@ -47,9 +47,10 @@ export class LiveRun {
    *
    * @param host The host the run belongs to.
    * @param runEnvironment The variables every process of the run starts with, such as its inputs (ADR-0025).
+   * @param runFolder The folder every process of the run starts in, unless it names its own (ADR-0039).
    * @returns A host that starts no process and waits for nothing once the run is stopped.
    */
-  viewOf(host: Host, runEnvironment: ProcessEnvironment): Host {
+  viewOf(host: Host, runEnvironment: ProcessEnvironment, runFolder: string): Host {
     return {
       saveSnapshot: (snapshot) => host.saveSnapshot(snapshot),
       loadSnapshot: (id) => host.loadSnapshot(id),
@@ -61,10 +62,11 @@ export class LiveRun {
       readTextFile: (path) => host.readTextFile(path),
       environmentVariable: (name) => host.environmentVariable(name),
       homeFolder: () => host.homeFolder(),
-      startProcess: (command, args, environment) =>
+      folderExists: (path) => host.folderExists(path),
+      startProcess: (command, args, environment, folder = runFolder) =>
         this.stopRequested
           ? refusedProcess()
-          : this.track(host.startProcess(command, args, { ...runEnvironment, ...environment })),
+          : this.track(host.startProcess(command, args, { ...runEnvironment, ...environment }, folder)),
       wait: (milliseconds) =>
         this.stopRequested ? Promise.resolve() : Promise.race([host.wait(milliseconds), this.stopSignal]),
       now: () => host.now(),

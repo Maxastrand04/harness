@@ -104,7 +104,7 @@ export interface LoadConfigOptions {
 export async function loadConfig(options: LoadConfigOptions): Promise<LoadResult> {
   const { machine: machineName, repoRoot, host, runners, versionControls } = options;
   const globalPath = await globalConfigPath(host);
-  const repoPath = `${withoutTrailingSlash(repoRoot)}/.harness/config.json`;
+  const repoPath = repoConfigPath(repoRoot);
 
   const globalFile = await readJson(host, globalPath, "required");
   const repoFile = await readJson(host, repoPath, "optional");
@@ -208,6 +208,32 @@ export async function readKeybindings(host: Host): Promise<KeybindingsResult> {
   if (problems.length > 0) return { ok: false, problems };
   const config = value as GlobalConfig | undefined;
   return { ok: true, keybindings: { ...config?.keybindings } };
+}
+
+/** The reader's answer: whether the project's runs work in worktrees, or the problems that keep its repo config from being read. */
+export type WorktreesResult =
+  | { readonly ok: true; readonly worktrees: boolean }
+  | { readonly ok: false; readonly problems: readonly ConfigProblem[] };
+
+/**
+ * Read from a project's repo config whether its runs work in worktrees
+ * (ADR-0039). Call it before a start, to know whether it has to name a branch,
+ * and when drawing the start form.
+ *
+ * @param host The host the repo config is read through.
+ * @param projectFolder The absolute path of the project folder, never of a run's worktree.
+ * @returns Whether worktrees are on, or the problems found reading the file.
+ */
+export async function readWorktrees(host: Host, projectFolder: string): Promise<WorktreesResult> {
+  const path = repoConfigPath(projectFolder);
+  const file = await readJson(host, path, "optional");
+  const problems = [...file.problems, ...schemaProblems(path, file.value, checkRepo)];
+  if (problems.length > 0) return { ok: false, problems };
+  return { ok: true, worktrees: (file.value as RepoConfig | undefined)?.worktrees ?? false };
+}
+
+function repoConfigPath(repoRoot: string): string {
+  return `${withoutTrailingSlash(repoRoot)}/.harness/config.json`;
 }
 
 // ---------------------------------------------------------------------------

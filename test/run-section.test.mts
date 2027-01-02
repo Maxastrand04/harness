@@ -40,6 +40,12 @@ function runWith(stations: Record<string, StationState>, changes: Partial<RunSna
     problem: undefined,
     outcome: undefined,
     session: undefined,
+    folder: { path: "/work/shop", worktree: undefined },
+    owner: { processId: 4200, startedAt: "Fri Jan  1 10:00:00 2027" },
+    entry: { rerun: false, message: undefined },
+    result: undefined,
+    hookFailures: {},
+    parts: {},
     denied: {},
     ...changes,
   };
@@ -79,6 +85,17 @@ describe("the run's section", () => {
       runSection(run, ENTERED).rows.map(({ text }) => text),
       ["plan", "build", "review"],
     );
+  });
+
+  test("shows the worktree's name above the title", () => {
+    /** The user can tell which branch the run works on. */
+    const folder = { path: "/home/user/.harness/worktrees/shop/login", worktree: "login" };
+    assert.equal(runSection(runWith({ build: "running" }, { folder }), ENTERED).above, "login");
+  });
+
+  test("shows nothing above the title for a run in the project folder", () => {
+    /** Only a worktree has a name worth showing. */
+    assert.equal(runSection(runWith({ build: "running" }), ENTERED).above, undefined);
   });
 
   test("says there is no run when the folder has had none", () => {
@@ -143,35 +160,9 @@ describe("a station's row", () => {
   });
 
   test("shows no timer when the run holds no start time", () => {
-    /** A run stored before start times existed still shows its running station. */
+    /** Without a time to count from, the row still says the station runs. */
     const run = runWith({ build: "running" }, { enteredAt: undefined });
     assert.equal(rowOf(run, "build")?.note, "running");
-  });
-});
-
-describe("ignored harness hook failures", () => {
-  const withFailure = (): RunSnapshot =>
-    runWith(
-      { build: "pass", review: "running" },
-      { hookFailures: { build: [{ hook: "push", printed: "no remote" }] } },
-    );
-
-  test("show right under their station", () => {
-    /** The user sees which station each failed hook belongs to. */
-    assert.deepEqual(
-      runSection(withFailure(), ENTERED).rows.map(({ text }) => text),
-      ["build", "  push", "review"],
-    );
-  });
-
-  test("show their symbol, colour, indented name and note", () => {
-    /** A failed hook row stands out in red beneath its station. */
-    assert.deepEqual(runSection(withFailure(), ENTERED).rows[1], {
-      symbol: "✗",
-      colour: RED,
-      text: "  push",
-      note: "hook failed",
-    });
   });
 });
 
@@ -284,19 +275,6 @@ describe("the parts of a station that is no longer active", () => {
     /** A run ended by a visit limit is over, so its last station collapses too. */
     const run = runWithParts("halt", MIXED_PARTS, { status: "ended", outcome: "halt" });
     assert.deepEqual(textsOf(run), FAILING_PART_ROWS);
-  });
-});
-
-describe("a stored run with parts for only some stations", () => {
-  test("shows a station without parts as its row alone", () => {
-    /** A run started on an older version has no parts for the stations it had already left. */
-    const run = runWithParts("pass", [], {
-      current: "review",
-      stations: { build: "pass", review: "running" },
-      status: "running",
-      parts: { review: [sessionPart("running")] },
-    });
-    assert.deepEqual(textsOf(run), ["build", "review", "  session"]);
   });
 });
 

@@ -92,5 +92,5 @@ function warnTaken($: EngineInterface, control: PaneControl, chord: Chord, owner
 /** The key of the button that follows a text field, or `undefined` when the control is not a text field. */
 function buttonAfterField(control: string | undefined): string | undefined {
   if (control === "answer") return "send-answer";
-  return control?.startsWith("input:") ? "start" : undefined;
+  return control === "branch" || control?.startsWith("input:") ? "start" : undefined;
 }

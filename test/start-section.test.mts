@@ -2,7 +2,7 @@ import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 
 import type { ProblemStep, RunSnapshot } from "../engine/snapshot.ts";
-import { problemView } from "../ui/start-section.ts";
+import { formFields, problemView } from "../ui/start-section.ts";
 
 const PRINTED = "You are not logged in";
 
@@ -31,6 +31,12 @@ function pausedOn(step?: ProblemStep): RunSnapshot {
     problem: step === undefined ? undefined : { station: "plan", step, printed: PRINTED, timesInARow: 1 },
     outcome: undefined,
     session: undefined,
+    folder: { path: "/work/shop", worktree: undefined },
+    owner: { processId: 4200, startedAt: "Fri Jan  1 10:00:00 2027" },
+    entry: { rerun: false, message: undefined },
+    result: undefined,
+    hookFailures: {},
+    parts: {},
     denied: {},
   };
 }
@@ -72,5 +78,36 @@ describe("the pane's view of a paused run", () => {
       printed: "",
       offersStartOver: false,
     });
+  });
+});
+
+describe("the start form with worktrees on", () => {
+  const ticketed = { name: "ticketed", stations: ["build"], inputs: { ticket: { required: true } } };
+
+  test("asks for the branch first", () => {
+    /** The branch decides where the run works, so it comes before the inputs. */
+    assert.deepEqual(
+      formFields(ticketed, true).map(({ kind, name }) => [kind, name]),
+      [["branch", "branch"], ["input", "ticket"]],
+    );
+  });
+
+  test("marks the branch as required", () => {
+    /** The user knows before pressing Start. */
+    assert.match(formFields(ticketed, true).find(({ kind }) => kind === "branch")?.label ?? "", /required/);
+  });
+
+  test("keeps the branch apart from an input called branch", () => {
+    /** Both fields show, and can be told apart. */
+    const machine = { ...ticketed, inputs: { branch: { required: false } } };
+    assert.deepEqual(formFields(machine, true).map(({ kind }) => kind), ["branch", "input"]);
+  });
+});
+
+describe("the start form with worktrees off", () => {
+  test("asks for the state machine's inputs alone", () => {
+    /** A start takes no branch then. */
+    const machine = { name: "ticketed", stations: ["build"], inputs: { ticket: { required: true } } };
+    assert.deepEqual(formFields(machine, false).map(({ kind, name }) => [kind, name]), [["input", "ticket"]]);
   });
 });

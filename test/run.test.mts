@@ -4,7 +4,7 @@ import { setImmediate as turn } from "node:timers/promises";
 
 import type { Host, HostProcess, OwnerPresence, ProcessEnvironment } from "../host/host.ts";
 import type { AgentHook, HarnessHook, HarnessHookEntry, HookMoment, Outcome, StateMachine, StationDefinition, ValidatorDefinition } from "../engine/machine.ts";
-import type { PartState, RunOwner, RunProblem, RunSnapshot, RunStatus, StationPart } from "../engine/snapshot.ts";
+import type { PartState, RunFolder, RunOwner, RunProblem, RunSnapshot, RunStatus, StationPart } from "../engine/snapshot.ts";
 import type {
   DeniedCall,
   ResumeRequest,
@@ -24,6 +24,7 @@ import { NoHaltedRunError } from "../engine/errors/no-halted-run.ts";
 import { NoPausedRunError } from "../engine/errors/no-paused-run.ts";
 import { NoUnfinishedRunError } from "../engine/errors/no-unfinished-run.ts";
 import { OwnerGoneError } from "../engine/errors/owner-gone.ts";
+import { RunFolderMissingError } from "../engine/errors/run-folder-missing.ts";
 import { RunInProgressError } from "../engine/errors/run-in-progress.ts";
 import { RunOwnedElsewhereError } from "../engine/errors/run-owned-elsewhere.ts";
 import { UnknownAgentHookError } from "../engine/errors/unknown-agent-hook.ts";
@@ -46,6 +47,8 @@ import type { VersionControlTable } from "../vc/vc.ts";
 
 /** What every failing command prints, which no prompt may hold. */
 const PRINTED = "AssertionError: 41 is not 42";
+/** Where a run works with worktrees off. */
+const PROJECT_FOLDER: RunFolder = { path: "/work/shop", worktree: undefined };
 /** What a host that cannot save says. */
 const SAVE_ERROR = "disk full";
 
@@ -187,14 +190,29 @@ class FakeHost implements Host {
     return undefined;
   }
 
+  /** The command line of every process started, and the folder it was started in. */
+  readonly startedIn: { readonly line: string; readonly folder: string | undefined }[] = [];
+  /** Folders the user has deleted. Every other one exists. */
+  readonly deleted = new Set<string>();
+
+  async folderExists(path: string): Promise<boolean> {
+    return !this.deleted.has(path);
+  }
+
   async homeFolder(): Promise<string> {
     return "/home/user";
   }
 
-  startProcess(command: string, args: readonly string[], environment: ProcessEnvironment = {}): HostProcess {
+  startProcess(
+    command: string,
+    args: readonly string[],
+    environment: ProcessEnvironment = {},
+    folder?: string,
+  ): HostProcess {
     const merged = Object.entries({ ...this.surrounding, ...environment });
     const variables = Object.fromEntries(merged.filter((entry): entry is [string, string] => entry[1] !== undefined));
     this.started.push({ command, args: [...args], variables });
+    this.startedIn.push({ line: [command, ...args].join(" "), folder });
     if (command === "git") return ended(this.git ?? "git: command not found", this.git === undefined ? 127 : 0);
     if (command === "agent") return this.keepRunning();
     if (command === "sh" && this.shellStaysRunning) return this.keepRunning();
@@ -394,7 +412,7 @@ function start(
   runners: RunnerTable,
   inputs: Record<string, string> = {},
 ): Promise<ActiveRun> {
-  return engine.start({ machine: m, inputs, runners });
+  return engine.start({ machine: m, inputs, folder: PROJECT_FOLDER, runners });
 }
 
 /** Start a run and wait until it ends or halts. */
@@ -2502,6 +2520,7 @@ describe("recording when a station started", () => {
     const { runners } = fakeRunners({ fake: [pass(), pass()] });
     const engine = new Engine(host, hub());
     const { id, finished } = await engine.start({
+      folder: PROJECT_FOLDER,
       machine: machine(TWO_STATIONS),
       inputs: {},
       runners,
@@ -3621,7 +3640,7 @@ describe("a hook that fails on ignore", () => {
     env.host.exits.set(HOOK_TESTS, [1, 0]);
     const build: StationSpec = { validators: ["tests"], harnessHooks: ["prepare"] };
     await env.start(hookMachine({ prepare: enterHook("prepare", { onFail: "ignore" }) }, { build }));
-    const shown = (run: RunSnapshot): boolean => (run.hookFailures?.["build"] ?? []).length > 0;
+    const shown = (run: RunSnapshot): boolean => (run.hookFailures["build"] ?? []).length > 0;
     assert.deepEqual([env.host.saves.some(shown), shown(env.latest())], [true, false]);
   });
 
@@ -3635,9 +3654,9 @@ describe("a hook that fails on ignore", () => {
       broken: reportHook("broken"),
     };
     await env.start(hookMachine(hooks, { build: { harnessHooks: ["warn", "broken"] } }));
-    assert.equal(env.latest().hookFailures?.["build"]?.length, 1);
+    assert.equal(env.latest().hookFailures["build"]?.length, 1);
     await env.retry(true);
-    assert.equal(env.latest().hookFailures, undefined);
+    assert.deepEqual(env.latest().hookFailures, {});
   });
 
   test("keeps the station running while report and exit hooks are still going", async () => {
@@ -3650,7 +3669,7 @@ describe("a hook that fails on ignore", () => {
       warnExit: exitHook("warnExit", { onFail: "ignore" }),
     };
     await env.start(hookMachine(hooks, { build: { harnessHooks: ["warnReport", "warnExit"] } }));
-    const midRunSaves = env.host.saves.filter((run) => run.status === "running" && run.hookFailures?.["build"] !== undefined);
+    const midRunSaves = env.host.saves.filter((run) => run.status === "running" && run.hookFailures["build"] !== undefined);
     assert.deepEqual([...new Set(midRunSaves.map((run) => run.stations["build"]))], ["running"]);
     assert.equal(env.latest().stations["build"], "pass");
   });
@@ -4276,7 +4295,7 @@ class PartBench {
   }
 
   start(m: StateMachine): Promise<RunEnd | undefined> {
-    return reach(this.engine.start({ machine: m, inputs: {}, runners: this.runners }));
+    return reach(this.engine.start({ machine: m, inputs: {}, folder: PROJECT_FOLDER, runners: this.runners }));
   }
 
   answer(text: string): Promise<RunEnd | undefined> {
@@ -4947,17 +4966,181 @@ describe("recovering on a broken config", () => {
   });
 });
 
-describe("recovering a run stored without parts", () => {
-  test("resumes its session and records parts from the next station on", async () => {
-    /** A run stored by an older version has only its session to go by. */
-    const env = partBench({ steps: ["works", PART_PASS, PART_PASS] });
-    await env.start(partMachine({ stations: { build: { next: { pass: "review" } }, review: {} } }));
-    const next = env.reborn([], ({ parts: _parts, ...old }) => old);
-    await next.recover();
-    assert.deepEqual(
-      [next.calls.map(({ kind }) => kind), partsOf(next.latest(), "review")],
-      [["resume", "run"], ["session pass"]],
-    );
+// ---------------------------------------------------------------------------
+// The folder a run works in
+// ---------------------------------------------------------------------------
+
+const WORKTREE_FOLDER: RunFolder = { path: "/home/user/.harness/worktrees/shop/login", worktree: "login" };
+
+/** One station with a harness hook, a command validator and a CI validator. */
+const EVERY_PROCESS: StateMachine = {
+  ...machine({ build: { harnessHooks: ["setup"], validators: ["unit", "pipeline"] } }),
+  validators: { unit: { command: "check-units" }, pipeline: { ci: "hub" } },
+  harnessHooks: { setup: { on: "enter", command: "set-up" } },
+};
+
+/** A version control module that runs a command to get its checks. */
+const ASKING_HUB: VersionControlTable = {
+  hub: (host) => ({
+    requirement: HUB_REQUIREMENT,
+    commands: [],
+    async judge() {
+      await host.startProcess("sh", ["-c", "hub-checks"]).exited;
+      return { passed: true };
+    },
+  }),
+};
+
+/** Start a run in a worktree and wait until it stops. */
+async function stoppedInWorktree(step: Step): Promise<{ host: FakeHost; id: string }> {
+  const host = new FakeHost();
+  const { runners } = fakeRunners({ fake: [step] });
+  const active = await new Engine(host, ASKING_HUB).start({
+    machine: EVERY_PROCESS,
+    inputs: {},
+    folder: WORKTREE_FOLDER,
+    runners,
+  });
+  await active.finished;
+  return { host, id: active.id };
+}
+
+/** A run in a worktree whose host died while its agent worked, and the host as it starts again. */
+async function cutOffInWorktree(): Promise<{ host: FakeHost; id: string }> {
+  const host = new FakeHost();
+  const { runners } = fakeRunners({
+    fake: [
+      (request) => {
+        request.onSession("fake-1");
+        return new Promise(() => {});
+      },
+    ],
+  });
+  const { id } = await new Engine(host, ASKING_HUB).start({
+    machine: EVERY_PROCESS,
+    inputs: {},
+    folder: WORKTREE_FOLDER,
+    runners,
+  });
+  await settle();
+  assert.equal(stored(host, id).session?.id, "fake-1", "expected the run to be cut off mid-session");
+  return { host: host.restarted(), id };
+}
+
+/** The folder of the last process whose command line holds `text`. */
+function folderOf(host: FakeHost, text: string): string | undefined {
+  const found = host.startedIn.findLast(({ line }) => line.includes(text));
+  assert.ok(found, `expected a process running "${text}"`);
+  return found.folder;
+}
+
+/** What a recovery or a takeover loads: runners whose one session starts an agent and passes. */
+const passingAgent = async (): Promise<RunnerTable> => fakeRunners({ fake: [agentStep()] }).runners;
+
+describe("a run with a folder of its own", () => {
+  for (const [what, line] of [
+    ["agent session", "agent"],
+    ["harness hooks", "set-up"],
+    ["command validators", "check-units"],
+    ["CI checks", "hub-checks"],
+  ] as const) {
+    test(`runs its ${what} in that folder`, async () => {
+      /** Everything the run starts works on the same files. */
+      const { host } = await stoppedInWorktree(agentStep());
+      assert.equal(folderOf(host, line), WORKTREE_FOLDER.path);
+    });
+  }
+
+  test("stays in that folder after an answer", async () => {
+    /** The answered session goes on where it was. */
+    const { host, id } = await stoppedInWorktree(halt("which db?"));
+    await answerToStop(id, "postgres", host, await passingAgent(), ASKING_HUB);
+    assert.equal(folderOf(host, "agent"), WORKTREE_FOLDER.path);
+  });
+
+  test("stays in that folder after a retry", async () => {
+    /** The step that broke is repeated where it broke. */
+    const { host, id } = await stoppedInWorktree(new Error("not logged in"));
+    await retryToStop(id, host, await passingAgent(), false, ASKING_HUB);
+    assert.equal(folderOf(host, "agent"), WORKTREE_FOLDER.path);
+  });
+
+  test("stays in that folder after a recovery", async () => {
+    /** A run that was cut off carries on where it was. */
+    const { host } = await cutOffInWorktree();
+    await (await new Engine(host, ASKING_HUB).recover({ loadRunners: passingAgent }))?.finished;
+    assert.equal(folderOf(host, "agent"), WORKTREE_FOLDER.path);
+  });
+});
+
+describe("a run whose folder is gone", () => {
+  const isMissing = (error: unknown): boolean =>
+    error instanceof RunFolderMissingError &&
+    error.folder === WORKTREE_FOLDER.path &&
+    error.message.includes(WORKTREE_FOLDER.path);
+
+  /** A halted run whose folder the user then deleted. */
+  async function haltedThenDeleted(): Promise<{ host: FakeHost; id: string; refused: Promise<unknown> }> {
+    const { host, id } = await stoppedInWorktree(halt("which db?"));
+    host.deleted.add(WORKTREE_FOLDER.path);
+    const refused = answerToStop(id, "postgres", host, await passingAgent(), ASKING_HUB);
+    return { host, id, refused };
+  }
+
+  test("refuses an answer, naming the folder", async () => {
+    /** The user learns what is missing instead of that a command is. */
+    const { refused } = await haltedThenDeleted();
+    await assert.rejects(refused, isMissing);
+  });
+
+  test("still waits for its answer after refusing one", async () => {
+    /** The refusal does not use up the question. */
+    const { host, id, refused } = await haltedThenDeleted();
+    await assert.rejects(refused);
+    assert.equal(stored(host, id).question, "which db?");
+  });
+
+  test("can still be ended after an answer was refused", async () => {
+    /** Ending needs nothing from the folder. */
+    const { host, id, refused } = await haltedThenDeleted();
+    await assert.rejects(refused);
+    await new Engine(host, ASKING_HUB).end(id);
+    assert.equal(stored(host, id).outcome, "stopped");
+  });
+
+  for (const startOver of [false, true]) {
+    test(`refuses a ${startOver ? "start over" : "retry"}, naming the folder`, async () => {
+      /** Nothing can be repeated without the folder. */
+      const { host, id } = await stoppedInWorktree(new Error("not logged in"));
+      host.deleted.add(WORKTREE_FOLDER.path);
+      await assert.rejects(retryToStop(id, host, await passingAgent(), startOver, ASKING_HUB), isMissing);
+    });
+  }
+
+  test("is paused by a recovery", async () => {
+    /** Nobody asked for the recovery, so there is no action to refuse. */
+    const { host } = await cutOffInWorktree();
+    host.deleted.add(WORKTREE_FOLDER.path);
+    const recovering = await new Engine(host, ASKING_HUB).recover({ loadRunners: passingAgent });
+    assert.equal((await recovering?.finished)?.outcome, "paused");
+  });
+
+  test("names the folder in the problem a recovery pauses on", async () => {
+    /** The pane and the main agent show what is missing. */
+    const { host, id } = await cutOffInWorktree();
+    host.deleted.add(WORKTREE_FOLDER.path);
+    await (await new Engine(host, ASKING_HUB).recover({ loadRunners: passingAgent }))?.finished;
+    assert.ok(stored(host, id).problem?.printed.includes(WORKTREE_FOLDER.path));
+  });
+
+  test("is paused when a takeover would carry it on", async () => {
+    /** Taking over a cut-off run meets the same missing folder. */
+    const { host, id } = await cutOffInWorktree();
+    host.snapshots.set(id, { ...stored(host, id), owner: { processId: 2, startedAt: "Fri Jan  1 10:00:00 2027" } });
+    host.ownerPresence = async () => "gone";
+    host.deleted.add(WORKTREE_FOLDER.path);
+    const { recovering } = await new Engine(host, ASKING_HUB).takeOver({ id, loadRunners: passingAgent });
+    assert.equal((await recovering?.finished)?.outcome, "paused");
   });
 });
 
@@ -5084,7 +5267,7 @@ const OWNER_MACHINE: StateMachine = {
   validators: {},
 };
 
-const startIn = ({ engine, runners }: FolderSession) => engine.start({ machine: OWNER_MACHINE, inputs: {}, runners });
+const startIn = ({ engine, runners }: FolderSession) => engine.start({ machine: OWNER_MACHINE, inputs: {}, folder: PROJECT_FOLDER, runners });
 const recoverIn = ({ engine, runners }: FolderSession) => engine.recover({ loadRunners: async () => runners });
 const takeOverIn = ({ engine, runners }: FolderSession, id: string) =>
   engine.takeOver({ id, loadRunners: async () => runners });
@@ -5198,15 +5381,6 @@ describe("opening a session once the owner is gone", () => {
     /** The system reuses process ids, so the start time has to match too. */
     const { folder } = await runOwnedByA("asks");
     folder.processes.set(SESSION_A.processId, "Fri Jan  1 15:30:00 2027");
-    await recoverIn(folderSession(folder, SESSION_B));
-    assert.deepEqual(folder.run.owner, SESSION_B);
-  });
-
-  test("takes over a run stored without an owner", async () => {
-    /** A run stored without an owner belongs to nobody. */
-    const { folder, id } = await runOwnedByA("asks");
-    const { owner: _, ...ownerless } = folder.run;
-    folder.snapshots.set(id, ownerless);
     await recoverIn(folderSession(folder, SESSION_B));
     assert.deepEqual(folder.run.owner, SESSION_B);
   });

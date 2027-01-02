@@ -2,6 +2,9 @@ import { describe, expect, mock, test } from "claude-code/testing";
 import type { Engine, MockClock } from "claude-code/testing";
 import type { EngineInterface, On, RenderInput } from "claude-code";
 import type { RunOwner, RunSnapshot, StationState } from "../../../engine/snapshot.ts";
+import { MissingFileError } from "../../errors/missing-file.ts";
+import type { Host } from "../../host.ts";
+import { Runs } from "../../runs.ts";
 import { PANE_ID, PaneControl, drawPane, focusPane, togglePane } from "../pane.tsx";
 import { ProcessTable, THIS_PROCESS, THIS_START, answerRunPs, spawnedPs } from "./process-table.ts";
 
@@ -14,6 +17,7 @@ const ENTERED = 1_000_000;
 const GREEN = "#22c55e";
 const PROJECT = "/work/shop";
 const CONFIG = "/home/user/.config/harness/config.json";
+const REPO_CONFIG = `${PROJECT}/.harness/config.json`;
 /** A tool only the tests call, whose round trip lets the mod's background work move on. */
 const PING = "mcp__test__ping";
 
@@ -36,6 +40,8 @@ interface World {
   refusesPanes: boolean;
   /** The text of the global config file, or `undefined` when there is no such file. */
   config: string | undefined;
+  /** The text of the project's repo config, or `undefined` when there is no such file. */
+  repoConfig: string | undefined;
   /** How many times the mod read the global config file. */
   configReads: number;
 }
@@ -101,6 +107,12 @@ function runWith(stations: Record<string, StationState>, changes: Partial<RunSna
     problem: undefined,
     outcome: undefined,
     session: undefined,
+    folder: { path: "/work/shop", worktree: undefined },
+    owner: { processId: THIS_PROCESS, startedAt: THIS_START },
+    entry: { rerun: false, message: undefined },
+    result: undefined,
+    hookFailures: {},
+    parts: {},
     denied: {},
     ...changes,
   };
@@ -117,6 +129,7 @@ function world(on: On, env: Record<string, string> = { HOME: "/home/user" }): Wo
     scripts: [],
     refusesPanes: false,
     config: CONFIGURED,
+    repoConfig: undefined,
     configReads: 0,
   };
   mock.env(on, env);
@@ -136,18 +149,20 @@ function world(on: On, env: Record<string, string> = { HOME: "/home/user" }): Wo
   });
 
   on("fs.read", (_, e) => {
+    if (e.path === REPO_CONFIG && it.repoConfig !== undefined) return { value: it.repoConfig };
     if (e.path === CONFIG && it.config !== undefined) {
       it.configReads += 1;
       return { value: it.config };
     }
     return { deny: "ENOENT" };
   });
-  on("fs.exists", (_, e) => ({ value: e.path === CONFIG && it.config !== undefined }));
-  on("fs.stat", (_, e) =>
-    e.path === CONFIG && it.config !== undefined
-      ? { value: { kind: "file", size: it.config.length, mtimeMs: 0, isLink: false, version: 1 } }
-      : { deny: "ENOENT" },
-  );
+  on("fs.exists", (_, e) => ({ value: e.path === PROJECT || (e.path === CONFIG && it.config !== undefined) }));
+  on("fs.stat", (_, e) => {
+    const known = { mtimeMs: 0, isLink: false, version: 1 };
+    if (e.path === PROJECT) return { value: { kind: "dir", size: 0, ...known } };
+    if (e.path === CONFIG && it.config !== undefined) return { value: { kind: "file", size: it.config.length, ...known } };
+    return { deny: "ENOENT" };
+  });
 
   on("store.get", (_, e) => {
     const { value, version } = it.store.get(e.key) ?? { value: undefined, version: 0 };
@@ -163,6 +178,8 @@ function world(on: On, env: Record<string, string> = { HOME: "/home/user" }): Wo
   on("process.spawn", async function* (_, e, next) {
     const ps = spawnedPs(e, it.processes);
     if (ps !== undefined) return yield* ps;
+    // The folder has no git to run.
+    if (e.argv.includes("git")) throw new Error("failed to start: ENOENT");
     if (e.argv.includes("--version")) {
       yield { stream: "stdout", text: "2.1.0 (Claude Code)\n" };
       return { value: { code: 0, signal: null } };
@@ -380,6 +397,13 @@ describe("drawing the pane", () => {
     /** The station the run entered is the one that runs. */
     await withRun($, on);
     expect(await shown(await mountPane($))).toMatch(/build\s*running/);
+  });
+
+  test("shows the worktree's name above the state machine's", async ($, on) => {
+    /** The user can tell which branch the open run works on. */
+    const folder = { path: "/home/user/.harness/worktrees/shop/login", worktree: "login" };
+    await withStoredRun($, on, runWith({ build: "halt" }, { folder, status: "halted", question: "Which database?" }));
+    expect(await shown(await mountPane($))).toMatch(/login[\s\S]*full/);
   });
 
   test("shows the state machine's name", async ($, on) => {
@@ -626,6 +650,67 @@ describe("starting a run from the pane", () => {
     const { pane } = await listed($, on);
     await press($, pane, "machine:ticketed");
     expect(await pane.find({ key: "input:note" })).toBeDefined();
+  });
+
+  for (const [when, repoConfig] of [
+    ["there is no repo config", undefined],
+    ["the repo config turns worktrees off", '{ "worktrees": false }'],
+    ["the repo config can't be read", "{"],
+  ] as const) {
+    test(`shows its inputs and no branch field when ${when}`, async ($, on) => {
+      /** Only a project with worktrees on asks for a branch. */
+      const { it, pane } = await listed($, on);
+      it.repoConfig = repoConfig;
+      await press($, pane, "machine:ticketed");
+      expect([await pane.find({ key: "input:ticket" }), await pane.find({ key: "branch" })]).toEqual([
+        expect.anything(),
+        undefined,
+      ]);
+    });
+  }
+
+  /** The start form of a project with worktrees on. */
+  async function onWorktrees($: Engine, on: On): Promise<{ it: World; pane: Pane }> {
+    const { it, pane } = await listed($, on);
+    it.repoConfig = '{ "worktrees": true }';
+    await press($, pane, "machine:ticketed");
+    return { it, pane };
+  }
+
+  test("shows a branch field when the project has worktrees on", async ($, on) => {
+    /** The user can start a run from the pane alone. */
+    const { pane } = await onWorktrees($, on);
+    expect(await pane.find({ key: "branch" })).toBeDefined();
+  });
+
+  test("gives the branch field the focus", async ($, on) => {
+    /** It is the first thing to fill in. */
+    const { pane } = await onWorktrees($, on);
+    expect((await pane.find({ key: "branch" }))?.props["autoFocus"]).toBe(true);
+  });
+
+  test("says that a branch is needed when it is left empty", async ($, on) => {
+    /** The user sees what to fix without leaving the form. */
+    const { pane } = await onWorktrees($, on);
+    await press($, pane, "start");
+    expect(await shown(pane)).toMatch(/needs\s+a\s+branch/);
+  });
+
+  test("keeps the branch typed after a refusal", async ($, on) => {
+    /** The user corrects the name instead of typing it again. */
+    const { pane } = await onWorktrees($, on);
+    await fill($, pane, "branch", "login");
+    await press($, pane, "start");
+    expect((await pane.find({ key: "branch" }))?.props["value"]).toBe("login");
+  });
+
+  test("gives the start the branch typed", async ($, on) => {
+    /** The setting goes off while the form is open, and the refusal names the branch typed. */
+    const { it, pane } = await onWorktrees($, on);
+    await fill($, pane, "branch", "login");
+    it.repoConfig = undefined;
+    await press($, pane, "start");
+    expect(await shown(pane)).toMatch(/"login"[\s\S]*worktrees\s+are\s+off/);
   });
 
   test("marks a required input", async ($, on) => {
@@ -1217,17 +1302,27 @@ describe("the control that has focus first", () => {
 // ---------------------------------------------------------------------------
 
 describe("the focused control on a new screen", () => {
-  const machine = (name: string, inputs: object) => ({ name, stations: ["build"], inputs });
-  const listed = { ok: true, machines: [machine("ticketed", { ticket: { required: true } }), machine("quick", {})] };
+  const machine = (inputs: object) => ({ start: "build", defaultVisitLimit: 3, inputs, stations: { build: {} } });
+  const config = JSON.stringify({
+    runners: { claude: {} },
+    stations: { build: { skill: "build-it", runner: "claude", model: "opus" } },
+    stateMachines: { ticketed: machine({ ticket: { required: true } }), quick: machine({}) },
+  });
 
   /** A pane in a folder whose latest run is the one given, if any. */
   function paneOn(run?: RunSnapshot) {
     const control = new PaneControl();
-    const unfinished = run === undefined || run.status === "ended" ? undefined : { run, ownership: "this-session" };
-    control.runs = {
-      machines: async () => listed,
-      folderRun: async () => unfinished,
-    } as unknown as PaneControl["runs"];
+    const host = {
+      loadUnfinished: async () => (run?.status === "ended" ? undefined : run),
+      thisOwner: async () => THIS_SESSION,
+      environmentVariable: async () => undefined,
+      homeFolder: async () => "/home/user",
+      readTextFile: async (path: string) => {
+        if (path === CONFIG) return config;
+        throw new MissingFileError(path);
+      },
+    } as unknown as Host;
+    control.runs = new Runs(host, PROJECT, async () => {});
     const element = () => null;
     const $ = {
       ui: { resolve: () => ({ Box: element, Text: element, Button: element, Input: element }), invalidate: () => {} },

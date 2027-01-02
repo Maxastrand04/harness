@@ -137,6 +137,14 @@ export interface CarriedFailure {
   readonly answer: string | undefined;
 }
 
+/** The folder a run works in, fixed when it starts (ADR-0039). */
+export interface RunFolder {
+  /** The folder's absolute path, where every process of the run starts. */
+  readonly path: string;
+  /** The worktree's name, for the pane to show, or `undefined` when the run works in the project folder. */
+  readonly worktree: string | undefined;
+}
+
 /**
  * Everything the engine needs to know where a run stands: a copy of the
  * machine it started with, and its position in that machine. The engine saves
@@ -145,11 +153,10 @@ export interface CarriedFailure {
 export interface RunSnapshot {
   /** The run's id, made when it started, and the key its snapshot is stored under. */
   readonly id: string;
-  /**
-   * The session that started the run or took it over last. Missing in a
-   * snapshot stored by a version that did not record it.
-   */
-  readonly owner?: RunOwner;
+  /** The session that started the run or took it over last. */
+  readonly owner: RunOwner;
+  /** The folder the run works in until it ends. */
+  readonly folder: RunFolder;
   /** The machine as it was when the run started. Later config edits do not reach it. */
   readonly machine: StateMachine;
   /** The inputs the run started with, put into every station's prompt. */
@@ -160,15 +167,11 @@ export interface RunSnapshot {
   readonly current: string;
   /**
    * When the run entered its current station, in milliseconds since the epoch
-   * (ADR-0029). `undefined` before the first station, and in a snapshot stored
-   * by a version that did not record it.
+   * (ADR-0029). `undefined` before the first station.
    */
   readonly enteredAt: number | undefined;
-  /**
-   * How the current station's session was set going. Missing before the first
-   * station, and in a snapshot stored by a version that did not record it.
-   */
-  readonly entry?: StationEntry;
+  /** How the current station's session was set going. */
+  readonly entry: StationEntry;
   /** How far each station got, keyed by station name. */
   readonly stations: Readonly<Record<string, StationState>>;
   /** How many times the run has entered each station, keyed by station name. */
@@ -181,28 +184,21 @@ export interface RunSnapshot {
   readonly answers: Readonly<Record<string, readonly AnsweredQuestion[]>>;
   /** The question waiting for an answer, while `status` is `halted` or the run ended in a halt. */
   readonly question: string | undefined;
-  /**
-   * What the run waits on while `status` is `paused`. `undefined` otherwise, and
-   * in a snapshot stored by a version that did not record it.
-   */
+  /** What the run waits on while `status` is `paused`. `undefined` otherwise. */
   readonly problem: RunProblem | undefined;
-  /**
-   * How the current station stands after its session reported. Missing before
-   * that, and in a snapshot stored by a version that did not record it.
-   */
-  readonly result?: StationResult;
+  /** How the current station stands after its session reported. `undefined` before that. */
+  readonly result: StationResult | undefined;
   /**
    * The ignored harness hook failures of each station's latest visit, in the
    * order they happened, keyed by station name. A station with none has no
-   * entry. Missing in a snapshot stored by a version that did not record it.
+   * entry.
    */
-  readonly hookFailures?: Readonly<Record<string, readonly IgnoredHookFailure[]>>;
+  readonly hookFailures: Readonly<Record<string, readonly IgnoredHookFailure[]>>;
   /**
    * Every configured part of each station's latest visit, in the order they
    * run, keyed by station name. A station the run has not entered has no entry.
-   * Missing in a snapshot stored by a version that did not record it.
    */
-  readonly parts?: Readonly<Record<string, readonly StationPart[]>>;
+  readonly parts: Readonly<Record<string, readonly StationPart[]>>;
   /** How the run ended, once `status` is `ended`. */
   readonly outcome: RunOutcome | undefined;
   /** The runner session of the current station, once the runner has reported one. */
@@ -225,7 +221,7 @@ export interface RunOwner {
 
 /**
  * Who owns a run, as one session sees it. `gone` means its owner's process no
- * longer exists, or that it was stored without an owner.
+ * longer exists.
  */
 export type Ownership = "this-session" | "another-session" | "gone";
 

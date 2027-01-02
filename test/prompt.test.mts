@@ -39,6 +39,12 @@ function entered(m: StateMachine, station: string, changes: Partial<RunSnapshot>
     problem: undefined,
     outcome: undefined,
     session: undefined,
+    folder: { path: "/work/shop", worktree: undefined },
+    owner: { processId: 4200, startedAt: "Fri Jan  1 10:00:00 2027" },
+    entry: { rerun: false, message: undefined },
+    result: undefined,
+    hookFailures: {},
+    parts: {},
     denied: {},
     ...changes,
   };

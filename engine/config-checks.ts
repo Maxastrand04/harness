@@ -40,6 +40,8 @@ export interface GlobalConfig {
 /** The shape of a repo config that `checkRepo` finds nothing wrong with. */
 export interface RepoConfig {
   readonly validators?: Readonly<Record<string, ValidatorDefinition>>;
+  /** Whether every run in the project works in a worktree of its own (ADR-0039). Off when missing. */
+  readonly worktrees?: boolean;
 }
 
 /** One thing wrong with a value, and the JSON Pointer to it. */
@@ -253,6 +255,6 @@ export const checkGlobal: Check = object({
 
 /** Checks a value against `repo-config.schema.json`, by hand (ADR-0017). */
 export const checkRepo: Check = object({
-  props: { $schema: anyText, validators: object({ extra: validator }) },
+  props: { $schema: anyText, validators: object({ extra: validator }), worktrees: trueOrFalse },
   extra: false,
 });

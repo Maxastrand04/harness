@@ -26,3 +26,35 @@ export type VersionControlFactory = (host: Host) => ValidatorHandler;
 
 /** Every version control module a CI validator may name, keyed by the name it gives in `ci`. */
 export type VersionControlTable = Readonly<Record<string, VersionControlFactory>>;
+
+/** A folder of its own for a run, with the run's branch checked out. */
+export interface Worktree {
+  /** The worktree's absolute path. */
+  readonly folder: string;
+  /** What the user knows the worktree by, which is its branch. */
+  readonly name: string;
+  /**
+   * Take back what opening the worktree did, for a start that is refused
+   * afterwards. Removes a worktree this opening made, and leaves one that
+   * existed before as it is.
+   *
+   * @returns Resolves once the folder is gone, or at once when there is nothing to take back.
+   */
+  undo(): Promise<void>;
+}
+
+/**
+ * Get the worktree for a branch, making it when there is none yet. Call it at
+ * every start in a project with worktrees on. Fetches a branch that exists only
+ * on the remote.
+ *
+ * @param host The host that runs the version control tool, and knows the home folder worktrees are kept under.
+ * @param projectFolder The absolute path of the project folder, which is in the repo.
+ * @param branch The branch to check out.
+ * @returns The worktree, ready to work in.
+ * @throws {NoRepoError} The project folder is in no repo.
+ * @throws {UnknownBranchError} The branch exists neither locally nor on the remote.
+ * @throws {BranchInUseError} The branch is checked out in a folder the harness did not make.
+ * @throws {WorktreeFailedError} The worktree could not be made.
+ */
+export type OpenWorktree = (host: Host, projectFolder: string, branch: string) => Promise<Worktree>;

@@ -5,7 +5,7 @@ import { MissingFileError } from "../host/errors/missing-file.ts";
 import type { Host, HostProcess } from "../host/host.ts";
 import type { RunSnapshot } from "../engine/snapshot.ts";
 import type { Runner, RunnerTable, StationReport } from "../runner/runner.ts";
-import { loadConfig, readKeybindings } from "../engine/config.ts";
+import { loadConfig, readKeybindings, readWorktrees } from "../engine/config.ts";
 import type { ConfigProblem, KeybindingsResult, LoadResult, LoadedConfig } from "../engine/config.ts";
 import { RESUME } from "../engine/machine.ts";
 import type { AgentHook } from "../engine/machine.ts";
@@ -38,6 +38,10 @@ class FakeHost implements Host {
 
   async environmentVariable(name: string): Promise<string | undefined> {
     return this.env.get(name);
+  }
+
+  async folderExists(): Promise<boolean> {
+    return true;
   }
 
   async homeFolder(): Promise<string> {
@@ -1103,6 +1107,47 @@ describe("harness hooks in the global config", () => {
       assert.deepEqual(placed(result), [["schema", `/stations/implement/harnessHooks/0${at}`]]);
     });
   }
+});
+
+// ---------------------------------------------------------------------------
+// The worktrees setting of the repo config
+// ---------------------------------------------------------------------------
+
+function withRepoConfig(text?: string): FakeHost {
+  const host = new FakeHost();
+  if (text !== undefined) host.files.set(REPO_PATH, text);
+  return host;
+}
+
+describe("reading the worktrees setting", () => {
+  for (const [value, text] of [
+    [true, '{ "worktrees": true }'],
+    [false, '{ "worktrees": false }'],
+    [false, "{}"],
+    [false, undefined],
+  ] as const) {
+    test(`is ${value} for ${text ?? "a project without a repo config"}`, async () => {
+      /** Worktrees are off until the project turns them on. */
+      assert.deepEqual(await readWorktrees(withRepoConfig(text), REPO), { ok: true, worktrees: value });
+    });
+  }
+
+  test("is a problem when it is not true or false", async () => {
+    /** A mistyped setting is not taken for off. */
+    const read = await readWorktrees(withRepoConfig('{ "worktrees": "yes" }'), REPO);
+    assert.deepEqual(read.ok ? [] : read.problems.map(({ pointer }) => pointer), ["/worktrees"]);
+  });
+
+  test("is a problem when the repo config is not valid JSON", async () => {
+    /** The user learns what is wrong with the file. */
+    const read = await readWorktrees(withRepoConfig("{"), REPO);
+    assert.deepEqual(read.ok ? [] : read.problems.map(({ kind }) => kind), ["invalid-json"]);
+  });
+
+  test("is accepted by the config loader", async () => {
+    /** A repo config with the setting does not keep a run from starting. */
+    assert.ok((await load({ repo: { worktrees: true } })).ok);
+  });
 });
 
 // ---------------------------------------------------------------------------

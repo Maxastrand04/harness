@@ -65,7 +65,7 @@ A named shell command the **Runner**'s CLI runs by itself at a set moment in a s
 _Avoid_: Hook (say which kind), validator (a validator is run by the harness, after the session)
 
 **Harness hook**:
-A named shell command the engine runs in the project root when a station is entered, when its session has reported or when its outcome is final, and which never changes that outcome.
+A named shell command the engine runs in the folder its **Run** works in when a station is entered, when its session has reported or when its outcome is final, and which never changes that outcome.
 _Avoid_: Hook (say which kind), validator (a validator judges the station's work), station script
 
 **Part**:

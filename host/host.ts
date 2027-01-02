@@ -120,14 +120,29 @@ export interface Host {
   homeFolder(): Promise<string>;
 
   /**
-   * Start a process in the project root, for a runner's CLI or a validator's command.
+   * Check whether a folder exists. Called before a run carries on in its own
+   * folder and before a worktree is used again, since the user may have deleted it.
+   *
+   * @param path The folder's absolute path.
+   * @returns `true` when a folder is there, and `false` when nothing or a file is.
+   */
+  folderExists(path: string): Promise<boolean>;
+
+  /**
+   * Start a process, for a runner's CLI, a validator's command or a version control tool.
    *
    * @param command The program to run.
    * @param args Its arguments, passed as given with no shell.
    * @param environment Environment variables laid over the host's own for this process, keyed by name. One set to `undefined` is left unset. Defaults to none.
+   * @param folder The absolute path of the folder it runs in. Defaults to the project folder.
    * @returns The running process.
    */
-  startProcess(command: string, args: readonly string[], environment?: ProcessEnvironment): HostProcess;
+  startProcess(
+    command: string,
+    args: readonly string[],
+    environment?: ProcessEnvironment,
+    folder?: string,
+  ): HostProcess;
 
   /**
    * Let time pass, such as between two looks at the PR's CI checks (ADR-0006).

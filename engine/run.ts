@@ -12,6 +12,7 @@ import { NoHaltedRunError } from "./errors/no-halted-run.ts";
 import { NoPausedRunError } from "./errors/no-paused-run.ts";
 import { NoUnfinishedRunError } from "./errors/no-unfinished-run.ts";
 import { OwnerGoneError } from "./errors/owner-gone.ts";
+import { RunFolderMissingError } from "./errors/run-folder-missing.ts";
 import { RunInProgressError } from "./errors/run-in-progress.ts";
 import { RunOwnedElsewhereError } from "./errors/run-owned-elsewhere.ts";
 import { UnknownAgentHookError } from "./errors/unknown-agent-hook.ts";
@@ -35,6 +36,7 @@ import type {
   IgnoredHookFailure,
   Ownership,
   PartState,
+  RunFolder,
   RunOutcome,
   RunOwner,
   RunProblem,
@@ -69,9 +71,21 @@ export interface StartRequest {
    * station's prompt, and into the environment of every process the run starts (ADR-0025).
    */
   readonly inputs: Readonly<Record<string, string>>;
+  /** The folder the run works in, which the snapshot keeps. */
+  readonly folder: RunFolder;
   /** Every runner a station may name. */
   readonly runners: RunnerTable;
 }
+
+/**
+ * Build the runner table for a run from the config as it is now (ADR-0027). The
+ * engine calls it before a run carries on.
+ *
+ * @param machine The name of the run's state machine.
+ * @param folder The absolute path of the folder the run works in, which holds its repo config.
+ * @returns Every runner a station may name.
+ */
+export type LoadRunners = (machine: string, folder: string) => Promise<RunnerTable>;
 
 /** What `Engine.answer` needs to continue a halted run. */
 export interface AnswerRequest {
@@ -79,8 +93,8 @@ export interface AnswerRequest {
   readonly id: string;
   /** The user's answer to the halted station's question. */
   readonly answer: string;
-  /** Build the runner table for the run's state machine from the config as it is now (ADR-0027). */
-  readonly loadRunners: (machine: string) => Promise<RunnerTable>;
+  /** Called once the run is known to take this. A rejection refuses it. */
+  readonly loadRunners: LoadRunners;
 }
 
 /** What `Engine.retry` needs to continue a paused run. */
@@ -93,20 +107,14 @@ export interface RetryRequest {
    * the user has agreed (ADR-0008).
    */
   readonly startOver: boolean;
-  /** Build the runner table for the run's state machine from the config as it is now (ADR-0027). */
-  readonly loadRunners: (machine: string) => Promise<RunnerTable>;
+  /** Called once the run is known to take this. A rejection refuses it. */
+  readonly loadRunners: LoadRunners;
 }
 
 /** What `Engine.recover` needs to carry on a run whose host died. */
 export interface RecoverRequest {
-  /**
-   * Build the runner table for the run's state machine from the config as it is
-   * now (ADR-0027). The engine calls it only when there is a part to carry on from.
-   *
-   * @param machine The state machine's name.
-   * @returns Every runner a station may name. A rejection pauses the run on a problem that holds the error's message.
-   */
-  readonly loadRunners: (machine: string) => Promise<RunnerTable>;
+  /** Called only when there is a part to carry on from. A rejection pauses the run on a problem that holds the error's message. */
+  readonly loadRunners: LoadRunners;
 }
 
 /** What `Engine.takeOver` needs to take over a run whose owner is gone. */
@@ -162,11 +170,11 @@ export class Engine {
   }
 
   /**
-   * Start a run of a state machine in the host's project folder. Call it for
+   * Start a run of a state machine in the folder it is given. Call it for
    * every new run. Saves the run's first snapshot, then drives the run on in
    * the background, saving and sending progress at every transition.
    *
-   * @param request The machine, its inputs and the runner table.
+   * @param request The machine, its inputs, the folder and the runner table.
    * @returns The run's id and a promise of where the run stops, while its first station still works.
    * @throws {UnknownRunnerError} A station's runner or rerun runner is not in the runner table.
    * @throws {RunInProgressError} This session owns a run in the project folder that has not ended. It holds that run's id.
@@ -207,6 +215,7 @@ export class Engine {
    * @throws {RunOwnedElsewhereError} Another session owns the run.
    * @throws {OwnerGoneError} The run's owner is gone, and it has to be taken over first.
    * @throws {UnidentifiedSessionError} The host cannot tell which process this session runs in.
+   * @throws {RunFolderMissingError} The folder the run works in no longer exists.
    * @throws {UnknownRunnerError} A station's runner or rerun runner is not in the runner table.
    * @throws {UnknownVersionControlError} A CI validator of the machine names a module the engine was not given.
    */
@@ -216,9 +225,7 @@ export class Engine {
       const run = await this.host.loadSnapshot(request.id);
       if (run?.status !== "halted" || run.session === undefined) throw new NoHaltedRunError(request.id);
       await this.requireOwnership(run);
-      const runners = await request.loadRunners(run.machine.name);
-      requireRunners(run.machine, runners);
-      requireVersionControls(run.machine, this.versionControls);
+      const runners = await this.runnersToCarryOn(run, request.loadRunners);
 
       if (run.haltedOn.length === 0) {
         const visit: Visit = {
@@ -247,6 +254,7 @@ export class Engine {
    * @throws {RunOwnedElsewhereError} Another session owns the run.
    * @throws {OwnerGoneError} The run's owner is gone, and it has to be taken over first.
    * @throws {UnidentifiedSessionError} The host cannot tell which process this session runs in.
+   * @throws {RunFolderMissingError} The folder the run works in no longer exists.
    * @throws {UnknownRunnerError} A station's runner or rerun runner is not in the runner table.
    * @throws {UnknownVersionControlError} A CI validator of the machine names a module the engine was not given.
    */
@@ -256,9 +264,7 @@ export class Engine {
       const run = await this.host.loadSnapshot(request.id);
       if (run?.status !== "paused" || run.problem === undefined) throw new NoPausedRunError(request.id);
       await this.requireOwnership(run);
-      const runners = await request.loadRunners(run.machine.name);
-      requireRunners(run.machine, runners);
-      requireVersionControls(run.machine, this.versionControls);
+      const runners = await this.runnersToCarryOn(run, request.loadRunners);
 
       const wiring = this.wiringFor(run, runners, run.problem);
       const retried = retriedSnapshot(run, run.problem, request.startOver);
@@ -270,8 +276,9 @@ export class Engine {
 
   /**
    * Take over the folder's run when its owner is gone, and carry it on when it
-   * was cut off in the middle of a station. Call it once, when the host starts.
-   * Saves and sends progress at every transition (ADR-0008, ADR-0038).
+   * was cut off in the middle of a station. Pauses it when its folder no longer
+   * exists. Call it once, when the host starts. Saves and sends progress at every
+   * transition (ADR-0008, ADR-0038).
    *
    * @param request How to build the runner table.
    * @returns The run's id and a promise of where the run stops next, or `undefined` when there is nothing to carry on.
@@ -372,10 +379,18 @@ export class Engine {
     if (ownership === "gone") throw new OwnerGoneError(run.id);
   }
 
+  /** Build the runner table a stored run carries on with, or throw the error that says why it can't carry on. */
+  private async runnersToCarryOn({ id, folder, machine }: RunSnapshot, loadRunners: LoadRunners): Promise<RunnerTable> {
+    if (!(await this.host.folderExists(folder.path))) throw new RunFolderMissingError(id, folder.path);
+    const runners = await loadRunners(machine.name, folder.path);
+    requireRunners(machine, runners);
+    requireVersionControls(machine, this.versionControls);
+    return runners;
+  }
+
   /** Who owns `run` as this session sees it. */
   private async ownershipOf(run: RunSnapshot, me: RunOwner | undefined): Promise<Ownership> {
     if (me !== undefined && sameOwner(run.owner, me)) return "this-session";
-    if (run.owner === undefined) return "gone";
     return (await this.host.ownerPresence(run.owner)) === "gone" ? "gone" : "another-session";
   }
 
@@ -386,18 +401,14 @@ export class Engine {
 
     let runners: RunnerTable;
     try {
-      runners = await request.loadRunners(run.machine.name);
-      requireRunners(run.machine, runners);
-      requireVersionControls(run.machine, this.versionControls);
+      runners = await this.runnersToCarryOn(run, request.loadRunners);
     } catch (error) {
       const paused = withPartState(run, (part) => part === unfinished, "paused");
       return this.pauseRecovery(paused, { ...step, printed: messageOf(error) });
     }
 
     const wiring = this.wiringFor(run, runners, undefined);
-    const answerWaits = currentParts(stored) === undefined && stored.entry?.message !== undefined;
-    const ending = answerWaits ? runFromEnter(run, 0, wiring) : repeatStep(run, step, wiring);
-    return this.track(run.id, ending, wiring.live);
+    return this.track(run.id, repeatStep(run, step, wiring), wiring.live);
   }
 
   /** Pause a run that cannot be recovered after the host died. */
@@ -425,9 +436,9 @@ export class Engine {
   }
 
   /** What the run is driven through from here on, with a live run of its own. */
-  private wiringFor({ machine, inputs }: RunSnapshot, runners: RunnerTable, prior: RunProblem | undefined): Wiring {
+  private wiringFor({ machine, inputs, folder }: RunSnapshot, runners: RunnerTable, prior: RunProblem | undefined): Wiring {
     const live = new LiveRun();
-    const host = live.viewOf(this.host, inputEnvironment(machine, inputs));
+    const host = live.viewOf(this.host, inputEnvironment(machine, inputs), folder.path);
     return { host, runners, versionControls: this.versionControls, live, prior };
   }
 
@@ -493,7 +504,7 @@ function isReported(run: RunSnapshot): run is ReportedRun {
 /** The visit that starts a new run: its machine's start station, with every station still pending. */
 function firstVisit(
   id: string,
-  { machine, inputs }: Pick<StartRequest, "machine" | "inputs">,
+  { machine, inputs, folder }: Pick<StartRequest, "machine" | "inputs" | "folder">,
   owner: RunOwner,
 ): Visit {
   const run: RunSnapshot = {
@@ -501,9 +512,11 @@ function firstVisit(
     owner,
     machine: structuredClone(machine),
     inputs: { ...inputs },
+    folder,
     status: "running",
     current: machine.start,
     enteredAt: undefined,
+    entry: { rerun: false, message: undefined },
     stations: Object.fromEntries(Object.keys(machine.stations).map((name) => [name, "pending"])),
     visits: {},
     carried: undefined,
@@ -511,6 +524,9 @@ function firstVisit(
     answers: {},
     question: undefined,
     problem: undefined,
+    result: undefined,
+    hookFailures: {},
+    parts: {},
     outcome: undefined,
     session: undefined,
     denied: {},
@@ -552,7 +568,7 @@ function withFailedValidatorsAnswered(run: RunSnapshot, session: SessionRef, ans
 
 /** The snapshot with the message its session still has to get, or none once the session has it. */
 function withMessage(run: RunSnapshot, message: string | undefined): RunSnapshot {
-  return { ...run, entry: { rerun: run.entry?.rerun ?? false, message } };
+  return { ...run, entry: { rerun: run.entry.rerun, message } };
 }
 
 function withStationState<R extends RunSnapshot>(run: R, state: StationState): R {
@@ -603,7 +619,7 @@ async function work(run: RunSnapshot, wiring: Wiring): Promise<RunEnd> {
   await record(running, wiring.host);
   if (wiring.live.stopped) return stoppedEnd(running);
   const { session, entry } = running;
-  if (session === undefined || entry?.message === undefined) return startSession(running, wiring);
+  if (session === undefined || entry.message === undefined) return startSession(running, wiring);
   return continueSession(running, { session, message: entry.message }, wiring);
 }
 
@@ -651,7 +667,7 @@ async function repeatStep(run: RunSnapshot, { step, hook }: VisitStep, wiring: W
 interface Recovery {
   /** The stored run, ready to carry on. */
   readonly run: RunSnapshot;
-  /** The first part that still has to run. `undefined` when every part has, and for a run stored without parts. */
+  /** The first part that still has to run. `undefined` when every part has. */
   readonly unfinished: StationPart | undefined;
   /** The step that runs the unfinished part. */
   readonly step: VisitStep;
@@ -662,9 +678,9 @@ interface Recovery {
 function recoveryOf(stored: RunSnapshot): Recovery {
   const run = withValidatorsSettled(stored);
   const parts = currentParts(run);
-  const unfinished = parts?.find(isUnfinished);
-  const inSession = parts === undefined || unfinished?.kind === "session";
-  const interrupted = inSession && run.session !== undefined && run.entry?.message === undefined;
+  const unfinished = parts.find(isUnfinished);
+  const inSession = unfinished?.kind === "session";
+  const interrupted = inSession && run.session !== undefined && run.entry.message === undefined;
   return {
     run: interrupted ? withMessage(run, GO_ON) : run,
     unfinished,
@@ -748,7 +764,7 @@ async function continueSession(run: RunSnapshot, { session, message }: Resume, w
 /** Run the current station in a new session, on its rerun settings when it failed before, and act on its report. */
 async function startSession(run: RunSnapshot, wiring: Wiring): Promise<RunEnd> {
   const station = stationNamed(run.machine, run.current);
-  const rerun = run.entry?.rerun ?? false;
+  const { rerun } = run.entry;
   const runner = (rerun ? station.rerunRunner : undefined) ?? station.runner;
   const model = (rerun ? station.rerunModel : undefined) ?? station.model;
 
@@ -898,7 +914,7 @@ async function runHooks<R extends RunSnapshot>(
   { moment, outcome, startPosition }: HookStart,
   wiring: Wiring,
 ): Promise<HookedRun<R>> {
-  const resumes = run.session !== undefined && run.entry?.message !== undefined;
+  const resumes = run.session !== undefined && run.entry.message !== undefined;
   const occasion: HookOccasion = { station: run.current, moment, outcome, resumes };
   const due = dueHooks(run.machine, occasion);
   let current = run;
@@ -930,7 +946,7 @@ async function runHooks<R extends RunSnapshot>(
 }
 
 function withIgnoredHookFailure<R extends RunSnapshot>(run: R, failure: IgnoredHookFailure): R {
-  const existing = run.hookFailures?.[run.current] ?? [];
+  const existing = run.hookFailures[run.current] ?? [];
   return { ...run, hookFailures: { ...run.hookFailures, [run.current]: [...existing, failure] } };
 }
 
@@ -938,9 +954,7 @@ function withoutStationHookFailures(
   hookFailures: RunSnapshot["hookFailures"],
   station: string,
 ): RunSnapshot["hookFailures"] {
-  if (hookFailures === undefined || !Object.hasOwn(hookFailures, station)) return hookFailures;
-  const rest = Object.fromEntries(Object.entries(hookFailures).filter(([name]) => name !== station));
-  return Object.keys(rest).length === 0 ? undefined : rest;
+  return Object.fromEntries(Object.entries(hookFailures).filter(([name]) => name !== station));
 }
 
 /** A session that gave no report, and the step to blame unless the session had already got going. */
@@ -1040,7 +1054,7 @@ async function enter(
 
 /** The snapshot with the visit's station current, running and counted as one more visit. */
 function enteredSnapshot({ run, station, resume }: Visit, enteredAt: number): RunSnapshot {
-  const rerun = run.stations[station] === "fail" || (resume !== undefined && run.entry?.rerun === true);
+  const rerun = run.stations[station] === "fail" || (resume !== undefined && run.entry.rerun);
   return {
     ...run,
     status: "running",
@@ -1075,21 +1089,19 @@ function hooksAt(machine: StateMachine, station: string, moment: HookMoment): Br
   });
 }
 
-/** The parts of the current station's visit, or `undefined` for a run stored without them. */
-function currentParts(run: RunSnapshot): readonly StationPart[] | undefined {
-  return run.parts?.[run.current];
+/** The parts of the current station's visit. Empty before the run has entered it. */
+function currentParts(run: RunSnapshot): readonly StationPart[] {
+  return run.parts[run.current] ?? [];
 }
 
 /** The run with this state on every part of the current station's visit that `matches`. */
 function withPartState<R extends RunSnapshot>(run: R, matches: (part: StationPart) => boolean, state: PartState): R {
-  const parts = currentParts(run);
-  if (parts === undefined) return run;
-  const updated = parts.map((part) => (matches(part) ? { ...part, state } : part));
+  const updated = currentParts(run).map((part) => (matches(part) ? { ...part, state } : part));
   return { ...run, parts: { ...run.parts, [run.current]: updated } };
 }
 
 function withValidatorState(run: RunSnapshot, position: number, state: PartState): RunSnapshot {
-  const validator = currentParts(run)?.filter(isValidator)[position];
+  const validator = currentParts(run).filter(isValidator)[position];
   return withPartState(run, (part) => part === validator, state);
 }
 
@@ -1120,9 +1132,9 @@ function isUnfinished({ state }: StationPart): boolean {
   return state === "pending" || state === "running" || state === "paused";
 }
 
-/** Whether every part of the current station's visit has run. `false` for a run stored without parts. */
+/** Whether every part of the current station's visit has run. */
 function visitFinished(run: RunSnapshot): boolean {
-  return currentParts(run)?.some(isUnfinished) === false;
+  return !currentParts(run).some(isUnfinished);
 }
 
 /**
@@ -1132,7 +1144,7 @@ function visitFinished(run: RunSnapshot): boolean {
  */
 function withValidatorsSettled(run: RunSnapshot): RunSnapshot {
   if (run.result === undefined) return run;
-  const validators = (currentParts(run) ?? []).filter(isValidator);
+  const validators = currentParts(run).filter(isValidator);
   const unfinished = validators.some(isUnfinished);
   if (run.result.outcome !== "pass") return unfinished ? withPartState(run, isValidator, "skipped") : run;
   const failed = validators.some(({ state }) => state === "fail");
