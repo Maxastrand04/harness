@@ -218,6 +218,13 @@ describe("owning a run in Claude Code", () => {
     expect(it.agents).toBe(0);
   });
 
+  test("knows the owner from a session in another language", async ($, on) => {
+    /** A start time reads the same whatever language a session is set to. */
+    const it = world(on, { LANG: "sv_SE.UTF-8" });
+    await opened($, it, othersRun("running"));
+    expect(it.agents).toBe(0);
+  });
+
   test("leaves the run alone when processes can't be looked up", async ($, on) => {
     /** A run that may be owned counts as owned. */
     const it = world(on);

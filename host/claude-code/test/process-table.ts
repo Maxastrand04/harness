@@ -23,7 +23,9 @@ interface Command {
  * Answer a `ps` the mod spawned from a process table, whether it runs `ps`
  * itself or through `sh -c`, where `$PPID` is the mod's own process. It knows
  * the columns `pid` and `lstart`. Outside UTC, `lstart` comes an hour late, as
- * it would in another time zone. Gives `undefined` for any other command.
+ * it would in another time zone. Without `LC_ALL=C` it comes in Swedish, since
+ * the `ps` on macOS spells it in the session's language. Gives `undefined` for
+ * any other command.
  */
 export function spawnedPs(command: Command, table: ProcessTable) {
   const answer = psAnswer(command.argv, command.env, table);
@@ -65,6 +67,7 @@ function psAnswer(
 
   const script = line.replaceAll(/\$\{?PPID\}?/g, String(THIS_PROCESS)).replaceAll(/["']/g, "");
   const zone = /\bTZ=(\S*)/.exec(script)?.[1] ?? environment?.["TZ"];
+  const language = /\bLC_ALL=(\S*)/.exec(script)?.[1] ?? environment?.["LC_ALL"];
   const printed: string[] = [];
   let code = 0;
   for (const command of script.split(/;|&&|\n/)) {
@@ -76,10 +79,14 @@ function psAnswer(
     code = start === undefined ? 1 : 0;
     if (start === undefined) continue;
     const columns = [...command.matchAll(/-o\s*(\S+)/g)].flatMap(([, names = ""]) => names.split(","));
-    const cells: Record<string, string> = { "pid=": String(id), "lstart=": `${inZone(start, zone)}    ` };
+    const cells: Record<string, string> = { "pid=": String(id), "lstart=": `${inLanguage(inZone(start, zone), language)}    ` };
     printed.push(columns.map((name) => cells[name] ?? "").join(" "));
   }
   return { text: printed.map((text) => `${text}\n`).join(""), code };
+}
+
+function inLanguage(start: string, language: string | undefined): string {
+  return language === "C" ? start : start.replace("Fri Jan", "Fre Jan");
 }
 
 function inZone(start: string, zone: string | undefined): string {

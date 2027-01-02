@@ -523,6 +523,12 @@ describe("the run's section for a session that does not own it", () => {
     assert.match(texts(runSection(computer.run, 0, "another-session")), /another session owns/i);
   });
 
+  test("says to act on the run in the session that owns it", async () => {
+    /** The user learns where to go. */
+    const { computer } = await runOfA("works");
+    assert.match(texts(runSection(computer.run, 0, "another-session")), /act on it in that session/i);
+  });
+
   test("shows no station of another session's run", async () => {
     /** Its progress belongs in the other session's pane. */
     const { computer } = await runOfA("works");

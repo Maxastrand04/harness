@@ -40,7 +40,7 @@ export function claudeCodeHost($: EngineInterface, projectFolder: string): Host 
       if (cachedOwner !== undefined) return { ...cachedOwner };
       let output: { exitCode: number; stdout: string; stderr: string };
       try {
-        output = await $.process.run(["sh", "-c", "TZ=UTC ps -p $PPID -o pid=,lstart="], { cwd: projectFolder });
+        output = await $.process.run(["sh", "-c", "LC_ALL=C TZ=UTC ps -p $PPID -o pid=,lstart="], { cwd: projectFolder });
       } catch (error) {
         throw new UnidentifiedSessionError(messageOf(error));
       }
@@ -56,7 +56,7 @@ export function claudeCodeHost($: EngineInterface, projectFolder: string): Host 
     async ownerPresence(owner) {
       let output: { exitCode: number; stdout: string; stderr: string };
       try {
-        output = await $.process.run(["env", "TZ=UTC", "ps", "-p", String(owner.processId), "-o", "lstart="], {
+        output = await $.process.run(["env", "LC_ALL=C", "TZ=UTC", "ps", "-p", String(owner.processId), "-o", "lstart="], {
           cwd: projectFolder,
         });
       } catch {
