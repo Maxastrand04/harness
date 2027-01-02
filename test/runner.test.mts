@@ -41,6 +41,18 @@ class CapturingHost implements Host {
   async loadSnapshot(): Promise<RunSnapshot | undefined> {
     return undefined;
   }
+  async thisOwner(): Promise<never> {
+    throw new Error("the fake host owns no run");
+  }
+
+  async ownerPresence(): Promise<never> {
+    throw new Error("the fake host owns no run");
+  }
+
+  async becomeOwner(): Promise<never> {
+    throw new Error("the fake host owns no run");
+  }
+
   async loadUnfinished(): Promise<RunSnapshot | undefined> {
     return undefined;
   }

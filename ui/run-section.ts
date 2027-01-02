@@ -1,4 +1,4 @@
-import type { IgnoredHookFailure, RunSnapshot, StationPart, StationState } from "../engine/snapshot.ts";
+import type { IgnoredHookFailure, Ownership, RunSnapshot, StationPart, StationState } from "../engine/snapshot.ts";
 import { PART_LOOKS, PROBLEM_COLOUR, SESSION_LABEL, STATION_LOOKS } from "./look.ts";
 import type { StationLook } from "./look.ts";
 import type { Row, Section } from "./section.ts";
@@ -7,13 +7,20 @@ import type { Row, Section } from "./section.ts";
  * Say what the pane shows about a run: a row per station, with indented rows
  * for the parts of its visit. An active station shows every part, any other
  * only the failing ones. Call it at every drawing, since a running row changes
- * every second.
+ * every second. A run another session owns shows only that, and one whose owner
+ * is gone shows its cut-off station as interrupted.
  *
  * @param run The folder's latest run, or `undefined` when it has had none.
  * @param now The time now, in milliseconds since the epoch.
+ * @param ownership Who owns the run, as this session sees it. Defaults to this session.
  * @returns The section to draw. Without a run, its one row says there is none.
  */
-export function runSection(run: RunSnapshot | undefined, now: number): Section {
+export function runSection(
+  run: RunSnapshot | undefined,
+  now: number,
+  ownership: Ownership = "this-session",
+): Section {
+  if (ownership !== "this-session") throw new Error("Not implemented");
   if (run === undefined) {
     return {
       title: "Harness",

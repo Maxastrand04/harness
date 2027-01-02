@@ -2,9 +2,9 @@ import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { setImmediate as turn } from "node:timers/promises";
 
-import type { Host, HostProcess, ProcessEnvironment } from "../host/host.ts";
+import type { Host, HostProcess, OwnerPresence, ProcessEnvironment } from "../host/host.ts";
 import type { AgentHook, HarnessHook, HarnessHookEntry, HookMoment, Outcome, StateMachine, StationDefinition, ValidatorDefinition } from "../engine/machine.ts";
-import type { PartState, RunProblem, RunSnapshot, RunStatus, StationPart } from "../engine/snapshot.ts";
+import type { PartState, RunOwner, RunProblem, RunSnapshot, RunStatus, StationPart } from "../engine/snapshot.ts";
 import type {
   DeniedCall,
   ResumeRequest,
@@ -155,6 +155,20 @@ class FakeHost implements Host {
   async loadUnfinished(): Promise<RunSnapshot | undefined> {
     const unfinished = [...this.snapshots.values()].find(({ status }) => status !== "ended");
     return unfinished === undefined ? undefined : structuredClone(unfinished);
+  }
+
+  /** Every fake host is the same session, so these tests meet no run of another one. */
+  async thisOwner(): Promise<RunOwner> {
+    return { processId: 1, startedAt: "Fri Jan  1 10:00:00 2027" };
+  }
+
+  async ownerPresence(): Promise<OwnerPresence> {
+    return "exists";
+  }
+
+  async becomeOwner(snapshot: RunSnapshot): Promise<boolean> {
+    await this.saveSnapshot(snapshot);
+    return true;
   }
 
   async sendProgress(snapshot: RunSnapshot): Promise<void> {

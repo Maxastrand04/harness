@@ -69,6 +69,19 @@ export const RETRY_TOOL: ToolSpec = {
   },
 };
 
+/** The tool the main agent takes over a run with once its owner is gone. Claude Code lists it as `mcp__harness__take_over`. */
+export const TAKE_OVER_TOOL: ToolSpec = {
+  name: "take_over",
+  description:
+    "Take over this project folder's unfinished run when the session that owned it is gone, so this session can act on it. Returns where the run stands, with its question or problem if it waits on one. A run that was cut off carries on by itself. If it is refused because another session owns the run, leave the run alone and tell the user.",
+  inputSchema: {
+    type: "object",
+    additionalProperties: false,
+    required: ["run"],
+    properties: { run: { type: "string", description: "The run's id, as the refusal gave it." } },
+  },
+};
+
 /** The tool the main agent ends an unfinished run with. Claude Code lists it as `mcp__harness__end`. */
 export const END_TOOL: ToolSpec = {
   name: "end",

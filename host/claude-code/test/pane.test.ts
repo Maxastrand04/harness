@@ -3,6 +3,7 @@ import type { Engine, MockClock } from "claude-code/testing";
 import type { EngineInterface, On, RenderInput } from "claude-code";
 import type { RunSnapshot, StationState } from "../../../engine/snapshot.ts";
 import { PANE_ID, PaneControl, drawPane, focusPane, togglePane } from "../pane.tsx";
+import { ProcessTable, answerRunPs, spawnedPs } from "./process-table.ts";
 
 // ---------------------------------------------------------------------------
 // The world beneath the mod. Each `claude` session works until the test ends
@@ -114,6 +115,8 @@ function world(on: On, env: Record<string, string> = { HOME: "/home/user" }): Wo
     config: CONFIGURED,
   };
   mock.env(on, env);
+  const processes = new ProcessTable();
+  answerRunPs(on, processes);
 
   on("tool.call", { tool: PING }, () => ({ result: {} }));
   on("session.start", (_, e) => ({ cwd: e.cwd }));
@@ -138,14 +141,18 @@ function world(on: On, env: Record<string, string> = { HOME: "/home/user" }): Wo
 
   on("store.get", (_, e) => {
     const { value, version } = it.store.get(e.key) ?? { value: undefined, version: 0 };
-    return { value: e.isVersioned === true ? { value, version } : value };
+    return e.isVersioned === true ? { value, version } : { value };
   });
   on("store.set", (_, e) => {
+    const held = it.store.get(e.key)?.version ?? 0;
+    if (e.ifVersion !== undefined && e.ifVersion !== held) return { value: { isSet: false, version: held } };
     put(it.store, e.key, e.value);
-    return { value: undefined };
+    return { value: e.ifVersion === undefined ? undefined : { isSet: true, version: held + 1 } };
   });
 
   on("process.spawn", async function* (_, e, next) {
+    const ps = spawnedPs(e, processes);
+    if (ps !== undefined) return yield* ps;
     if (e.argv.includes("--version")) {
       yield { stream: "stdout", text: "2.1.0 (Claude Code)\n" };
       return { value: { code: 0, signal: null } };
@@ -1206,7 +1213,11 @@ describe("the focused control on a new screen", () => {
   /** A pane in a folder whose latest run is the one given, if any. */
   function paneOn(run?: RunSnapshot) {
     const control = new PaneControl();
-    control.runs = { machines: async () => listed } as unknown as PaneControl["runs"];
+    const unfinished = run === undefined || run.status === "ended" ? undefined : { run, ownership: "this-session" };
+    control.runs = {
+      machines: async () => listed,
+      folderRun: async () => unfinished,
+    } as unknown as PaneControl["runs"];
     const element = () => null;
     const $ = {
       ui: { resolve: () => ({ Box: element, Text: element, Button: element, Input: element }), invalidate: () => {} },

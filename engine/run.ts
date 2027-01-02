@@ -29,6 +29,7 @@ import type {
   BrokenHook,
   CarriedFailure,
   IgnoredHookFailure,
+  Ownership,
   PartState,
   RunOutcome,
   RunProblem,
@@ -103,6 +104,28 @@ export interface RecoverRequest {
   readonly loadRunners: (machine: string) => Promise<RunnerTable>;
 }
 
+/** What `Engine.takeOver` needs to take over a run whose owner is gone. */
+export interface TakeOverRequest extends RecoverRequest {
+  /** The id of the run to take over. */
+  readonly id: string;
+}
+
+/** A run this session has just become the owner of. */
+export interface TakenOverRun {
+  /** The run as stored once it was taken over. */
+  readonly run: RunSnapshot;
+  /** The recovery that carries the run on, or `undefined` when it was halted or paused and waits as before. */
+  readonly recovering: ActiveRun | undefined;
+}
+
+/** The project folder's run that has not ended, and who owns it. */
+export interface FolderRun {
+  /** The run as last stored, by whichever session owns it. */
+  readonly run: RunSnapshot;
+  /** Who owns it, as this session sees it. */
+  readonly ownership: Ownership;
+}
+
 /** A run on its way, as the engine hands it over while its stations still work. */
 export interface ActiveRun {
   /** The run's id, which names it wherever it is stored, answered, ended or reported. */
@@ -141,7 +164,10 @@ export class Engine {
    * @param request The machine, its inputs and the runner table.
    * @returns The run's id and a promise of where the run stops, while its first station still works.
    * @throws {UnknownRunnerError} A station's runner or rerun runner is not in the runner table.
-   * @throws {RunInProgressError} The project folder has a run that has not ended. It holds that run's id.
+   * @throws {RunInProgressError} This session owns a run in the project folder that has not ended. It holds that run's id.
+   * @throws {RunOwnedElsewhereError} Another session owns a run in the project folder that has not ended.
+   * @throws {OwnerGoneError} The project folder's run has not ended and its owner is gone.
+   * @throws {UnidentifiedSessionError} The host cannot tell which process this session runs in.
    * @throws {MissingInputError} A required input the machine declares has no value.
    * @throws {UnknownInputError} An input has a value but the machine does not declare it.
    * @throws {InvalidInputNameError} The machine declares an input whose name cannot be an environment variable.
@@ -169,6 +195,9 @@ export class Engine {
    * @param request The run's id, the answer and the runner table.
    * @returns The run's id and a promise of where the run stops next, while its station works again.
    * @throws {NoHaltedRunError} No run has this id, or it is not waiting for an answer.
+   * @throws {RunOwnedElsewhereError} Another session owns the run.
+   * @throws {OwnerGoneError} The run's owner is gone, and it has to be taken over first.
+   * @throws {UnidentifiedSessionError} The host cannot tell which process this session runs in.
    * @throws {UnknownRunnerError} A station's runner or rerun runner is not in the runner table.
    * @throws {UnknownVersionControlError} A CI validator of the machine names a module the engine was not given.
    */
@@ -204,6 +233,9 @@ export class Engine {
    * @param request The run's id, whether to start the station over, and the runner table.
    * @returns The run's id and a promise of where the run stops next, while the step runs again.
    * @throws {NoPausedRunError} No run has this id, or it is not paused.
+   * @throws {RunOwnedElsewhereError} Another session owns the run.
+   * @throws {OwnerGoneError} The run's owner is gone, and it has to be taken over first.
+   * @throws {UnidentifiedSessionError} The host cannot tell which process this session runs in.
    * @throws {UnknownRunnerError} A station's runner or rerun runner is not in the runner table.
    * @throws {UnknownVersionControlError} A CI validator of the machine names a module the engine was not given.
    */
@@ -224,13 +256,13 @@ export class Engine {
   }
 
   /**
-   * Carry on the folder's run after the host died in the middle of a station.
-   * Call it once, when the host starts. Carries on from the unfinished part of
-   * the station's visit in the background, or pauses the run on a problem,
-   * saving and sending progress at every transition (ADR-0008).
+   * Take over the folder's run when its owner is gone, and carry it on when it
+   * was cut off in the middle of a station. Call it once, when the host starts.
+   * Saves and sends progress at every transition (ADR-0008, ADR-0038).
    *
    * @param request How to build the runner table.
-   * @returns The run's id and a promise of where the run stops next, or `undefined` when the folder has no run to recover.
+   * @returns The run's id and a promise of where the run stops next, or `undefined` when there is nothing to carry on.
+   * @throws {UnidentifiedSessionError} The host cannot tell which process this session runs in, and the folder has a run without an owner.
    */
   async recover(request: RecoverRequest): Promise<ActiveRun | undefined> {
     return this.inTurn(async () => {
@@ -265,6 +297,9 @@ export class Engine {
    * @param id The id of the run to end.
    * @returns Resolves once the run's processes have exited and the run is saved as stopped.
    * @throws {NoUnfinishedRunError} No run has this id, or it has already ended.
+   * @throws {RunOwnedElsewhereError} Another session owns the run.
+   * @throws {OwnerGoneError} The run's owner is gone, and it has to be taken over first.
+   * @throws {UnidentifiedSessionError} The host cannot tell which process this session runs in.
    */
   async end(id: string): Promise<void> {
     return this.inTurn(async () => {
@@ -273,6 +308,32 @@ export class Engine {
       if (run === undefined || run.status === "ended") throw new NoUnfinishedRunError(id);
       await record(stoppedSnapshot(run), this.host);
     });
+  }
+
+  /**
+   * Become the owner of a run whose owner is gone. Call it when the user or the
+   * main agent asks to take the run over. Carries a run that was cut off on, as
+   * `recover` does, and leaves a halted or paused one waiting.
+   *
+   * @param request The run's id, and how to build the runner table.
+   * @returns The run as stored, and its recovery when it had one.
+   * @throws {NoUnfinishedRunError} No run has this id, or it has already ended.
+   * @throws {RunOwnedElsewhereError} Another session owns the run, or took it over first.
+   * @throws {UnidentifiedSessionError} The host cannot tell which process this session runs in.
+   */
+  async takeOver(request: TakeOverRequest): Promise<TakenOverRun> {
+    throw new Error("Not implemented");
+  }
+
+  /**
+   * Look up the folder's unfinished run and who owns it, without changing it.
+   * Call it on a timer while another session may own the run, since no progress
+   * update arrives from there.
+   *
+   * @returns The run and its ownership, or `undefined` when the folder has no unfinished run.
+   */
+  async folderRun(): Promise<FolderRun | undefined> {
+    throw new Error("Not implemented");
   }
 
   /** Pause a run that cannot be recovered after the host died. */

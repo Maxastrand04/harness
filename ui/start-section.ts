@@ -11,6 +11,7 @@ export const PANE_LABELS = {
   retry: "Retry",
   startOver: "Start over",
   end: "End run",
+  takeOver: "Take over",
 } as const;
 
 /** One state machine the user can pick, as the pane lists it (ADR-0030). */

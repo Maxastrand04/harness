@@ -33,6 +33,18 @@ export function claudeCodeHost($: EngineInterface, projectFolder: string): Host 
       return stored?.status === "ended" ? undefined : stored;
     },
 
+    async thisOwner() {
+      throw new Error("Not implemented");
+    },
+
+    async ownerPresence() {
+      throw new Error("Not implemented");
+    },
+
+    async becomeOwner() {
+      throw new Error("Not implemented");
+    },
+
     async sendProgress(snapshot) {
       await showRun($, snapshot);
       if (snapshot.status === "running") return;

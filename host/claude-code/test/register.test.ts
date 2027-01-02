@@ -2,6 +2,7 @@ import { describe, expect, test } from "claude-code/testing";
 import type { Engine } from "claude-code/testing";
 import type { On } from "claude-code";
 import type { RunSnapshot } from "../../../engine/snapshot.ts";
+import { ProcessTable, answerRunPs, spawnedPs } from "./process-table.ts";
 
 // ---------------------------------------------------------------------------
 // The world beneath the mod: files, storage, session state, the chat, and a
@@ -67,6 +68,9 @@ function world(on: On, config: Json | string = globalConfig()): World {
   const it = new World();
   it.files.set(CONFIG, typeof config === "string" ? config : JSON.stringify(config));
 
+  const processes = new ProcessTable();
+  answerRunPs(on, processes);
+
   // A timer that is due at once fires, and any other waits for as long as the test lasts.
   on("clock.now", () => ({ value: 0 }));
   on("clock.sleep", (_, e, next) => due(e.ms, next.signal));
@@ -108,7 +112,7 @@ function world(on: On, config: Json | string = globalConfig()): World {
 
   on("store.get", (_, e) => {
     const { value, version } = it.store.get(e.key) ?? { value: undefined, version: 0 };
-    return { value: e.isVersioned === true ? { value, version } : value };
+    return e.isVersioned === true ? { value, version } : { value };
   });
   on("store.set", (_, e) => {
     if (it.storeBroken !== undefined) return { deny: it.storeBroken };
@@ -130,6 +134,8 @@ function world(on: On, config: Json | string = globalConfig()): World {
   });
 
   on("process.spawn", async function* (_, e, next) {
+    const ps = spawnedPs(e, processes);
+    if (ps !== undefined) return yield* ps;
     const child = unwrapped(e.argv, { ...it.variables, ...e.env });
     if (child.command !== "claude" || !it.claudeInstalled) {
       throw new Error(`failed to start: ENOENT: Executable not found in $PATH: "${child.command}"`);
@@ -344,11 +350,11 @@ describe("loading the mod", () => {
     expect(it.commands).toContain("harness");
   });
 
-  test("registers the start, answer, retry and end tools", async ($, on) => {
-    /** The main agent can call all four tools once the session has started. */
+  test("registers the start, answer, retry, end and take_over tools", async ($, on) => {
+    /** The main agent can call all five tools once the session has started. */
     const it = world(on);
     await open($);
-    expect([...it.tools].sort()).toEqual(["answer", "end", "retry", "start"]);
+    expect([...it.tools].sort()).toEqual(["answer", "end", "retry", "start", "take_over"]);
   });
 
   test("puts the folder's stored run back into session state", async ($, on) => {
@@ -1421,7 +1427,7 @@ describe("opening Claude Code after it died mid-station", () => {
     it.commands.length = 0;
     it.storeBroken = "the disk is full";
     await openAnew($, it);
-    expect(it.tools).toEqual(["start", "answer", "retry", "end"]);
+    expect([...it.tools].sort()).toEqual(["answer", "end", "retry", "start", "take_over"]);
     expect(it.commands).toEqual(["run", "harness"]);
     expect(it.messages.at(-1)).toContain("the disk is full");
   });
