@@ -33,7 +33,7 @@ One key with any modifiers held, such as `ctrl+h`, or a sequence of those presse
 _Avoid_: Hotkey, shortcut, keystroke
 
 **Main agent**:
-The agent the user chats with in the host, which can start, answer, retry and end runs and is told when one halts, pauses or ends.
+The agent the user chats with in the host, which can start, answer, retry, take over and end runs and is told when one halts, pauses or ends.
 _Avoid_: Orchestrator, chat agent, station (a station is a session the engine started)
 
 **Run**:

@@ -34,6 +34,9 @@ export const STATION_LOOKS: Readonly<Record<StationState, StationLook>> = {
   stopped: { symbols: ["■"], colour: YELLOW, word: "stopped" },
 };
 
+/** How the pane shows a station, or a part of its visit, that was running when the run's owner went away. */
+export const INTERRUPTED_LOOK: StationLook = { ...STATION_LOOKS.stopped, word: "interrupted" };
+
 /** What the pane calls the agent session's row, which has no name of its own. */
 export const SESSION_LABEL = "session";
 

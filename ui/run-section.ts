@@ -1,5 +1,5 @@
-import type { IgnoredHookFailure, Ownership, RunSnapshot, StationPart, StationState } from "../engine/snapshot.ts";
-import { PART_LOOKS, PROBLEM_COLOUR, SESSION_LABEL, STATION_LOOKS } from "./look.ts";
+import type { IgnoredHookFailure, Ownership, PartState, RunSnapshot, StationPart } from "../engine/snapshot.ts";
+import { INTERRUPTED_LOOK, PART_LOOKS, PROBLEM_COLOUR, SESSION_LABEL } from "./look.ts";
 import type { StationLook } from "./look.ts";
 import type { Row, Section } from "./section.ts";
 
@@ -20,76 +20,63 @@ export function runSection(
   now: number,
   ownership: Ownership = "this-session",
 ): Section {
-  if (run === undefined) {
-    return {
-      title: "Harness",
-      note: undefined,
-      rows: [{ symbol: undefined, colour: undefined, text: "No run in this folder", note: undefined }],
-    };
-  }
+  if (run === undefined) return messageSection("No run in this folder");
   if (ownership === "another-session") {
-    return {
-      title: "Harness",
-      note: undefined,
-      rows: [
-        {
-          symbol: undefined,
-          colour: undefined,
-          text: "Another session owns this run. Act on it in that session.",
-          note: undefined,
-        },
-      ],
-    };
+    return messageSection("Another session owns this run. Act on it in that session.");
   }
 
   const names = Object.keys(run.machine.stations);
   const done = names.filter((name) => run.stations[name] === "pass").length;
-  const gone = ownership === "gone";
+  const moment: Moment = { now, ownerGone: ownership === "gone" };
 
   return {
     title: run.machine.name,
     note: `${done} of ${names.length} done`,
-    rows: names.flatMap((name) => [
-      stationRow(name, run.stations[name] ?? "pending", run.enteredAt, now, gone),
-      ...childRows(run, name, now, gone),
-    ]),
+    rows: names.flatMap((name) => [stationRow(run, name, moment), ...childRows(run, name, moment)]),
   };
 }
 
-function childRows(run: RunSnapshot, station: string, now: number, gone: boolean): Row[] {
+/** What a row's look depends on beside its state. */
+interface Moment {
+  /** The time now, in milliseconds since the epoch. */
+  readonly now: number;
+  /** Whether the run's owner is gone, so nothing in the run is working. */
+  readonly ownerGone: boolean;
+}
+
+/** A section with one line of text and no run. */
+function messageSection(text: string): Section {
+  return { title: "Harness", note: undefined, rows: [{ symbol: undefined, colour: undefined, text, note: undefined }] };
+}
+
+function childRows(run: RunSnapshot, station: string, moment: Moment): Row[] {
   const parts = run.parts?.[station];
   if (parts === undefined) return (run.hookFailures?.[station] ?? []).map(hookFailureRow);
   const expanded = run.current === station && (run.status !== "ended" || run.outcome === "stopped");
   const visible = expanded ? parts : parts.filter((part) => part.state === "fail");
-  return visible.map((part) => partRow(part, now, gone));
+  return visible.map((part) => partRow(part, moment));
 }
 
-function partRow(part: StationPart, now: number, gone: boolean): Row {
+function partRow(part: StationPart, moment: Moment): Row {
   const label = part.kind === "session" ? SESSION_LABEL : part.name;
-  if (gone && part.state === "running") {
-    return { symbol: STATION_LOOKS.stopped.symbols[0], colour: STATION_LOOKS.stopped.colour, text: `  ${label}`, note: "interrupted" };
-  }
-  const look = PART_LOOKS[part.state];
-  return { symbol: symbolAt(look, now), colour: look.colour, text: `  ${label}`, note: look.word };
+  const look = lookOf(part.state, moment);
+  return { symbol: symbolAt(look, moment.now), colour: look.colour, text: `  ${label}`, note: look.word };
 }
 
 function hookFailureRow({ hook }: IgnoredHookFailure): Row {
   return { symbol: "✗", colour: PROBLEM_COLOUR, text: `  ${hook}`, note: "hook failed" };
 }
 
-function stationRow(
-  name: string,
-  state: StationState,
-  enteredAt: number | undefined,
-  now: number,
-  gone: boolean,
-): Row {
-  if (gone && state === "running") {
-    return { symbol: STATION_LOOKS.stopped.symbols[0], colour: STATION_LOOKS.stopped.colour, text: name, note: "interrupted" };
-  }
-  const look = STATION_LOOKS[state];
-  const note = state === "running" && enteredAt !== undefined ? `${look.word} ${formatElapsed(now - enteredAt)}` : look.word;
-  return { symbol: symbolAt(look, now), colour: look.colour, text: name, note };
+function stationRow({ stations, enteredAt }: RunSnapshot, name: string, moment: Moment): Row {
+  const look = lookOf(stations[name] ?? "pending", moment);
+  const isTimed = look === PART_LOOKS.running && enteredAt !== undefined;
+  const note = isTimed ? `${look.word} ${formatElapsed(moment.now - enteredAt)}` : look.word;
+  return { symbol: symbolAt(look, moment.now), colour: look.colour, text: name, note };
+}
+
+/** How a station or part in this state looks. Nothing works on a run whose owner is gone, so there a running one was cut off. */
+function lookOf(state: PartState, { ownerGone }: Moment): StationLook {
+  return ownerGone && state === "running" ? INTERRUPTED_LOOK : PART_LOOKS[state];
 }
 
 function symbolAt({ symbols }: StationLook, now: number): string | undefined {

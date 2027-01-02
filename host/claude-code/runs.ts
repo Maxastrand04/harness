@@ -6,6 +6,7 @@ import { messageOf } from "../../engine/message.ts";
 import { Engine } from "../../engine/run.ts";
 import type { FolderRun } from "../../engine/run.ts";
 import type { RunSnapshot } from "../../engine/snapshot.ts";
+import type { RunnerTable } from "../../runner/runner.ts";
 import { runnerTable } from "../../runner/table.ts";
 import { VERSION_CONTROLS } from "../../vc/table.ts";
 import { ConfigProblemsError } from "../errors/config-problems.ts";
@@ -13,7 +14,7 @@ import type { Host } from "../host.ts";
 
 /**
  * The one way into the engine for everything in the mod that starts, answers,
- * retries, recovers or ends a run, such as the slash command, the agent tools
+ * retries, recovers, takes over or ends a run, such as the slash command, the agent tools
  * and the pane. Holds the session's one engine (ADR-0024).
  */
 export class Runs {
@@ -73,6 +74,7 @@ export class Runs {
    * @throws {NoHaltedRunError} No run has this id, or it is not waiting for an answer.
    * @throws {RunOwnedElsewhereError} Another session owns the run.
    * @throws {OwnerGoneError} The run's owner is gone, and it has to be taken over first.
+   * @throws {UnidentifiedSessionError} The process this session runs in could not be identified.
    * @throws {ConfigProblemsError} The config has problems, or no longer defines the run's state machine.
    */
   async answer(id: string, answer: string): Promise<void> {
@@ -97,6 +99,7 @@ export class Runs {
    * @throws {NoPausedRunError} No run has this id, or it is not paused.
    * @throws {RunOwnedElsewhereError} Another session owns the run.
    * @throws {OwnerGoneError} The run's owner is gone, and it has to be taken over first.
+   * @throws {UnidentifiedSessionError} The process this session runs in could not be identified.
    * @throws {ConfigProblemsError} The config has problems, or no longer defines the run's state machine.
    */
   async retry(id: string, startOver: boolean): Promise<void> {
@@ -113,16 +116,15 @@ export class Runs {
 
   /**
    * Take over the project folder's run when its owner is gone, and carry it on
-   * when one of its stations was cut off. Call it once, when the session starts. Reads the runner
-   * settings from the config again (ADR-0027), then leaves the run working in
-   * the background.
+   * when one of its stations was cut off. Call it once, when the session starts.
+   * Reads the runner settings from the config again (ADR-0027), then leaves the
+   * run working in the background.
    *
    * @returns Resolves once the run is working again or paused, or at once when there is nothing to recover.
+   * @throws {UnidentifiedSessionError} The run's owner is gone, and the process this session runs in could not be identified.
    */
   async recover(): Promise<void> {
-    const active = await this.engine.recover({
-      loadRunners: async (machine) => runnerTable((await this.configFor(machine)).runners),
-    });
+    const active = await this.engine.recover({ loadRunners: (machine) => this.runnersFor(machine) });
     if (active !== undefined) this.watch(active.finished);
   }
 
@@ -134,6 +136,7 @@ export class Runs {
    * @throws {NoUnfinishedRunError} No run has this id, or it has already ended.
    * @throws {RunOwnedElsewhereError} Another session owns the run.
    * @throws {OwnerGoneError} The run's owner is gone, and it has to be taken over first.
+   * @throws {UnidentifiedSessionError} The process this session runs in could not be identified.
    */
   async end(id: string): Promise<void> {
     await this.engine.end(id);
@@ -153,7 +156,7 @@ export class Runs {
   async takeOver(id: string): Promise<RunSnapshot> {
     const { run, recovering } = await this.engine.takeOver({
       id,
-      loadRunners: async (machine) => runnerTable((await this.configFor(machine)).runners),
+      loadRunners: (machine) => this.runnersFor(machine),
     });
     if (recovering !== undefined) this.watch(recovering.finished);
     return run;
@@ -175,6 +178,11 @@ export class Runs {
    */
   async machines(): Promise<ListResult> {
     return listMachines(this.host);
+  }
+
+  /** Build the runner table from the config as it is now, or throw the config's problems. */
+  private async runnersFor(machine: string): Promise<RunnerTable> {
+    return runnerTable((await this.configFor(machine)).runners);
   }
 
   /** Load the config for a state machine, or throw its problems. */

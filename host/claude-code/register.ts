@@ -13,10 +13,9 @@ const NOT_STARTED = "Harness session has not started";
 
 /**
  * Load the harness into a Claude Code session. Claude Code calls it when the
- * mod loads. Once the session starts, it restores the folder's stored run,
- * recovers it when a station was cut off, and registers the harness's commands
- * and agent tools. It draws the pane, which also starts runs, answers halts and
- * retries or ends paused runs.
+ * mod loads. Once the session starts, it restores the folder's stored run, takes
+ * it over when its owner is gone, and registers the harness's commands and agent
+ * tools. It draws the pane, which also acts on runs.
  *
  * @param on Adds a hook to the session.
  * @returns Nothing.
@@ -33,7 +32,7 @@ export const register: Register = (on) => {
     control.runs = runs;
     control.chords = await loadKeybindings(host, (text) => void $.ui.toast(text));
     await restoreRun($, projectFolder);
-    if ((await $.env.get("HARNESS_CHILD")) !== "1") {
+    if (!(await isStationSession($))) {
       try {
         await runs.recover();
       } catch (error) {
@@ -110,7 +109,7 @@ export const register: Register = (on) => {
   );
 
   on("tool.call", { tool: "mcp__harness__take_over" }, async ($, e) => {
-    if ((await $.env.get("HARNESS_CHILD")) === "1") {
+    if (await isStationSession($)) {
       return { deny: "A station's own agent session cannot take over a run." };
     }
     return toolResult(runs, async (started) => {
@@ -127,6 +126,11 @@ export const register: Register = (on) => {
     });
   });
 };
+
+/** Whether this is a station's own agent session, which `startProcess` marks and which must never own a run. */
+async function isStationSession($: EngineInterface): Promise<boolean> {
+  return (await $.env.get("HARNESS_CHILD")) === "1";
+}
 
 /** Start a run, clear pane state and open the pane on it. A refused start opens nothing. */
 async function startInPane(
