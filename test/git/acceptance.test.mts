@@ -381,6 +381,17 @@ describe("refusing a worktree", { concurrency: true }, () => {
     await assert.rejects(it.open("login"), WorktreeFailedError);
     assert.equal(await readFile(file, "utf8"), "another shop's work");
   });
+
+  test("without leaving a new one behind when a checkout hook fails", async (t) => {
+    /** Git keeps the folder it made when the repo's own hook then refuses. */
+    const it = await bench(t);
+    await it.git(it.project, "branch", "login");
+    const hook = join(it.project, ".git", "hooks", "post-checkout");
+    await it.write(hook, "#!/bin/sh\nexit 1\n");
+    await chmod(hook, 0o755);
+    await assert.rejects(it.open("login"), WorktreeFailedError);
+    assert.equal(existsSync(it.worktree("login")), false);
+  });
 });
 
 describe("undoing an opened worktree", { concurrency: true }, () => {
