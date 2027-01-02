@@ -1653,6 +1653,56 @@ describe("owning a run in Claude Code", () => {
   });
 });
 
+/** Call one of the mod's tools and give back its result as Claude Code receives it. */
+async function resultOf($: Engine, tool: string, input: Json): Promise<unknown> {
+  const answer = (await $.tool.call({ tool: `mcp__harness__${tool}`, ...input })) as Json;
+  await settle($);
+  return answer["result"];
+}
+
+describe("what the harness tools reply", () => {
+  test("start replies with a text holding the run's id", async ($, on) => {
+    /** The main agent reads which run it started. */
+    const it = world(on);
+    it.scripts.push(works());
+    await open($);
+    const result = await resultOf($, "start", { machine: "quick" });
+    expect(result).toEqual(expect.stringContaining(it.run?.id ?? "no run"));
+  });
+
+  for (const [tool, done, script, input] of [
+    ["answer", "answered", asks("Keep it?"), { answer: "yes" }],
+    ["retry", "retried", cannotStart(), {}],
+    ["end", "ended", works(), {}],
+  ] as const) {
+    test(`${tool} replies with a text saying which run it ${done}`, async ($, on) => {
+      /** The main agent reads what was done to which run. */
+      const it = world(on);
+      it.scripts.push(script);
+      await open($);
+      const run = await started($, it);
+      const result = await resultOf($, tool, { run, ...input });
+      expect(result).toEqual(expect.stringMatching(new RegExp(`${done} run ${run}`, "i")));
+    });
+  }
+
+  test("take_over replies with a text holding the run's id, status and station", async ($, on) => {
+    /** The main agent reads where the run it took over stands. */
+    await openThenOwnerGoes($, on, othersRun("halted"));
+    const result = await resultOf($, "take_over", { run: "run-1" });
+    for (const part of ["run-1", "halted", "build"]) expect(result).toEqual(expect.stringContaining(part));
+  });
+
+  for (const [status, waitsOn] of [["halted", "Keep it?"], ["paused", PROBLEM_PRINTED]] as const) {
+    test(`take_over puts what a ${status} run waits on in its text`, async ($, on) => {
+      /** The question or problem is part of the text reply. */
+      await openThenOwnerGoes($, on, othersRun(status));
+      const result = await resultOf($, "take_over", { run: "run-1" });
+      expect(result).toEqual(expect.stringContaining(waitsOn));
+    });
+  }
+});
+
 const OWNED_TOOLS = [
   ["start", "running", { machine: "quick" }],
   ["answer", "halted", { run: "run-1", answer: "yes" }],

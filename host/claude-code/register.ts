@@ -66,8 +66,7 @@ export const register: Register = (on) => {
   on("command.run", { command: RUN_COMMAND.name }, async ($, e) => {
     if (runs === undefined) return { text: NOT_STARTED };
     try {
-      const id = await startInPane($, runs, parseRunCommand(e.args ?? ""), control);
-      return { text: `Started run ${id}` };
+      return { text: await startInPane($, runs, parseRunCommand(e.args ?? ""), control) };
     } catch (error) {
       return { text: messageOf(error) };
     }
@@ -80,8 +79,7 @@ export const register: Register = (on) => {
         branch?: string;
         inputs?: Readonly<Record<string, string>>;
       };
-      const id = await startInPane($, started, { machine, branch, inputs }, control);
-      return { id };
+      return startInPane($, started, { machine, branch, inputs }, control);
     }),
   );
 
@@ -90,7 +88,7 @@ export const register: Register = (on) => {
       const { run, answer } = e as unknown as { run: string; answer: string };
       await started.answer(run, answer);
       control.reset();
-      return { ok: true };
+      return `Answered run ${run}`;
     }),
   );
 
@@ -99,7 +97,7 @@ export const register: Register = (on) => {
       const { run, startOver = false } = e as unknown as { run: string; startOver?: boolean };
       await started.retry(run, startOver);
       control.reset();
-      return { ok: true };
+      return `Retried run ${run}`;
     }),
   );
 
@@ -108,7 +106,7 @@ export const register: Register = (on) => {
       const { run } = e as unknown as { run: string };
       await started.end(run);
       control.reset();
-      return { ok: true };
+      return `Ended run ${run}`;
     }),
   );
 
@@ -120,13 +118,12 @@ export const register: Register = (on) => {
       const { run } = e as unknown as { run: string };
       const snapshot = await started.takeOver(run);
       control.reset();
-      return {
-        id: snapshot.id,
-        status: snapshot.status,
-        station: snapshot.current,
-        ...(snapshot.question !== undefined ? { question: snapshot.question } : {}),
-        ...(snapshot.problem !== undefined ? { problem: snapshot.problem } : {}),
-      };
+      const { id, status, current, question, problem } = snapshot;
+      return [
+        `Took over run ${id}. It is ${status} at station "${current}".`,
+        ...(question === undefined ? [] : [`Question: ${question}`]),
+        ...(problem === undefined ? [] : [`Problem at step "${problem.step}": ${problem.printed}`]),
+      ].join("\n");
     });
   });
 };
@@ -136,7 +133,7 @@ async function isStationSession($: EngineInterface): Promise<boolean> {
   return (await $.env.get("HARNESS_CHILD")) === "1";
 }
 
-/** Start a run, clear pane state and open the pane on it. A refused start opens nothing. */
+/** Start a run, open a cleared pane on it and say which run started. A refused start opens nothing. */
 async function startInPane(
   $: EngineInterface,
   runs: Runs,
@@ -149,14 +146,14 @@ async function startInPane(
   const id = await runs.start(request);
   control.reset();
   await openPane($);
-  return id;
+  return `Started run ${id}`;
 }
 
-/** What a tool call gives the main agent: what the work returned, or why it was refused. */
-async function toolResult<T>(
+/** What a tool call gives the main agent: the work's reply, or why it was refused. */
+async function toolResult(
   runs: Runs | undefined,
-  work: (runs: Runs) => Promise<T>,
-): Promise<{ result: T } | { deny: string }> {
+  work: (runs: Runs) => Promise<string>,
+): Promise<{ result: string } | { deny: string }> {
   if (runs === undefined) return { deny: NOT_STARTED };
   try {
     return { result: await work(runs) };
