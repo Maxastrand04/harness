@@ -490,6 +490,13 @@ describe("starting a run with /run", () => {
     expect(await type($, "")).toMatch(/full.*quick.*once/s);
   });
 
+  test("gives the start the branch named", async ($, on) => {
+    /** With worktrees off the refusal names the branch, which shows it got there. */
+    world(on);
+    await open($);
+    expect(await type($, "quick --branch login")).toMatch(/"login".*worktrees are off/);
+  });
+
   test("prints why a run was refused", async ($, on) => {
     /** A refusal from the engine reaches the user who typed the command. */
     world(on);
@@ -523,6 +530,14 @@ describe("starting a run with the start tool", () => {
     await open($);
     await started($, it, "full", { ticket: "42" });
     expect(it.sessions[0]?.variables["HARNESS_INPUT_TICKET"]).toBe("42");
+  });
+
+  test("gives the start the branch named", async ($, on) => {
+    /** The main agent can name a branch too. */
+    world(on);
+    await open($);
+    const reply = await call($, "start", { machine: "quick", branch: "login" });
+    expect(reply).toEqual({ failed: true, text: expect.stringMatching(/login.*worktrees are off/) });
   });
 
   test("refuses a run without a required input", async ($, on) => {

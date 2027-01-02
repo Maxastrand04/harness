@@ -81,6 +81,29 @@ describe("the pane's view of a paused run", () => {
   });
 });
 
+describe("the start form with worktrees on", () => {
+  const ticketed = { name: "ticketed", stations: ["build"], inputs: { ticket: { required: true } } };
+
+  test("asks for the branch first", () => {
+    /** The branch decides where the run works, so it comes before the inputs. */
+    assert.deepEqual(
+      formFields(ticketed, true).map(({ kind, name }) => [kind, name]),
+      [["branch", "branch"], ["input", "ticket"]],
+    );
+  });
+
+  test("marks the branch as required", () => {
+    /** The user knows before pressing Start. */
+    assert.match(formFields(ticketed, true).find(({ kind }) => kind === "branch")?.label ?? "", /required/);
+  });
+
+  test("keeps the branch apart from an input called branch", () => {
+    /** Both fields show, and can be told apart. */
+    const machine = { ...ticketed, inputs: { branch: { required: false } } };
+    assert.deepEqual(formFields(machine, true).map(({ kind }) => kind), ["branch", "input"]);
+  });
+});
+
 describe("the start form with worktrees off", () => {
   test("asks for the state machine's inputs alone", () => {
     /** A start takes no branch then. */

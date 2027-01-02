@@ -87,6 +87,12 @@ describe("the run's section", () => {
     );
   });
 
+  test("shows the worktree's name above the title", () => {
+    /** The user can tell which branch the run works on. */
+    const folder = { path: "/home/user/.harness/worktrees/shop/login", worktree: "login" };
+    assert.equal(runSection(runWith({ build: "running" }, { folder }), ENTERED).above, "login");
+  });
+
   test("shows nothing above the title for a run in the project folder", () => {
     /** Only a worktree has a name worth showing. */
     assert.equal(runSection(runWith({ build: "running" }), ENTERED).above, undefined);

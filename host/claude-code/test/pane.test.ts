@@ -178,6 +178,8 @@ function world(on: On, env: Record<string, string> = { HOME: "/home/user" }): Wo
   on("process.spawn", async function* (_, e, next) {
     const ps = spawnedPs(e, it.processes);
     if (ps !== undefined) return yield* ps;
+    // The folder has no git to run.
+    if (e.argv.includes("git")) throw new Error("failed to start: ENOENT");
     if (e.argv.includes("--version")) {
       yield { stream: "stdout", text: "2.1.0 (Claude Code)\n" };
       return { value: { code: 0, signal: null } };
@@ -395,6 +397,13 @@ describe("drawing the pane", () => {
     /** The station the run entered is the one that runs. */
     await withRun($, on);
     expect(await shown(await mountPane($))).toMatch(/build\s*running/);
+  });
+
+  test("shows the worktree's name above the state machine's", async ($, on) => {
+    /** The user can tell which branch the open run works on. */
+    const folder = { path: "/home/user/.harness/worktrees/shop/login", worktree: "login" };
+    await withStoredRun($, on, runWith({ build: "halt" }, { folder, status: "halted", question: "Which database?" }));
+    expect(await shown(await mountPane($))).toMatch(/login[\s\S]*full/);
   });
 
   test("shows the state machine's name", async ($, on) => {
@@ -659,6 +668,50 @@ describe("starting a run from the pane", () => {
       ]);
     });
   }
+
+  /** The start form of a project with worktrees on. */
+  async function onWorktrees($: Engine, on: On): Promise<{ it: World; pane: Pane }> {
+    const { it, pane } = await listed($, on);
+    it.repoConfig = '{ "worktrees": true }';
+    await press($, pane, "machine:ticketed");
+    return { it, pane };
+  }
+
+  test("shows a branch field when the project has worktrees on", async ($, on) => {
+    /** The user can start a run from the pane alone. */
+    const { pane } = await onWorktrees($, on);
+    expect(await pane.find({ key: "branch" })).toBeDefined();
+  });
+
+  test("gives the branch field the focus", async ($, on) => {
+    /** It is the first thing to fill in. */
+    const { pane } = await onWorktrees($, on);
+    expect((await pane.find({ key: "branch" }))?.props["autoFocus"]).toBe(true);
+  });
+
+  test("says that a branch is needed when it is left empty", async ($, on) => {
+    /** The user sees what to fix without leaving the form. */
+    const { pane } = await onWorktrees($, on);
+    await press($, pane, "start");
+    expect(await shown(pane)).toMatch(/needs\s+a\s+branch/);
+  });
+
+  test("keeps the branch typed after a refusal", async ($, on) => {
+    /** The user corrects the name instead of typing it again. */
+    const { pane } = await onWorktrees($, on);
+    await fill($, pane, "branch", "login");
+    await press($, pane, "start");
+    expect((await pane.find({ key: "branch" }))?.props["value"]).toBe("login");
+  });
+
+  test("gives the start the branch typed", async ($, on) => {
+    /** The setting goes off while the form is open, and the refusal names the branch typed. */
+    const { it, pane } = await onWorktrees($, on);
+    await fill($, pane, "branch", "login");
+    it.repoConfig = undefined;
+    await press($, pane, "start");
+    expect(await shown(pane)).toMatch(/"login"[\s\S]*worktrees\s+are\s+off/);
+  });
 
   test("marks a required input", async ($, on) => {
     const { pane } = await listed($, on);

@@ -202,7 +202,7 @@ describe("moving in the pane", () => {
     expect(keys.passed.map(({ action }) => action)).toEqual(["history:previous"]);
   });
 
-  for (const [field, button] of [["answer", "send-answer"], ["input:ticket", "start"]] as const) {
+  for (const [field, button] of [["answer", "send-answer"], ["input:ticket", "start"], ["branch", "start"]] as const) {
     test(`escape in ${field} moves to ${button}`, async () => {
       const keys = keyboard();
       keys.control.focused = field;
