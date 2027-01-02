@@ -151,11 +151,11 @@ async function startInPane(
   return id;
 }
 
-/** What a tool call gives the main agent: what the work returned, or why it was refused. */
-async function toolResult<T>(
+/** What a tool call gives the main agent: the work's reply, or why it was refused. */
+async function toolResult(
   runs: Runs | undefined,
-  work: (runs: Runs) => Promise<T>,
-): Promise<{ result: T } | { deny: string }> {
+  work: (runs: Runs) => Promise<string>,
+): Promise<{ result: string } | { deny: string }> {
   if (runs === undefined) return { deny: NOT_STARTED };
   try {
     return { result: await work(runs) };
