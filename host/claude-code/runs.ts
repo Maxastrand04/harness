@@ -151,7 +151,12 @@ export class Runs {
    * @throws {UnidentifiedSessionError} The process this session runs in could not be identified.
    */
   async takeOver(id: string): Promise<RunSnapshot> {
-    throw new Error("Not implemented");
+    const { run, recovering } = await this.engine.takeOver({
+      id,
+      loadRunners: async (machine) => runnerTable((await this.configFor(machine)).runners),
+    });
+    if (recovering !== undefined) this.watch(recovering.finished);
+    return run;
   }
 
   /**
@@ -160,7 +165,7 @@ export class Runs {
    * @returns The run and its ownership, or `undefined` when the folder has no unfinished run.
    */
   async folderRun(): Promise<FolderRun | undefined> {
-    throw new Error("Not implemented");
+    return this.engine.folderRun();
   }
 
   /**

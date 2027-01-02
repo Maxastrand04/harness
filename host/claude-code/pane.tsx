@@ -1,7 +1,7 @@
 import type { EngineInterface, RenderElement, RenderInput } from "claude-code";
 import type { ConfigProblem, ListResult, MachineSummary } from "../../engine/config.ts";
 import { messageOf } from "../../engine/message.ts";
-import type { RunSnapshot } from "../../engine/snapshot.ts";
+import type { Ownership, RunSnapshot } from "../../engine/snapshot.ts";
 import { PROBLEM_COLOUR, STATION_LOOKS } from "../../ui/look.ts";
 import { runSection } from "../../ui/run-section.ts";
 import type { Row } from "../../ui/section.ts";
@@ -95,9 +95,9 @@ async function harnessPane($: EngineInterface) {
  * @param $ The session's mod interface.
  * @returns Nothing. The ticking lasts as long as the session.
  */
-export function keepTimerTicking($: EngineInterface): void {
+export function keepTimerTicking($: EngineInterface, control?: PaneControl): void {
   $.clock.every(1_000, async () => {
-    if (hasRunningStation(await currentRun($))) $.ui.invalidate("ui.render");
+    if (hasRunningStation(await currentRun($)) || control?.watchingOther) $.ui.invalidate("ui.render");
   });
 }
 
@@ -129,6 +129,8 @@ export class PaneControl {
   readonly shownWarnings = new Set<string>();
   /** Whether a start, answer, retry or end request from the pane is currently in flight. */
   busy = false;
+  /** Whether the pane is currently showing a run that belongs to another session or whose owner is gone. */
+  watchingOther = false;
 
   /**
    * Note which screen is drawn. Claude Code gives a new screen's first control
@@ -178,10 +180,32 @@ export async function drawPane(
 ): Promise<RenderElement> {
   const elements = await $.ui.resolve(e);
   const { Box } = elements;
-  const run = await currentRun($);
+  const folder = await control.runs?.folderRun();
+  const cached = await currentRun($);
+  const ownership: Ownership = folder?.ownership ?? "this-session";
+  const run =
+    folder !== undefined
+      ? folder.run
+      : control.runs === undefined || cached?.status === "ended"
+        ? cached
+        : undefined;
+  control.watchingOther = folder !== undefined && ownership !== "this-session";
   const part: PartProps = { elements, control, redraw: () => void $.ui.invalidate("ui.render") };
-  const progress = <Progress elements={elements} run={run} now={await $.clock.now()} />;
+  const progress = <Progress elements={elements} run={run} now={await $.clock.now()} ownership={ownership} />;
 
+  if (run !== undefined && ownership === "another-session") {
+    control.showing("other-session", undefined);
+    return progress;
+  }
+  if (run !== undefined && ownership === "gone") {
+    control.showing("owner-gone", "take-over");
+    return (
+      <Box flexDirection="column">
+        {progress}
+        <TakeOverForm {...part} run={run} />
+      </Box>
+    );
+  }
   if (run?.status === "running") {
     control.showing("running", undefined);
     return progress;
@@ -252,9 +276,19 @@ async function attempt({ control, redraw }: PartProps, work: () => Promise<unkno
   redraw();
 }
 
-function Progress({ elements, run, now }: { elements: Elements; run: RunSnapshot | undefined; now: number }): RenderElement {
+function Progress({
+  elements,
+  run,
+  now,
+  ownership = "this-session",
+}: {
+  elements: Elements;
+  run: RunSnapshot | undefined;
+  now: number;
+  ownership?: Ownership;
+}): RenderElement {
   const { Box, Text } = elements;
-  const section = runSection(run, now);
+  const section = runSection(run, now, ownership);
   return (
     <Box flexDirection="column">
       <Box gap={1}>
@@ -272,6 +306,23 @@ function Progress({ elements, run, now }: { elements: Elements; run: RunSnapshot
 function hotkeyOf(control: PaneControl, action: Action): string | undefined {
   const chord = control.chords[action];
   return chord?.length === 1 ? chord[0].key : undefined;
+}
+
+/** The button that takes over a run whose owner is gone. */
+function TakeOverForm({ run, ...part }: PartProps & { run: RunSnapshot }): RenderElement {
+  const { elements, control } = part;
+  const { Box, Button } = elements;
+  return (
+    <Box flexDirection="column">
+      <Refusal elements={elements} control={control} />
+      <Button
+        key="take-over"
+        label={PANE_LABELS.takeOver}
+        autoFocus
+        onPress={() => void attempt(part, () => control.runs?.takeOver(run.id))}
+      />
+    </Box>
+  );
 }
 
 /** The button that leads from an ended run to the list of state machines. */

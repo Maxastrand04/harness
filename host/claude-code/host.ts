@@ -1,6 +1,8 @@
 import type { EngineInterface } from "claude-code";
-import type { RunSnapshot } from "../../engine/snapshot.ts";
+import { messageOf } from "../../engine/message.ts";
+import type { RunOwner, RunSnapshot } from "../../engine/snapshot.ts";
 import { MissingFileError } from "../errors/missing-file.ts";
+import { UnidentifiedSessionError } from "../errors/unidentified-session.ts";
 import type { Host } from "../host.ts";
 import { runMessage, tellMainAgent } from "./message.ts";
 import { isNotFound } from "./not-found.ts";
@@ -18,6 +20,7 @@ import { showRun } from "./state.ts";
  * @returns The host for that folder.
  */
 export function claudeCodeHost($: EngineInterface, projectFolder: string): Host {
+  let cachedOwner: RunOwner | undefined;
   return {
     async saveSnapshot(snapshot) {
       await $.store.set(storeKey(projectFolder), snapshot);
@@ -34,15 +37,58 @@ export function claudeCodeHost($: EngineInterface, projectFolder: string): Host 
     },
 
     async thisOwner() {
-      throw new Error("Not implemented");
+      if (cachedOwner !== undefined) return { ...cachedOwner };
+      let output: { exitCode: number; stdout: string; stderr: string };
+      try {
+        output = await $.process.run(["sh", "-c", "TZ=UTC ps -p $PPID -o pid=,lstart="], { cwd: projectFolder });
+      } catch (error) {
+        throw new UnidentifiedSessionError(messageOf(error));
+      }
+      if (output.exitCode !== 0) {
+        throw new UnidentifiedSessionError(output.stderr.trim() || output.stdout.trim() || `ps exited with ${output.exitCode}`);
+      }
+      const match = /^(\d+)\s+(.+)$/.exec(output.stdout.trim());
+      if (match === null) throw new UnidentifiedSessionError(`unexpected ps output: ${output.stdout.trim()}`);
+      cachedOwner = { processId: Number(match[1]), startedAt: match[2]!.trim() };
+      return { ...cachedOwner };
     },
 
-    async ownerPresence() {
-      throw new Error("Not implemented");
+    async ownerPresence(owner) {
+      let output: { exitCode: number; stdout: string; stderr: string };
+      try {
+        output = await $.process.run(["env", "TZ=UTC", "ps", "-p", String(owner.processId), "-o", "lstart="], {
+          cwd: projectFolder,
+        });
+      } catch {
+        return "unknown";
+      }
+      if (output.exitCode !== 0) return output.stderr.trim() === "" ? "gone" : "unknown";
+      const startedAt = output.stdout.trim();
+      if (startedAt === "") return "gone";
+      return startedAt === owner.startedAt ? "exists" : "gone";
     },
 
-    async becomeOwner() {
-      throw new Error("Not implemented");
+    async becomeOwner(snapshot, seen) {
+      const key = storeKey(projectFolder);
+      const entry = (await ($.store.get as (k: string, opts: { isVersioned: true }) => Promise<{ value: unknown; version: number }>)(
+        key,
+        { isVersioned: true },
+      ));
+      const current = entry.value as RunSnapshot | undefined;
+      const unfinished = current?.status === "ended" ? undefined : current;
+      if (
+        unfinished?.id !== seen?.id ||
+        unfinished?.owner?.processId !== seen?.owner?.processId ||
+        unfinished?.owner?.startedAt !== seen?.owner?.startedAt
+      ) {
+        return false;
+      }
+      const result = await (
+        $.store.set as (k: string, v: unknown, opts: { ifVersion: number }) => Promise<{ isSet: boolean; version: number }>
+      )(key, snapshot, { ifVersion: entry.version });
+      if (!result.isSet) return false;
+      await showRun($, snapshot);
+      return true;
     },
 
     async sendProgress(snapshot) {

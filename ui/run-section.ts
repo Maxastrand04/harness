@@ -20,7 +20,6 @@ export function runSection(
   now: number,
   ownership: Ownership = "this-session",
 ): Section {
-  if (ownership !== "this-session") throw new Error("Not implemented");
   if (run === undefined) {
     return {
       title: "Harness",
@@ -28,31 +27,49 @@ export function runSection(
       rows: [{ symbol: undefined, colour: undefined, text: "No run in this folder", note: undefined }],
     };
   }
+  if (ownership === "another-session") {
+    return {
+      title: "Harness",
+      note: undefined,
+      rows: [
+        {
+          symbol: undefined,
+          colour: undefined,
+          text: "Another session owns this run. Act on it in that session.",
+          note: undefined,
+        },
+      ],
+    };
+  }
 
   const names = Object.keys(run.machine.stations);
   const done = names.filter((name) => run.stations[name] === "pass").length;
+  const gone = ownership === "gone";
 
   return {
     title: run.machine.name,
     note: `${done} of ${names.length} done`,
     rows: names.flatMap((name) => [
-      stationRow(name, run.stations[name] ?? "pending", run.enteredAt, now),
-      ...childRows(run, name, now),
+      stationRow(name, run.stations[name] ?? "pending", run.enteredAt, now, gone),
+      ...childRows(run, name, now, gone),
     ]),
   };
 }
 
-function childRows(run: RunSnapshot, station: string, now: number): Row[] {
+function childRows(run: RunSnapshot, station: string, now: number, gone: boolean): Row[] {
   const parts = run.parts?.[station];
   if (parts === undefined) return (run.hookFailures?.[station] ?? []).map(hookFailureRow);
   const expanded = run.current === station && (run.status !== "ended" || run.outcome === "stopped");
   const visible = expanded ? parts : parts.filter((part) => part.state === "fail");
-  return visible.map((part) => partRow(part, now));
+  return visible.map((part) => partRow(part, now, gone));
 }
 
-function partRow(part: StationPart, now: number): Row {
-  const look = PART_LOOKS[part.state];
+function partRow(part: StationPart, now: number, gone: boolean): Row {
   const label = part.kind === "session" ? SESSION_LABEL : part.name;
+  if (gone && part.state === "running") {
+    return { symbol: STATION_LOOKS.stopped.symbols[0], colour: STATION_LOOKS.stopped.colour, text: `  ${label}`, note: "interrupted" };
+  }
+  const look = PART_LOOKS[part.state];
   return { symbol: symbolAt(look, now), colour: look.colour, text: `  ${label}`, note: look.word };
 }
 
@@ -60,7 +77,16 @@ function hookFailureRow({ hook }: IgnoredHookFailure): Row {
   return { symbol: "✗", colour: PROBLEM_COLOUR, text: `  ${hook}`, note: "hook failed" };
 }
 
-function stationRow(name: string, state: StationState, enteredAt: number | undefined, now: number): Row {
+function stationRow(
+  name: string,
+  state: StationState,
+  enteredAt: number | undefined,
+  now: number,
+  gone: boolean,
+): Row {
+  if (gone && state === "running") {
+    return { symbol: STATION_LOOKS.stopped.symbols[0], colour: STATION_LOOKS.stopped.colour, text: name, note: "interrupted" };
+  }
   const look = STATION_LOOKS[state];
   const note = state === "running" && enteredAt !== undefined ? `${look.word} ${formatElapsed(now - enteredAt)}` : look.word;
   return { symbol: symbolAt(look, now), colour: look.colour, text: name, note };

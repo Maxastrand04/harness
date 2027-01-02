@@ -7,7 +7,7 @@ import { tellMainAgent } from "./message.ts";
 import { PANE_ID, PaneControl, drawPane, keepTimerTicking, openPane } from "./pane.tsx";
 import { parseRunCommand } from "./run-command.ts";
 import { Runs } from "./runs.ts";
-import { ANSWER_TOOL, END_TOOL, PANE_COMMAND, RETRY_TOOL, RUN_COMMAND, START_TOOL } from "./tools.ts";
+import { ANSWER_TOOL, END_TOOL, PANE_COMMAND, RETRY_TOOL, RUN_COMMAND, START_TOOL, TAKE_OVER_TOOL } from "./tools.ts";
 
 const NOT_STARTED = "Harness session has not started";
 
@@ -40,7 +40,7 @@ export const register: Register = (on) => {
         void tellMainAgent($, `Could not recover run: ${messageOf(error)}`).catch(() => {});
       }
     }
-    keepTimerTicking($);
+    keepTimerTicking($, control);
 
     await $.command.register(RUN_COMMAND);
     await $.command.register(PANE_COMMAND);
@@ -48,6 +48,7 @@ export const register: Register = (on) => {
     await $.tool.register(ANSWER_TOOL);
     await $.tool.register(RETRY_TOOL);
     await $.tool.register(END_TOOL);
+    await $.tool.register(TAKE_OVER_TOOL);
     return result;
   });
 
@@ -107,6 +108,24 @@ export const register: Register = (on) => {
       return { ok: true };
     }),
   );
+
+  on("tool.call", { tool: "mcp__harness__take_over" }, async ($, e) => {
+    if ((await $.env.get("HARNESS_CHILD")) === "1") {
+      return { deny: "A station's own agent session cannot take over a run." };
+    }
+    return toolResult(runs, async (started) => {
+      const { run } = e as unknown as { run: string };
+      const snapshot = await started.takeOver(run);
+      control.reset();
+      return {
+        id: snapshot.id,
+        status: snapshot.status,
+        station: snapshot.current,
+        ...(snapshot.question !== undefined ? { question: snapshot.question } : {}),
+        ...(snapshot.problem !== undefined ? { problem: snapshot.problem } : {}),
+      };
+    });
+  });
 };
 
 /** Start a run, clear pane state and open the pane on it. A refused start opens nothing. */

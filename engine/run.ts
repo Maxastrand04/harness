@@ -1,3 +1,4 @@
+import { UnidentifiedSessionError } from "../host/errors/unidentified-session.ts";
 import type { Host } from "../host/host.ts";
 import { SessionDiedError } from "../runner/errors/session-died.ts";
 import { SessionFailedError } from "../runner/errors/session-failed.ts";
@@ -10,7 +11,9 @@ import { MissingInputError } from "./errors/missing-input.ts";
 import { NoHaltedRunError } from "./errors/no-halted-run.ts";
 import { NoPausedRunError } from "./errors/no-paused-run.ts";
 import { NoUnfinishedRunError } from "./errors/no-unfinished-run.ts";
+import { OwnerGoneError } from "./errors/owner-gone.ts";
 import { RunInProgressError } from "./errors/run-in-progress.ts";
+import { RunOwnedElsewhereError } from "./errors/run-owned-elsewhere.ts";
 import { UnknownAgentHookError } from "./errors/unknown-agent-hook.ts";
 import { UnknownInputError } from "./errors/unknown-input.ts";
 import { UnknownRunnerError } from "./errors/unknown-runner.ts";
@@ -32,6 +35,7 @@ import type {
   Ownership,
   PartState,
   RunOutcome,
+  RunOwner,
   RunProblem,
   RunSnapshot,
   SessionRef,
@@ -181,9 +185,15 @@ export class Engine {
   async start(request: StartRequest): Promise<ActiveRun> {
     requireStartable(request, this.versionControls);
     return this.inTurn(async () => {
+      const me = await this.host.thisOwner();
       const unfinished = await this.host.loadUnfinished();
-      if (unfinished !== undefined) throw new RunInProgressError(unfinished.id);
-      return this.launch(firstVisit(crypto.randomUUID(), request), request.runners);
+      if (unfinished !== undefined) {
+        const ownership = await this.ownershipOf(unfinished, me);
+        if (ownership === "this-session") throw new RunInProgressError(unfinished.id);
+        if (ownership === "gone") throw new OwnerGoneError(unfinished.id);
+        throw new RunOwnedElsewhereError(unfinished.id);
+      }
+      return this.launch(firstVisit(crypto.randomUUID(), request, me), request.runners, true);
     });
   }
 
@@ -206,6 +216,7 @@ export class Engine {
       if (this.working.has(request.id)) throw new NoHaltedRunError(request.id);
       const run = await this.host.loadSnapshot(request.id);
       if (run?.status !== "halted" || run.session === undefined) throw new NoHaltedRunError(request.id);
+      await this.requireOwnership(run);
       requireRunners(run.machine, request.runners);
       requireVersionControls(run.machine, this.versionControls);
 
@@ -244,6 +255,7 @@ export class Engine {
       if (this.working.has(request.id)) throw new NoPausedRunError(request.id);
       const run = await this.host.loadSnapshot(request.id);
       if (run?.status !== "paused" || run.problem === undefined) throw new NoPausedRunError(request.id);
+      await this.requireOwnership(run);
       requireRunners(run.machine, request.runners);
       requireVersionControls(run.machine, this.versionControls);
 
@@ -267,25 +279,30 @@ export class Engine {
   async recover(request: RecoverRequest): Promise<ActiveRun | undefined> {
     return this.inTurn(async () => {
       const stored = await this.host.loadUnfinished();
-      if (stored?.status !== "running" || this.working.has(stored.id)) return undefined;
+      if (stored === undefined || this.working.has(stored.id)) return undefined;
 
-      const { run, unfinished, step, sessionLost } = recoveryOf(stored);
-      if (sessionLost) return this.pauseRecovery(run, { step: "resume", printed: NO_SESSION_PROBLEM });
-
-      let runners: RunnerTable;
+      let me: RunOwner | undefined;
+      let identityError: unknown;
       try {
-        runners = await request.loadRunners(run.machine.name);
-        requireRunners(run.machine, runners);
-        requireVersionControls(run.machine, this.versionControls);
+        me = await this.host.thisOwner();
       } catch (error) {
-        const paused = withPartState(run, (part) => part === unfinished, "paused");
-        return this.pauseRecovery(paused, { ...step, printed: messageOf(error) });
+        if (!(error instanceof UnidentifiedSessionError)) throw error;
+        identityError = error;
       }
 
-      const wiring = this.wiringFor(run, runners, undefined);
-      const answerWaits = currentParts(stored) === undefined && stored.entry?.message !== undefined;
-      const ending = answerWaits ? runFromEnter(run, 0, wiring) : repeatStep(run, step, wiring);
-      return this.track(run.id, ending, wiring.live);
+      const ownership = await this.ownershipOf(stored, me);
+      if (ownership === "another-session") return undefined;
+
+      let current = stored;
+      if (ownership === "gone") {
+        if (me === undefined) throw identityError;
+        const owned: RunSnapshot = { ...stored, owner: me };
+        if (!(await this.host.becomeOwner(owned, stored))) return undefined;
+        current = owned;
+      }
+
+      if (current.status !== "running") return undefined;
+      return this.carryOn(current, request);
     });
   }
 
@@ -303,10 +320,13 @@ export class Engine {
    */
   async end(id: string): Promise<void> {
     return this.inTurn(async () => {
-      await this.working.get(id)?.stop();
       const run = await this.host.loadSnapshot(id);
       if (run === undefined || run.status === "ended") throw new NoUnfinishedRunError(id);
-      await record(stoppedSnapshot(run), this.host);
+      await this.requireOwnership(run);
+      await this.working.get(id)?.stop();
+      const latest = await this.host.loadSnapshot(id);
+      if (latest === undefined || latest.status === "ended") throw new NoUnfinishedRunError(id);
+      await record(stoppedSnapshot(latest), this.host);
     });
   }
 
@@ -322,7 +342,22 @@ export class Engine {
    * @throws {UnidentifiedSessionError} The host cannot tell which process this session runs in.
    */
   async takeOver(request: TakeOverRequest): Promise<TakenOverRun> {
-    throw new Error("Not implemented");
+    return this.inTurn(async () => {
+      const stored = await this.host.loadSnapshot(request.id);
+      if (stored === undefined || stored.status === "ended") throw new NoUnfinishedRunError(request.id);
+      const me = await this.host.thisOwner();
+      const ownership = await this.ownershipOf(stored, me);
+      if (ownership === "another-session") throw new RunOwnedElsewhereError(stored.id);
+      if (ownership === "this-session") {
+        const recovering =
+          stored.status === "running" && !this.working.has(stored.id) ? await this.carryOn(stored, request) : undefined;
+        return { run: stored, recovering };
+      }
+      const owned: RunSnapshot = { ...stored, owner: me };
+      if (!(await this.host.becomeOwner(owned, stored))) throw new RunOwnedElsewhereError(stored.id);
+      const recovering = owned.status === "running" ? await this.carryOn(owned, request) : undefined;
+      return { run: owned, recovering };
+    });
   }
 
   /**
@@ -333,7 +368,52 @@ export class Engine {
    * @returns The run and its ownership, or `undefined` when the folder has no unfinished run.
    */
   async folderRun(): Promise<FolderRun | undefined> {
-    throw new Error("Not implemented");
+    const run = await this.host.loadUnfinished();
+    if (run === undefined) return undefined;
+    let me: RunOwner | undefined;
+    try {
+      me = await this.host.thisOwner();
+    } catch (error) {
+      if (!(error instanceof UnidentifiedSessionError)) throw error;
+    }
+    const ownership = await this.ownershipOf(run, me);
+    return { run, ownership };
+  }
+
+  /** Check that this session owns `run`, or throw the error that says why it cannot act. */
+  private async requireOwnership(run: RunSnapshot): Promise<void> {
+    const me = await this.host.thisOwner();
+    const ownership = await this.ownershipOf(run, me);
+    if (ownership === "another-session") throw new RunOwnedElsewhereError(run.id);
+    if (ownership === "gone") throw new OwnerGoneError(run.id);
+  }
+
+  /** Who owns `run` as this session sees it. */
+  private async ownershipOf(run: RunSnapshot, me: RunOwner | undefined): Promise<Ownership> {
+    if (me !== undefined && sameOwner(run.owner, me)) return "this-session";
+    if (run.owner === undefined) return "gone";
+    return (await this.host.ownerPresence(run.owner)) === "gone" ? "gone" : "another-session";
+  }
+
+  /** Carry on a running run that this session owns. */
+  private async carryOn(stored: RunSnapshot, request: RecoverRequest): Promise<ActiveRun> {
+    const { run, unfinished, step, sessionLost } = recoveryOf(stored);
+    if (sessionLost) return this.pauseRecovery(run, { step: "resume", printed: NO_SESSION_PROBLEM });
+
+    let runners: RunnerTable;
+    try {
+      runners = await request.loadRunners(run.machine.name);
+      requireRunners(run.machine, runners);
+      requireVersionControls(run.machine, this.versionControls);
+    } catch (error) {
+      const paused = withPartState(run, (part) => part === unfinished, "paused");
+      return this.pauseRecovery(paused, { ...step, printed: messageOf(error) });
+    }
+
+    const wiring = this.wiringFor(run, runners, undefined);
+    const answerWaits = currentParts(stored) === undefined && stored.entry?.message !== undefined;
+    const ending = answerWaits ? runFromEnter(run, 0, wiring) : repeatStep(run, step, wiring);
+    return this.track(run.id, ending, wiring.live);
   }
 
   /** Pause a run that cannot be recovered after the host died. */
@@ -350,12 +430,12 @@ export class Engine {
   }
 
   /** Save the visit's first snapshot, then leave its station working in the background. */
-  private async launch(visit: Visit, runners: RunnerTable): Promise<ActiveRun> {
+  private async launch(visit: Visit, runners: RunnerTable, claim = false): Promise<ActiveRun> {
     const { id } = visit.run;
     const wiring = this.wiringFor(visit.run, runners, undefined);
     if (atVisitLimit(visit)) return { id, finished: Promise.resolve(await endAtVisitLimit(visit, wiring)) };
 
-    const entered = await enter(visit, wiring);
+    const entered = claim ? await enterClaimed(visit, wiring) : await enter(visit, wiring);
     if (entered === undefined) return { id, finished: Promise.resolve(stoppedEnd(visit.run)) };
     return this.track(id, runFromEnter(entered, 0, wiring), wiring.live);
   }
@@ -426,10 +506,20 @@ function isReported(run: RunSnapshot): run is ReportedRun {
   return run.session !== undefined && run.result !== undefined;
 }
 
+/** Whether two owners name the same process. */
+function sameOwner(a: RunOwner | undefined, b: RunOwner): boolean {
+  return a !== undefined && a.processId === b.processId && a.startedAt === b.startedAt;
+}
+
 /** The visit that starts a new run: its machine's start station, with every station still pending. */
-function firstVisit(id: string, { machine, inputs }: Pick<StartRequest, "machine" | "inputs">): Visit {
+function firstVisit(
+  id: string,
+  { machine, inputs }: Pick<StartRequest, "machine" | "inputs">,
+  owner: RunOwner,
+): Visit {
   const run: RunSnapshot = {
     id,
+    owner,
     machine: structuredClone(machine),
     inputs: { ...inputs },
     status: "running",
@@ -954,6 +1044,24 @@ function agentHookNamed({ agentHooks = {} }: StateMachine, name: string): AgentH
   const hook = Object.hasOwn(agentHooks, name) ? agentHooks[name] : undefined;
   if (hook === undefined) throw new UnknownAgentHookError(name);
   return hook;
+}
+
+/** Enter a new run's first station, claiming ownership of the folder atomically. */
+async function enterClaimed(
+  visit: Visit,
+  { host, live }: Pick<Wiring, "host" | "live">,
+): Promise<RunSnapshot | undefined> {
+  const now = await host.now();
+  if (live.stopped) return undefined;
+  const entered = enteredSnapshot(visit, now);
+  if (!(await host.becomeOwner(entered, undefined))) {
+    const current = await host.loadUnfinished();
+    throw new RunOwnedElsewhereError(current?.id ?? entered.id);
+  }
+  try {
+    await host.sendProgress(entered);
+  } catch {}
+  return entered;
 }
 
 /** Enter the visit's station, and save and show the run there, unless the run was stopped meanwhile. */
