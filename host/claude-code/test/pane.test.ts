@@ -1,9 +1,9 @@
 import { describe, expect, mock, test } from "claude-code/testing";
 import type { Engine, MockClock } from "claude-code/testing";
 import type { EngineInterface, On, RenderInput } from "claude-code";
-import type { RunSnapshot, StationState } from "../../../engine/snapshot.ts";
+import type { RunOwner, RunSnapshot, StationState } from "../../../engine/snapshot.ts";
 import { PANE_ID, PaneControl, drawPane, focusPane, togglePane } from "../pane.tsx";
-import { ProcessTable, answerRunPs, spawnedPs } from "./process-table.ts";
+import { ProcessTable, THIS_PROCESS, THIS_START, answerRunPs, spawnedPs } from "./process-table.ts";
 
 // ---------------------------------------------------------------------------
 // The world beneath the mod. Each `claude` session works until the test ends
@@ -21,6 +21,7 @@ type Held = Map<string, { value: unknown; version: number }>;
 
 interface World {
   readonly clock: MockClock;
+  readonly processes: ProcessTable;
   /** The ids of the panes the mod asked to open, in order. */
   readonly opened: string[];
   /** The mod's store, which outlives a session. */
@@ -106,6 +107,7 @@ function runWith(stations: Record<string, StationState>, changes: Partial<RunSna
 function world(on: On, env: Record<string, string> = { HOME: "/home/user" }): World {
   const it: World = {
     clock: mock.clock(on, { now: ENTERED }),
+    processes: new ProcessTable(),
     opened: [],
     store: new Map(),
     sessions: [],
@@ -115,8 +117,7 @@ function world(on: On, env: Record<string, string> = { HOME: "/home/user" }): Wo
     config: CONFIGURED,
   };
   mock.env(on, env);
-  const processes = new ProcessTable();
-  answerRunPs(on, processes);
+  answerRunPs(on, it.processes);
 
   on("tool.call", { tool: PING }, () => ({ result: {} }));
   on("session.start", (_, e) => ({ cwd: e.cwd }));
@@ -151,7 +152,7 @@ function world(on: On, env: Record<string, string> = { HOME: "/home/user" }): Wo
   });
 
   on("process.spawn", async function* (_, e, next) {
-    const ps = spawnedPs(e, processes);
+    const ps = spawnedPs(e, it.processes);
     if (ps !== undefined) return yield* ps;
     if (e.argv.includes("--version")) {
       yield { stream: "stdout", text: "2.1.0 (Claude Code)\n" };
@@ -1269,5 +1270,143 @@ describe("the focused control on a new screen", () => {
     control.focused = "send-answer";
     await draw();
     expect(control.focused).toBe("send-answer");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Runs owned by another session
+// ---------------------------------------------------------------------------
+
+const THIS_SESSION: RunOwner = { processId: THIS_PROCESS, startedAt: THIS_START };
+const OTHER_SESSION: RunOwner = { processId: 100, startedAt: "Fri Jan  1 09:00:00 2027" };
+/** Longer than the pane may take to notice that another session's run changed. */
+const A_WHILE = 10_000;
+const ANOTHER_OWNS = /another session owns/i;
+
+function othersRun(status: "running" | "halted" | "paused", changes: Partial<RunSnapshot> = {}): RunSnapshot {
+  return runWith(
+    { build: status === "halted" ? "halt" : status },
+    {
+      owner: OTHER_SESSION,
+      status,
+      question: status === "halted" ? "Keep it?" : undefined,
+      problem:
+        status === "paused"
+          ? { station: "build", step: "start", printed: "You are not logged in", timesInARow: 1 }
+          : undefined,
+      session: { id: "s1", runner: "claude", model: "opus" },
+      ...changes,
+    },
+  );
+}
+
+/** Open this session beside another session that owns the given run. */
+async function besideOwner($: Engine, on: On, run: RunSnapshot): Promise<World> {
+  const it = world(on);
+  it.processes.started.set(OTHER_SESSION.processId, OTHER_SESSION.startedAt);
+  put(it.store, `folder:${PROJECT}`, run);
+  await openSession($);
+  return it;
+}
+
+/** Open this session beside the run's owner, and then have the owner's process go away. */
+async function ownerGoes($: Engine, on: On, run: RunSnapshot): Promise<World> {
+  const it = await besideOwner($, on, run);
+  it.processes.started.delete(OTHER_SESSION.processId);
+  await it.clock.advance(A_WHILE);
+  await settle($);
+  return it;
+}
+
+describe("the pane while another session owns the run", () => {
+  test("says so", async ($, on) => {
+    await besideOwner($, on, othersRun("running"));
+    expect(await shown(await mountPane($))).toMatch(ANOTHER_OWNS);
+  });
+
+  test("shows no stations", async ($, on) => {
+    await besideOwner($, on, othersRun("running"));
+    expect(await shown(await mountPane($))).not.toContain("build");
+  });
+
+  for (const [status, key] of [["halted", "send-answer"], ["paused", "retry"]] as const) {
+    test(`has no buttons for a ${status} run`, async ($, on) => {
+      /** The run is acted on in the session that owns it. */
+      await besideOwner($, on, othersRun(status));
+      expect(await (await mountPane($)).find({ key })).toBeUndefined();
+    });
+  }
+
+  test("shows the state machines to start once the run has ended there", async ($, on) => {
+    /** The open pane notices by itself that the folder is free. */
+    const it = await besideOwner($, on, othersRun("running"));
+    const pane = await mountPane($);
+    put(
+      it.store,
+      `folder:${PROJECT}`,
+      othersRun("running", { status: "ended", outcome: "pass", stations: { build: "pass" } }),
+    );
+    await it.clock.advance(A_WHILE);
+    await settle($);
+    expect(await pane.find({ key: "machine:quick" })).toBeDefined();
+  });
+});
+
+describe("the pane once the owner is gone", () => {
+  test("offers to take the run over", async ($, on) => {
+    /** The open pane notices by itself that the owner is gone. */
+    const it = await besideOwner($, on, othersRun("running"));
+    const pane = await mountPane($);
+    it.processes.started.delete(OTHER_SESSION.processId);
+    await it.clock.advance(A_WHILE);
+    await settle($);
+    expect((await pane.find({ key: "take-over" }))?.text).toContain("Take over");
+  });
+
+  test("shows a cut-off station as interrupted", async ($, on) => {
+    await ownerGoes($, on, othersRun("running"));
+    expect(await shown(await mountPane($))).toMatch(/build\s*interrupted/);
+  });
+
+  test("starts no agent until someone takes the run over", async ($, on) => {
+    /** The user decides, since the run was not this session's. */
+    const it = await ownerGoes($, on, othersRun("running"));
+    expect(it.sessions).toHaveLength(0);
+  });
+
+  test("makes this session the owner when the user presses Take over", async ($, on) => {
+    const it = await ownerGoes($, on, othersRun("running"));
+    await press($, await mountPane($), "take-over");
+    expect(storedRun(it).owner).toEqual(THIS_SESSION);
+  });
+
+  test("carries a cut-off run on when the user presses Take over", async ($, on) => {
+    const it = await ownerGoes($, on, othersRun("running"));
+    await press($, await mountPane($), "take-over");
+    expect(it.sessions).toHaveLength(1);
+  });
+
+  for (const [status, key] of [["halted", "answer"], ["paused", "retry"]] as const) {
+    test(`shows what a ${status} run waits for when the user presses Take over`, async ($, on) => {
+      /** The run stands where it stood, and this session can act on it. */
+      await ownerGoes($, on, othersRun(status));
+      const pane = await mountPane($);
+      await press($, pane, "take-over");
+      expect(await pane.find({ key })).toBeDefined();
+    });
+  }
+
+  test("says another session owns the run when that one took it over first", async ($, on) => {
+    /** Two panes may offer the same run. */
+    const it = await ownerGoes($, on, othersRun("halted"));
+    const pane = await mountPane($);
+    it.processes.started.set(300, "Fri Jan  1 12:00:00 2027");
+    put(
+      it.store,
+      `folder:${PROJECT}`,
+      othersRun("halted", { owner: { processId: 300, startedAt: "Fri Jan  1 12:00:00 2027" } }),
+    );
+    await press($, pane, "take-over");
+    expect(await shown(pane)).toMatch(ANOTHER_OWNS);
   });
 });

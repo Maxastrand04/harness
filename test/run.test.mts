@@ -23,7 +23,9 @@ import { MissingInputError } from "../engine/errors/missing-input.ts";
 import { NoHaltedRunError } from "../engine/errors/no-halted-run.ts";
 import { NoPausedRunError } from "../engine/errors/no-paused-run.ts";
 import { NoUnfinishedRunError } from "../engine/errors/no-unfinished-run.ts";
+import { OwnerGoneError } from "../engine/errors/owner-gone.ts";
 import { RunInProgressError } from "../engine/errors/run-in-progress.ts";
+import { RunOwnedElsewhereError } from "../engine/errors/run-owned-elsewhere.ts";
 import { UnknownAgentHookError } from "../engine/errors/unknown-agent-hook.ts";
 import { UnknownHarnessHookError } from "../engine/errors/unknown-harness-hook.ts";
 import { UnknownInputError } from "../engine/errors/unknown-input.ts";
@@ -31,6 +33,7 @@ import { UnknownRunnerError } from "../engine/errors/unknown-runner.ts";
 import { UnknownStationError } from "../engine/errors/unknown-station.ts";
 import { UnknownValidatorError } from "../engine/errors/unknown-validator.ts";
 import { UnknownVersionControlError } from "../engine/errors/unknown-version-control.ts";
+import { UnidentifiedSessionError } from "../host/errors/unidentified-session.ts";
 import { SessionDiedError } from "../runner/errors/session-died.ts";
 import { SessionFailedError } from "../runner/errors/session-failed.ts";
 import { NoBranchError } from "../vc/errors/no-branch.ts";
@@ -162,11 +165,11 @@ class FakeHost implements Host {
     return { processId: 1, startedAt: "Fri Jan  1 10:00:00 2027" };
   }
 
-  async ownerPresence(): Promise<OwnerPresence> {
+  async ownerPresence(_owner: RunOwner): Promise<OwnerPresence> {
     return "exists";
   }
 
-  async becomeOwner(snapshot: RunSnapshot): Promise<boolean> {
+  async becomeOwner(snapshot: RunSnapshot, _seen: RunSnapshot | undefined): Promise<boolean> {
     await this.saveSnapshot(snapshot);
     return true;
   }
@@ -4824,7 +4827,7 @@ describe("recovering a station that died in an enter hook", () => {
 });
 
 describe("recovering a session that was working", () => {
-  test("starts a session that could not start when the host died as its retry began", async () => {
+  test("finishes a run whose host died as a retry of a failed start began", async () => {
     /** No session ever worked, so there is nothing to ask the user about. */
     const env = partBench({ steps: [cannotStart(), "works", PART_PASS] });
     await env.start(partMachine({ stations: { build: {} } }));
@@ -4835,6 +4838,18 @@ describe("recovering a session that was working", () => {
     const next = env.reborn([], () => structuredClone(retryBegan));
     const end = await next.recover();
     assert.equal(end?.outcome, "pass");
+  });
+
+  test("starts a fresh session when the host died as a retry of a failed start began", async () => {
+    /** Recovery runs the station fresh rather than resuming a session that never started. */
+    const env = partBench({ steps: [cannotStart(), "works", PART_PASS] });
+    await env.start(partMachine({ stations: { build: {} } }));
+    await env.retry();
+    const paused = env.host.saves.findIndex(({ status }) => status === "paused");
+    const retryBegan = env.host.saves[paused + 1];
+    assert.ok(retryBegan, "expected the retry to save the run");
+    const next = env.reborn([], () => structuredClone(retryBegan));
+    await next.recover();
     assert.deepEqual(next.calls.map(({ kind }) => kind), ["run"]);
   });
 
@@ -4937,5 +4952,464 @@ describe("recovering a run stored without parts", () => {
       [next.calls.map(({ kind }) => kind), partsOf(next.latest(), "review")],
       [["resume", "run"], ["session pass"]],
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Run ownership across sessions in the same folder
+// ---------------------------------------------------------------------------
+
+const SESSION_A: RunOwner = { processId: 100, startedAt: "Fri Jan  1 10:00:00 2027" };
+const SESSION_B: RunOwner = { processId: 200, startedAt: "Fri Jan  1 11:00:00 2027" };
+const SESSION_C: RunOwner = { processId: 300, startedAt: "Fri Jan  1 12:00:00 2027" };
+
+/** Shared store and process table for several sessions in the same folder. */
+class SharedFolder {
+  readonly snapshots = new Map<string, RunSnapshot>();
+  readonly processes = new Map([SESSION_A, SESSION_B, SESSION_C].map(({ processId, startedAt }) => [processId, startedAt]));
+  /** When true, no session can tell whether another process exists. */
+  cannotTell = false;
+
+  unfinished(): RunSnapshot | undefined {
+    return [...this.snapshots.values()].find(({ status }) => status !== "ended");
+  }
+
+  /** The one run stored. */
+  get run(): RunSnapshot {
+    const [run] = this.snapshots.values();
+    assert.ok(run, "expected a stored run");
+    return structuredClone(run);
+  }
+}
+
+class FolderHost extends FakeHost {
+  /** When false, the host cannot identify its own process. */
+  identified = true;
+  readonly folder: SharedFolder;
+  readonly owner: RunOwner;
+
+  constructor(folder: SharedFolder, owner: RunOwner) {
+    super();
+    this.folder = folder;
+    this.owner = owner;
+  }
+
+  override async thisOwner(): Promise<RunOwner> {
+    if (!this.identified) throw new UnidentifiedSessionError("ps: command not found");
+    return { ...this.owner };
+  }
+
+  override async ownerPresence({ processId, startedAt }: RunOwner): Promise<OwnerPresence> {
+    if (this.folder.cannotTell) return "unknown";
+    return this.folder.processes.get(processId) === startedAt ? "exists" : "gone";
+  }
+
+  override async becomeOwner(snapshot: RunSnapshot, seen: RunSnapshot | undefined): Promise<boolean> {
+    const now = this.folder.unfinished();
+    if (now?.id !== seen?.id || now?.owner?.processId !== seen?.owner?.processId) return false;
+    this.folder.snapshots.set(snapshot.id, structuredClone(snapshot));
+    return true;
+  }
+
+  override async saveSnapshot(snapshot: RunSnapshot): Promise<void> {
+    this.folder.snapshots.set(snapshot.id, structuredClone(snapshot));
+  }
+
+  override async loadSnapshot(id: string): Promise<RunSnapshot | undefined> {
+    return structuredClone(this.folder.snapshots.get(id));
+  }
+
+  override async loadUnfinished(): Promise<RunSnapshot | undefined> {
+    return structuredClone(this.folder.unfinished());
+  }
+}
+
+type OwnerStep = "works" | "asks" | "passes" | "breaks";
+
+interface FolderSession {
+  readonly host: FolderHost;
+  readonly engine: Engine;
+  readonly runners: RunnerTable;
+  readonly agents: ("run" | "resume")[];
+}
+
+function folderSession(folder: SharedFolder, owner: RunOwner, steps: readonly OwnerStep[] = []): FolderSession {
+  const host = new FolderHost(folder, owner);
+  const agents: FolderSession["agents"] = [];
+  const queue = [...steps];
+  const act = async (onSession: (id: string) => void): Promise<StationReport> => {
+    const step = queue.shift() ?? "passes";
+    if (step === "breaks") throw new Error("not logged in");
+    onSession("agent-1");
+    if (step === "works") return new Promise(() => {});
+    const asks = step === "asks";
+    return {
+      result: asks ? "halt" : "pass",
+      reason: "done",
+      question: asks ? "Keep it?" : undefined,
+      denied: [],
+      sessionId: "agent-1",
+    };
+  };
+  const runners: RunnerTable = {
+    fake: () => ({
+      run(request) {
+        agents.push("run");
+        return act(request.onSession);
+      },
+      resume(request) {
+        agents.push("resume");
+        return act(request.onSession);
+      },
+      installed: async () => true,
+      agentHookProblem: () => undefined,
+      skillCall: (skill) => skill,
+    }),
+  };
+  return { host, engine: new Engine(host, {}), runners, agents };
+}
+
+const OWNER_MACHINE: StateMachine = {
+  name: "full",
+  start: "build",
+  defaultVisitLimit: 5,
+  stations: { build: { skill: "build-it", runner: "fake", model: "m", next: {} } },
+  inputs: {},
+  validators: {},
+};
+
+const startIn = ({ engine, runners }: FolderSession) => engine.start({ machine: OWNER_MACHINE, inputs: {}, runners });
+const recoverIn = ({ engine, runners }: FolderSession) => engine.recover({ loadRunners: async () => runners });
+const takeOverIn = ({ engine, runners }: FolderSession, id: string) =>
+  engine.takeOver({ id, loadRunners: async () => runners });
+const answerIn = ({ engine, runners }: FolderSession, id: string) => engine.answer({ id, answer: "yes", runners });
+const retryIn = ({ engine, runners }: FolderSession, id: string) =>
+  engine.retry({ id, startOver: false, runners });
+
+async function runOwnedByA(step: OwnerStep) {
+  const folder = new SharedFolder();
+  const a = folderSession(folder, SESSION_A, [step]);
+  await startIn(a);
+  await settle();
+  return { folder, a, id: folder.run.id };
+}
+
+async function runWithOwnerGone(step: OwnerStep) {
+  const { folder, id } = await runOwnedByA(step);
+  folder.processes.delete(SESSION_A.processId);
+  return { folder, id };
+}
+
+function errorNaming(errorClass: new (id: string) => Error & { readonly id: string }, id: string) {
+  return (error: unknown): boolean => error instanceof errorClass && error.id === id;
+}
+
+const OWNER_ACTIONS: readonly (readonly [
+  what: string,
+  step: OwnerStep,
+  act: (s: FolderSession, id: string) => Promise<unknown>,
+])[] = [
+  ["starting another", "works", (s) => startIn(s)],
+  ["answering it", "asks", answerIn],
+  ["retrying it", "breaks", retryIn],
+  ["ending it", "asks", (s, id) => s.engine.end(id)],
+];
+
+describe("the owner of a run", () => {
+  for (const [how, step] of [["working", "works"], ["halted", "asks"], ["paused", "breaks"]] as const) {
+    test(`is the session that started it, while it is ${how}`, async () => {
+      /** The stored run says whose process holds it, wherever it stands. */
+      const { folder } = await runOwnedByA(step);
+      assert.deepEqual(folder.run.owner, SESSION_A);
+    });
+  }
+
+  test("stays the same when the mod reloads, and the run recovers at once", async () => {
+    /** A reload keeps the process, so nothing has to be taken over. */
+    const { folder } = await runOwnedByA("works");
+    const reloaded = folderSession(folder, SESSION_A, ["works"]);
+    await recoverIn(reloaded);
+    await settle();
+    assert.deepEqual([folder.run.owner, reloaded.agents], [SESSION_A, ["resume"]]);
+  });
+
+  test("is the next session to start a run once the last run has ended", async () => {
+    /** An ended run leaves the folder free for any session. */
+    const { folder } = await runOwnedByA("passes");
+    await startIn(folderSession(folder, SESSION_B, ["works"]));
+    await settle();
+    assert.deepEqual(folder.unfinished()?.owner, SESSION_B);
+  });
+
+  test("is only one of two sessions that start a run at the same moment", async () => {
+    /** The second one is told that another session got the folder. */
+    const folder = new SharedFolder();
+    const both = [folderSession(folder, SESSION_A, ["works"]), folderSession(folder, SESSION_B, ["works"])];
+    const results = await Promise.allSettled(both.map(startIn));
+    const refused = results.flatMap((result) => (result.status === "rejected" ? [result.reason] : []));
+    assert.ok(refused.length === 1 && errorNaming(RunOwnedElsewhereError, folder.run.id)(refused[0]));
+  });
+});
+
+describe("opening a session while another one owns the folder's run", () => {
+  test("starts no second agent on a working station", async () => {
+    /** Another session's active station is left undisturbed. */
+    const { folder } = await runOwnedByA("works");
+    const b = folderSession(folder, SESSION_B, ["works"]);
+    await recoverIn(b);
+    await settle();
+    assert.deepEqual(b.agents, []);
+  });
+
+  test("starts no second agent when the host can't tell whether the owner exists", async () => {
+    /** A run that may be owned counts as owned. */
+    const { folder } = await runOwnedByA("works");
+    folder.cannotTell = true;
+    const b = folderSession(folder, SESSION_B, ["works"]);
+    await recoverIn(b);
+    await settle();
+    assert.deepEqual(b.agents, []);
+  });
+});
+
+describe("opening a session once the owner is gone", () => {
+  for (const [how, step, status] of [
+    ["cut-off", "works", "running"],
+    ["halted", "asks", "halted"],
+    ["paused", "breaks", "paused"],
+  ] as const) {
+    test(`takes over a ${how} run`, async () => {
+      /** The new session owns the run, which stands where it stood. */
+      const { folder } = await runWithOwnerGone(step);
+      await recoverIn(folderSession(folder, SESSION_B, ["works"]));
+      await settle();
+      assert.deepEqual([folder.run.owner, folder.run.status], [SESSION_B, status]);
+    });
+  }
+
+  test("takes over when another process has the owner's id", async () => {
+    /** The system reuses process ids, so the start time has to match too. */
+    const { folder } = await runOwnedByA("asks");
+    folder.processes.set(SESSION_A.processId, "Fri Jan  1 15:30:00 2027");
+    await recoverIn(folderSession(folder, SESSION_B));
+    assert.deepEqual(folder.run.owner, SESSION_B);
+  });
+
+  test("takes over a run stored without an owner", async () => {
+    /** A run stored without an owner belongs to nobody. */
+    const { folder, id } = await runOwnedByA("asks");
+    const { owner: _, ...ownerless } = folder.run;
+    folder.snapshots.set(id, ownerless);
+    await recoverIn(folderSession(folder, SESSION_B));
+    assert.deepEqual(folder.run.owner, SESSION_B);
+  });
+
+  test("starts one agent when two sessions open at the same moment", async () => {
+    /** Only the session that got the run carries it on. */
+    const { folder } = await runWithOwnerGone("works");
+    const both = [folderSession(folder, SESSION_B, ["works"]), folderSession(folder, SESSION_C, ["works"])];
+    await Promise.allSettled(both.map(recoverIn));
+    await settle();
+    assert.equal(both.flatMap(({ agents }) => agents).length, 1);
+  });
+});
+
+describe("acting on the folder's run from a session that does not own it", () => {
+  for (const [what, step, act] of OWNER_ACTIONS) {
+    test(`refuses ${what} while its owner exists`, async () => {
+      /** The refusal says another session owns this run. */
+      const { folder, id } = await runOwnedByA(step);
+      await assert.rejects(act(folderSession(folder, SESSION_B), id), errorNaming(RunOwnedElsewhereError, id));
+    });
+
+    test(`refuses ${what} while its owner is gone`, async () => {
+      /** The refusal says to take this run over first. */
+      const { folder, id } = await runWithOwnerGone(step);
+      await assert.rejects(act(folderSession(folder, SESSION_B), id), errorNaming(OwnerGoneError, id));
+    });
+  }
+
+  test("refuses when the host can't tell whether the owner exists", async () => {
+    /** A run that may be owned counts as owned. */
+    const { folder, id } = await runOwnedByA("asks");
+    folder.cannotTell = true;
+    await assert.rejects(answerIn(folderSession(folder, SESSION_B), id), errorNaming(RunOwnedElsewhereError, id));
+  });
+
+  test("leaves the run as it was", async () => {
+    /** A refused end stops nothing. */
+    const { folder, id } = await runOwnedByA("works");
+    const before = folder.run;
+    await folderSession(folder, SESSION_B).engine.end(id).catch(() => {});
+    assert.deepEqual(folder.run, before);
+  });
+});
+
+describe("a session that can't identify its own process", () => {
+  async function unidentified(step: OwnerStep) {
+    const { folder, id } = await runOwnedByA(step);
+    const a = folderSession(folder, SESSION_A);
+    a.host.identified = false;
+    return { folder, a, id };
+  }
+
+  for (const [what, step, act] of OWNER_ACTIONS) {
+    test(`is refused ${what}`, async () => {
+      /** Without an identity it can't show that the run is its own. */
+      const { a, id } = await unidentified(step);
+      await assert.rejects(act(a, id), UnidentifiedSessionError);
+    });
+  }
+
+  test("is refused starting a run in a free folder", async () => {
+    /** Nobody could tell later whether that owner still exists. */
+    const b = folderSession(new SharedFolder(), SESSION_B);
+    b.host.identified = false;
+    await assert.rejects(startIn(b), UnidentifiedSessionError);
+  });
+
+  test("is refused taking over a run", async () => {
+    /** It could not be stored as the owner. */
+    const { folder, id } = await runWithOwnerGone("asks");
+    const b = folderSession(folder, SESSION_B);
+    b.host.identified = false;
+    await assert.rejects(takeOverIn(b, id), UnidentifiedSessionError);
+  });
+
+  test("is refused recovering a run whose owner is gone", async () => {
+    /** Opening the session can't make it the owner either. */
+    const { folder } = await runWithOwnerGone("works");
+    const b = folderSession(folder, SESSION_B, ["works"]);
+    b.host.identified = false;
+    await assert.rejects(recoverIn(b), UnidentifiedSessionError);
+  });
+});
+
+describe("taking over a run", () => {
+  test("makes this session its owner", async () => {
+    /** From here on the run is this session's. */
+    const { folder, id } = await runWithOwnerGone("asks");
+    await takeOverIn(folderSession(folder, SESSION_B), id);
+    assert.deepEqual(folder.run.owner, SESSION_B);
+  });
+
+  test("hands back the run as stored", async () => {
+    /** Whoever took it over can see where it stands. */
+    const { folder, id } = await runWithOwnerGone("asks");
+    const { run } = await takeOverIn(folderSession(folder, SESSION_B), id);
+    assert.deepEqual([run.owner, run.status, run.question], [SESSION_B, "halted", "Keep it?"]);
+  });
+
+  test("leaves a halted run ready for an answer", async () => {
+    /** The answer then carries the run to its end. */
+    const { folder, id } = await runWithOwnerGone("asks");
+    const b = folderSession(folder, SESSION_B);
+    await takeOverIn(b, id);
+    assert.equal((await (await answerIn(b, id)).finished).outcome, "pass");
+  });
+
+  test("leaves a paused run ready for a retry", async () => {
+    /** The retry then carries the run to its end. */
+    const { folder, id } = await runWithOwnerGone("breaks");
+    const b = folderSession(folder, SESSION_B);
+    await takeOverIn(b, id);
+    assert.equal((await (await retryIn(b, id)).finished).outcome, "pass");
+  });
+
+  test("recovers nothing when the run is halted", async () => {
+    /** It waits for the user, as before. */
+    const { folder, id } = await runWithOwnerGone("asks");
+    assert.equal((await takeOverIn(folderSession(folder, SESSION_B), id)).recovering, undefined);
+  });
+
+  test("carries a cut-off run on to its end", async () => {
+    /** The same recovery as when a session opens. */
+    const { folder, id } = await runWithOwnerGone("works");
+    const { recovering } = await takeOverIn(folderSession(folder, SESSION_B), id);
+    assert.equal((await recovering?.finished)?.outcome, "pass");
+  });
+
+  test("is refused while the owner exists", async () => {
+    /** A run never changes owner under a session that is still open. */
+    const { folder, id } = await runOwnedByA("works");
+    await assert.rejects(takeOverIn(folderSession(folder, SESSION_B), id), errorNaming(RunOwnedElsewhereError, id));
+  });
+
+  test("is refused when the host can't tell whether the owner exists", async () => {
+    /** A run that may be owned counts as owned. */
+    const { folder, id } = await runOwnedByA("works");
+    folder.cannotTell = true;
+    await assert.rejects(takeOverIn(folderSession(folder, SESSION_B), id), errorNaming(RunOwnedElsewhereError, id));
+  });
+
+  test("gives the run to only one of two sessions at the same moment", async () => {
+    /** The other is told that another session owns it now. */
+    const { folder, id } = await runWithOwnerGone("asks");
+    const both = [folderSession(folder, SESSION_B), folderSession(folder, SESSION_C)];
+    const results = await Promise.allSettled(both.map((each) => takeOverIn(each, id)));
+    const refused = results.flatMap((result) => (result.status === "rejected" ? [result.reason] : []));
+    assert.ok(refused.length === 1 && errorNaming(RunOwnedElsewhereError, id)(refused[0]));
+  });
+
+  test("starts no second agent on a run this session already works on", async () => {
+    /** Asking twice changes nothing. */
+    const { a, id } = await runOwnedByA("works");
+    await takeOverIn(a, id);
+    await settle();
+    assert.deepEqual(a.agents, ["run"]);
+  });
+
+  test("refuses an id no run has", async () => {
+    /** There is nothing to own. */
+    await assert.rejects(
+      takeOverIn(folderSession(new SharedFolder(), SESSION_B), "ghost"),
+      errorNaming(NoUnfinishedRunError, "ghost"),
+    );
+  });
+
+  test("refuses a run that has ended", async () => {
+    /** An ended run needs no owner. */
+    const { folder, id } = await runWithOwnerGone("passes");
+    await assert.rejects(takeOverIn(folderSession(folder, SESSION_B), id), errorNaming(NoUnfinishedRunError, id));
+  });
+});
+
+describe("looking up the folder's run", () => {
+  test("gives nothing in a folder without a run", async () => {
+    /** The pane then offers the state machines. */
+    assert.equal(await folderSession(new SharedFolder(), SESSION_B).engine.folderRun(), undefined);
+  });
+
+  test("gives nothing once the run has ended", async () => {
+    /** The folder is free again. */
+    const { folder } = await runOwnedByA("passes");
+    assert.equal(await folderSession(folder, SESSION_B).engine.folderRun(), undefined);
+  });
+
+  test("gives the run as its owner last stored it", async () => {
+    /** Another session sees the same run. */
+    const { folder } = await runOwnedByA("asks");
+    assert.deepEqual((await folderSession(folder, SESSION_B).engine.folderRun())?.run, folder.run);
+  });
+
+  test("says when the run is this session's", async () => {
+    const { a } = await runOwnedByA("asks");
+    assert.equal((await a.engine.folderRun())?.ownership, "this-session");
+  });
+
+  test("says when the run is another session's", async () => {
+    const { folder } = await runOwnedByA("asks");
+    assert.equal((await folderSession(folder, SESSION_B).engine.folderRun())?.ownership, "another-session");
+  });
+
+  test("says when the owner is gone", async () => {
+    const { folder } = await runWithOwnerGone("asks");
+    assert.equal((await folderSession(folder, SESSION_B).engine.folderRun())?.ownership, "gone");
+  });
+
+  test("counts the run as another session's when the host can't tell", async () => {
+    const { folder } = await runOwnedByA("asks");
+    folder.cannotTell = true;
+    assert.equal((await folderSession(folder, SESSION_B).engine.folderRun())?.ownership, "another-session");
   });
 });
