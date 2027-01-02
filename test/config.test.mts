@@ -52,6 +52,18 @@ class FakeHost implements Host {
     return this.snapshots.get(id);
   }
 
+  async thisOwner(): Promise<never> {
+    throw new Error("the fake host owns no run");
+  }
+
+  async ownerPresence(): Promise<never> {
+    throw new Error("the fake host owns no run");
+  }
+
+  async becomeOwner(): Promise<never> {
+    throw new Error("the fake host owns no run");
+  }
+
   async loadUnfinished(): Promise<RunSnapshot | undefined> {
     return [...this.snapshots.values()].find(({ status }) => status !== "ended");
   }

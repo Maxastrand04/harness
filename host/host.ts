@@ -1,4 +1,4 @@
-import type { RunSnapshot } from "../engine/snapshot.ts";
+import type { RunOwner, RunSnapshot } from "../engine/snapshot.ts";
 
 /** A process the host started for a runner, with its output as it arrives. */
 export interface HostProcess {
@@ -20,6 +20,9 @@ export interface HostProcess {
 
 /** Changes to the environment a process starts with, keyed by variable name. `undefined` removes the variable. */
 export type ProcessEnvironment = Readonly<Record<string, string | undefined>>;
+
+/** Whether an owner's process still exists. `unknown` means the host could not find out. */
+export type OwnerPresence = "exists" | "gone" | "unknown";
 
 /**
  * The program the engine runs inside, for one project folder (ADR-0006). The
@@ -51,6 +54,36 @@ export interface Host {
    * @returns That run's latest snapshot, or `undefined` when the folder has none.
    */
   loadUnfinished(): Promise<RunSnapshot | undefined>;
+
+  /**
+   * Name the session this host belongs to, as the owner of a run. Every host in
+   * the same process gives the same answer, also after a reload. The engine
+   * calls it before it starts, takes over or acts on a run (ADR-0038).
+   *
+   * @returns The process the host runs in.
+   * @throws {UnidentifiedSessionError} The host could not find out which process it runs in.
+   */
+  thisOwner(): Promise<RunOwner>;
+
+  /**
+   * Find out whether the process of a run's owner still exists. The engine
+   * calls it when a run belongs to another session (ADR-0038).
+   *
+   * @param owner The owner stored with the run.
+   * @returns Whether that process exists. Another process with the same id does not count as the owner.
+   */
+  ownerPresence(owner: RunOwner): Promise<OwnerPresence>;
+
+  /**
+   * Store the snapshot that makes this session a run's owner, unless another
+   * session got there first. The engine calls it instead of `saveSnapshot` when
+   * it starts a run or takes one over.
+   *
+   * @param snapshot The run's full snapshot, which names this session as its owner.
+   * @param seen The folder's unfinished run as the engine last read it, or `undefined` when it had none.
+   * @returns `true` once the snapshot is stored, or `false` with nothing stored when the folder's unfinished run or its owner is no longer the one seen.
+   */
+  becomeOwner(snapshot: RunSnapshot, seen: RunSnapshot | undefined): Promise<boolean>;
 
   /**
    * Show the user where a run stands, such as in the mod's pane.

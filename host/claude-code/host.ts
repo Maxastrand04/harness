@@ -1,9 +1,11 @@
 import type { EngineInterface } from "claude-code";
-import type { RunSnapshot } from "../../engine/snapshot.ts";
+import { sameOwner } from "../../engine/owner.ts";
+import type { RunOwner, RunSnapshot } from "../../engine/snapshot.ts";
 import { MissingFileError } from "../errors/missing-file.ts";
 import type { Host } from "../host.ts";
 import { runMessage, tellMainAgent } from "./message.ts";
 import { isNotFound } from "./not-found.ts";
+import { findPresence, findThisOwner } from "./owner.ts";
 import { startProcess } from "./process.ts";
 import { showRun } from "./state.ts";
 
@@ -18,6 +20,7 @@ import { showRun } from "./state.ts";
  * @returns The host for that folder.
  */
 export function claudeCodeHost($: EngineInterface, projectFolder: string): Host {
+  let thisOwner: RunOwner | undefined;
   return {
     async saveSnapshot(snapshot) {
       await $.store.set(storeKey(projectFolder), snapshot);
@@ -29,8 +32,25 @@ export function claudeCodeHost($: EngineInterface, projectFolder: string): Host 
     },
 
     async loadUnfinished() {
-      const stored = await storedRun($, projectFolder);
-      return stored?.status === "ended" ? undefined : stored;
+      return unlessEnded(await storedRun($, projectFolder));
+    },
+
+    async thisOwner() {
+      thisOwner ??= await findThisOwner($, projectFolder);
+      return thisOwner;
+    },
+
+    ownerPresence: (owner) => findPresence($, projectFolder, owner),
+
+    async becomeOwner(snapshot, seen) {
+      const key = storeKey(projectFolder);
+      const { value, version } = await $.store.get(key, { isVersioned: true });
+      const unfinished = unlessEnded(value as RunSnapshot | undefined);
+      if (unfinished?.id !== seen?.id || !sameOwner(unfinished?.owner, seen?.owner)) return false;
+      const { isSet } = await $.store.set(key, snapshot, { ifVersion: version });
+      if (!isSet) return false;
+      await showRun($, snapshot);
+      return true;
     },
 
     async sendProgress(snapshot) {
@@ -87,6 +107,10 @@ export async function restoreRun($: EngineInterface, projectFolder: string): Pro
 
 async function storedRun($: EngineInterface, projectFolder: string): Promise<RunSnapshot | undefined> {
   return (await $.store.get(storeKey(projectFolder))) as RunSnapshot | undefined;
+}
+
+function unlessEnded(run: RunSnapshot | undefined): RunSnapshot | undefined {
+  return run?.status === "ended" ? undefined : run;
 }
 
 function storeKey(projectFolder: string): string {

@@ -299,3 +299,44 @@ describe("a stored run with parts for only some stations", () => {
     assert.deepEqual(textsOf(run), ["build", "review", "  session"]);
   });
 });
+
+describe("the run's section for a session that does not own it", () => {
+  const texts = (section: ReturnType<typeof runSection>) =>
+    [section.title, section.note, ...section.rows.flatMap(({ text, note }) => [text, note])].join("\n");
+
+  test("says another session owns the run", () => {
+    /** The user learns why there is nothing to do here. */
+    assert.match(texts(runSection(runWith({ build: "running" }), ENTERED, "another-session")), /another session owns/i);
+  });
+
+  test("says to act on the run in the session that owns it", () => {
+    /** The user learns where to go. */
+    assert.match(
+      texts(runSection(runWith({ build: "running" }), ENTERED, "another-session")),
+      /act on it in that session/i,
+    );
+  });
+
+  test("shows no station of another session's run", () => {
+    /** Its progress belongs in the other session's pane. */
+    assert.doesNotMatch(texts(runSection(runWith({ build: "running" }), ENTERED, "another-session")), /build/);
+  });
+
+  test("marks a cut-off station as interrupted once the owner is gone", () => {
+    /** Nothing works on it any more. */
+    const row = runSection(runWith({ build: "running" }), ENTERED, "gone").rows.find(({ text }) => text === "build");
+    assert.equal(row?.note, "interrupted");
+  });
+
+  test("shows nothing as running once the owner is gone", () => {
+    /** A cut-off station's parts have stopped too. */
+    const run = runWithParts("running", [sessionPart("running")]);
+    assert.doesNotMatch(texts(runSection(run, ENTERED, "gone")), /running/);
+  });
+
+  test("still shows a halted station as halted once the owner is gone", () => {
+    /** The run waits for its answer, whoever owns it. */
+    const row = runSection(runWith({ build: "halt" }), ENTERED, "gone").rows.find(({ text }) => text === "build");
+    assert.equal(row?.note, "halted");
+  });
+});

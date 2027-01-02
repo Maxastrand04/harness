@@ -1,7 +1,8 @@
 import { describe, expect, test } from "claude-code/testing";
 import type { Engine } from "claude-code/testing";
 import type { On } from "claude-code";
-import type { RunSnapshot } from "../../../engine/snapshot.ts";
+import type { RunOwner, RunSnapshot } from "../../../engine/snapshot.ts";
+import { ProcessTable, THIS_PROCESS, THIS_START, answerRunPs, spawnedPs } from "./process-table.ts";
 
 // ---------------------------------------------------------------------------
 // The world beneath the mod: files, storage, session state, the chat, and a
@@ -48,11 +49,15 @@ class World {
   readonly toasts: string[] = [];
   /** The mod's store, which outlives a session. */
   readonly store = new Map<string, { value: unknown; version: number }>();
+  /** The running processes on this computer, as `ps` sees them. */
+  readonly processes = new ProcessTable();
   /** Session state, which a new session starts without. */
   state = new Map<string, { value: unknown; version: number }>();
   claudeInstalled = true;
   /** When set, every write to the mod's store is refused with this reason. */
   storeBroken: string | undefined = undefined;
+  /** Called right before the store decides on a write. */
+  beforeStoreSet: () => void = () => {};
   /** Called as each `claude` session starts. */
   onSession: () => void = () => {};
 
@@ -66,6 +71,8 @@ class World {
 function world(on: On, config: Json | string = globalConfig()): World {
   const it = new World();
   it.files.set(CONFIG, typeof config === "string" ? config : JSON.stringify(config));
+
+  answerRunPs(on, it.processes);
 
   // A timer that is due at once fires, and any other waits for as long as the test lasts.
   on("clock.now", () => ({ value: 0 }));
@@ -108,9 +115,10 @@ function world(on: On, config: Json | string = globalConfig()): World {
 
   on("store.get", (_, e) => {
     const { value, version } = it.store.get(e.key) ?? { value: undefined, version: 0 };
-    return { value: e.isVersioned === true ? { value, version } : value };
+    return e.isVersioned === true ? { value, version } : { value };
   });
   on("store.set", (_, e) => {
+    it.beforeStoreSet();
     if (it.storeBroken !== undefined) return { deny: it.storeBroken };
     const held = it.store.get(e.key)?.version ?? 0;
     if (e.ifVersion !== undefined && e.ifVersion !== held) return { value: { isSet: false, version: held } };
@@ -130,6 +138,8 @@ function world(on: On, config: Json | string = globalConfig()): World {
   });
 
   on("process.spawn", async function* (_, e, next) {
+    const ps = spawnedPs(e, it.processes);
+    if (ps !== undefined) return yield* ps;
     const child = unwrapped(e.argv, { ...it.variables, ...e.env });
     if (child.command !== "claude" || !it.claudeInstalled) {
       throw new Error(`failed to start: ENOENT: Executable not found in $PATH: "${child.command}"`);
@@ -344,11 +354,11 @@ describe("loading the mod", () => {
     expect(it.commands).toContain("harness");
   });
 
-  test("registers the start, answer, retry and end tools", async ($, on) => {
-    /** The main agent can call all four tools once the session has started. */
+  test("registers the start, answer, retry, end and take_over tools", async ($, on) => {
+    /** The main agent can call all five tools once the session has started. */
     const it = world(on);
     await open($);
-    expect([...it.tools].sort()).toEqual(["answer", "end", "retry", "start"]);
+    expect([...it.tools].sort()).toEqual(["answer", "end", "retry", "start", "take_over"]);
   });
 
   test("puts the folder's stored run back into session state", async ($, on) => {
@@ -1402,27 +1412,52 @@ describe("opening Claude Code after it died mid-station", () => {
     expect(it.messages.at(-1)).toContain(`Run ${id} (quick) paused on a problem`);
   });
 
-  test("marks child processes so a station's own session skips recovery", async ($, on) => {
-    /** A station's headless Claude session loads the mod in the same folder and must not recover its own run. */
+  test("marks a station's child process with HARNESS_CHILD", async ($, on) => {
+    /** A station's headless Claude session can tell it is a child of the harness. */
     const { it } = await killedMidStation($, on, passes());
     expect(it.sessions[0]?.variables["HARNESS_CHILD"]).toBe("1");
+  });
+
+  test("skips recovery in a station's own session", async ($, on) => {
+    /** A station's headless Claude session loads the mod in the same folder and must not recover its own run. */
+    const { it } = await killedMidStation($, on, passes());
     it.variables["HARNESS_CHILD"] = "1";
     await openAnew($, it);
     expect(it.sessions).toHaveLength(1);
   });
 
-  test("still registers tools and tells the main agent when recovery cannot save", async ($, on) => {
-    /** A broken store during recovery must not leave the session without harness commands and tools. */
+  test("still registers tools when recovery cannot save", async ($, on) => {
+    /** A broken store during recovery must not leave the session without harness tools. */
     const it = world(on);
     it.scripts.push(works());
     await open($);
     await started($, it);
     it.tools.length = 0;
+    it.storeBroken = "the disk is full";
+    await openAnew($, it);
+    expect([...it.tools].sort()).toEqual(["answer", "end", "retry", "start", "take_over"]);
+  });
+
+  test("still registers commands when recovery cannot save", async ($, on) => {
+    /** A broken store during recovery must not leave the session without harness commands. */
+    const it = world(on);
+    it.scripts.push(works());
+    await open($);
+    await started($, it);
     it.commands.length = 0;
     it.storeBroken = "the disk is full";
     await openAnew($, it);
-    expect(it.tools).toEqual(["start", "answer", "retry", "end"]);
     expect(it.commands).toEqual(["run", "harness"]);
+  });
+
+  test("tells the main agent when recovery cannot save", async ($, on) => {
+    /** A broken store during recovery is reported to the main agent. */
+    const it = world(on);
+    it.scripts.push(works());
+    await open($);
+    await started($, it);
+    it.storeBroken = "the disk is full";
+    await openAnew($, it);
     expect(it.messages.at(-1)).toContain("the disk is full");
   });
 });
@@ -1455,5 +1490,227 @@ describe("opening Claude Code on a broken config after it died mid-station", () 
     it.files.set(CONFIG, JSON.stringify(globalConfig()));
     await call($, "retry", { run: id });
     expect(valuesOf(it.sessions[1], "--resume")).toEqual(["s1"]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Owning a run across Claude Code sessions
+// ---------------------------------------------------------------------------
+
+const THIS_SESSION: RunOwner = { processId: THIS_PROCESS, startedAt: THIS_START };
+const OTHER_SESSION: RunOwner = { processId: 100, startedAt: "Fri Jan  1 09:00:00 2027" };
+const FOLDER_KEY = `folder:${PROJECT}`;
+const ANOTHER_OWNS = /another session owns/i;
+const TAKE_OVER_FIRST = /take the run over/i;
+
+function putRun(it: World, run: RunSnapshot): void {
+  const version = (it.store.get(FOLDER_KEY)?.version ?? 0) + 1;
+  it.store.set(FOLDER_KEY, { value: JSON.parse(JSON.stringify(run)), version });
+}
+
+const storedRun = (it: World): RunSnapshot | undefined => it.store.get(FOLDER_KEY)?.value as RunSnapshot | undefined;
+
+function othersRun(status: "running" | "halted" | "paused", changes: Partial<RunSnapshot> = {}): RunSnapshot {
+  return {
+    id: "run-1",
+    owner: OTHER_SESSION,
+    machine: {
+      name: "quick",
+      start: "build",
+      defaultVisitLimit: 3,
+      stations: { build: { skill: "build-it", runner: "claude", model: "opus", next: {} } },
+      inputs: {},
+      validators: {},
+    },
+    inputs: {},
+    status,
+    current: "build",
+    enteredAt: 1_000_000,
+    stations: { build: status === "halted" ? "halt" : status },
+    visits: { build: 1 },
+    carried: undefined,
+    haltedOn: [],
+    answers: {},
+    question: status === "halted" ? "Keep it?" : undefined,
+    problem:
+      status === "paused"
+        ? { station: "build", step: "start", printed: PROBLEM_PRINTED, timesInARow: 1 }
+        : undefined,
+    outcome: undefined,
+    session: { id: "s1", runner: "claude", model: "opus" },
+    denied: {},
+    ...changes,
+  };
+}
+
+async function openBesideOwner($: Engine, on: On, run: RunSnapshot, env: Record<string, string> = {}): Promise<World> {
+  const it = world(on);
+  Object.assign(it.variables, env);
+  it.processes.started.set(OTHER_SESSION.processId, OTHER_SESSION.startedAt);
+  putRun(it, run);
+  await open($);
+  await settle($);
+  return it;
+}
+
+async function openThenOwnerGoes($: Engine, on: On, run: RunSnapshot): Promise<World> {
+  const it = await openBesideOwner($, on, run);
+  it.processes.started.delete(OTHER_SESSION.processId);
+  return it;
+}
+
+describe("owning a run in Claude Code", () => {
+  test("stores this session's process with a run it starts", async ($, on) => {
+    /** Another session can look the process up. */
+    const it = world(on);
+    it.scripts.push(works());
+    await open($);
+    await call($, "start", { machine: "quick" });
+    expect(storedRun(it)?.owner).toEqual(THIS_SESSION);
+  });
+
+  test("starts no second agent on a station another session works on", async ($, on) => {
+    /** A running station owned by another live session is left alone. */
+    const it = await openBesideOwner($, on, othersRun("running"));
+    expect(it.sessions).toHaveLength(0);
+  });
+
+  test("knows the owner from a session in another time zone", async ($, on) => {
+    /** A start time reads the same whatever zone a session is set to. */
+    const it = await openBesideOwner($, on, othersRun("running"), { TZ: "Europe/Stockholm" });
+    expect(it.sessions).toHaveLength(0);
+  });
+
+  test("knows the owner from a session in another language", async ($, on) => {
+    /** A start time reads the same whatever language a session is set to. */
+    const it = await openBesideOwner($, on, othersRun("running"), { LANG: "sv_SE.UTF-8" });
+    expect(it.sessions).toHaveLength(0);
+  });
+
+  test("leaves the run alone when processes can't be looked up", async ($, on) => {
+    /** A run that may be owned counts as owned. */
+    const it = world(on);
+    it.processes.started.set(OTHER_SESSION.processId, OTHER_SESSION.startedAt);
+    it.processes.broken = true;
+    putRun(it, othersRun("running"));
+    await open($);
+    await settle($);
+    expect(it.sessions).toHaveLength(0);
+  });
+
+  test("takes over when another process has the owner's id", async ($, on) => {
+    /** The same id with another start time is another process. */
+    const it = world(on);
+    it.processes.started.set(OTHER_SESSION.processId, "Fri Jan  1 15:30:00 2027");
+    putRun(it, othersRun("halted"));
+    await open($);
+    await settle($);
+    expect(storedRun(it)?.owner).toEqual(THIS_SESSION);
+  });
+
+  test("leaves a run alone that another session stored a moment earlier", async ($, on) => {
+    /** The store refuses the second of two sessions that start at once. */
+    const it = world(on);
+    it.processes.started.set(OTHER_SESSION.processId, OTHER_SESSION.startedAt);
+    await open($);
+    it.beforeStoreSet = () => {
+      it.beforeStoreSet = () => {};
+      putRun(it, othersRun("running"));
+    };
+    await call($, "start", { machine: "quick" });
+    expect(storedRun(it)?.id).toBe("run-1");
+  });
+
+  test("refuses to start a run when its own process can't be found", async ($, on) => {
+    /** The refusal says why. */
+    const it = world(on);
+    it.processes.broken = true;
+    await open($);
+    expect((await call($, "start", { machine: "quick" })).text).toMatch(/could not be identified/i);
+  });
+});
+
+const OWNED_TOOLS = [
+  ["start", "running", { machine: "quick" }],
+  ["answer", "halted", { run: "run-1", answer: "yes" }],
+  ["retry", "paused", { run: "run-1" }],
+  ["end", "running", { run: "run-1" }],
+] as const;
+
+describe("the main agent's tools on a run this session does not own", () => {
+  for (const [tool, status, input] of OWNED_TOOLS) {
+    test(`${tool} says another session owns the run`, async ($, on) => {
+      await openBesideOwner($, on, othersRun(status));
+      expect((await call($, tool, input)).text).toMatch(ANOTHER_OWNS);
+    });
+
+    test(`${tool} says to take the run over once the owner is gone`, async ($, on) => {
+      await openThenOwnerGoes($, on, othersRun(status));
+      expect((await call($, tool, input)).text).toMatch(TAKE_OVER_FIRST);
+    });
+  }
+
+  for (const [tool, status, input] of [
+    ["answer", "halted", { run: "run-1", answer: "yes" }],
+    ["retry", "paused", { run: "run-1" }],
+  ] as const) {
+    test(`${tool} reports ownership even when the config file is broken`, async ($, on) => {
+      const it = await openBesideOwner($, on, othersRun(status));
+      it.files.set(CONFIG, "{");
+      expect((await call($, tool, input)).text).toMatch(ANOTHER_OWNS);
+    });
+  }
+});
+
+describe("the take_over tool", () => {
+  test("makes this session the owner once the last one is gone", async ($, on) => {
+    /** The agent can do what the user's button does. */
+    const it = await openThenOwnerGoes($, on, othersRun("halted"));
+    await call($, "take_over", { run: "run-1" });
+    expect(storedRun(it)?.owner).toEqual(THIS_SESSION);
+  });
+
+  for (const [status, waitsOn] of [["halted", "Keep it?"], ["paused", PROBLEM_PRINTED]] as const) {
+    test(`tells the agent what a ${status} run waits on`, async ($, on) => {
+      /** The agent sees what the user would see in the pane. */
+      await openThenOwnerGoes($, on, othersRun(status));
+      expect((await call($, "take_over", { run: "run-1" })).text).toContain(waitsOn);
+    });
+  }
+
+  test("is refused while the owner exists, and says so", async ($, on) => {
+    await openBesideOwner($, on, othersRun("halted"));
+    expect((await call($, "take_over", { run: "run-1" })).text).toMatch(ANOTHER_OWNS);
+  });
+
+  test("is refused to a station's own agent, and says so", async ($, on) => {
+    /** A station's session has the mod too, and must never own the run it works for. */
+    const it = world(on);
+    it.variables["HARNESS_CHILD"] = "1";
+    putRun(it, othersRun("running"));
+    await open($);
+    await settle($);
+    expect((await call($, "take_over", { run: "run-1" })).text).toMatch(/station's (own )?(agent|session)/i);
+  });
+
+  test("start tool is refused to a station's own agent", async ($, on) => {
+    /** A station's session must never start and own a nested run. */
+    const it = world(on);
+    it.variables["HARNESS_CHILD"] = "1";
+    await open($);
+    await settle($);
+    const reply = await call($, "start", { machine: "quick" });
+    expect(reply.failed).toBe(true);
+    expect(reply.text).toMatch(/station's (own )?(agent|session)/i);
+    expect(it.sessions).toHaveLength(0);
+  });
+
+  test("/run is refused to a station's own agent", async ($, on) => {
+    const it = world(on);
+    it.variables["HARNESS_CHILD"] = "1";
+    await open($);
+    await settle($);
+    expect(await type($, "quick")).toMatch(/station's (own )?(agent|session)/i);
+    expect(it.sessions).toHaveLength(0);
   });
 });

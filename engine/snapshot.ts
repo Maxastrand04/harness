@@ -145,6 +145,11 @@ export interface CarriedFailure {
 export interface RunSnapshot {
   /** The run's id, made when it started, and the key its snapshot is stored under. */
   readonly id: string;
+  /**
+   * The session that started the run or took it over last. Missing in a
+   * snapshot stored by a version that did not record it.
+   */
+  readonly owner?: RunOwner;
   /** The machine as it was when the run started. Later config edits do not reach it. */
   readonly machine: StateMachine;
   /** The inputs the run started with, put into every station's prompt. */
@@ -209,6 +214,20 @@ export interface RunSnapshot {
    */
   readonly denied: Readonly<Record<string, readonly DeniedCall[]>>;
 }
+
+/** The host session that owns a run, named by the process it runs in (ADR-0038). */
+export interface RunOwner {
+  /** The process's id, which the system may give to another process once this one is gone. */
+  readonly processId: number;
+  /** When the process started, in UTC as the system spells it, such as `Fri Jan  1 21:29:22 2027`. */
+  readonly startedAt: string;
+}
+
+/**
+ * Who owns a run, as one session sees it. `gone` means its owner's process no
+ * longer exists, or that it was stored without an owner.
+ */
+export type Ownership = "this-session" | "another-session" | "gone";
 
 /** A runner session and what it runs on, so a resume goes to the runner that owns it. */
 export interface SessionRef {

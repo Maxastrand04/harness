@@ -1,9 +1,10 @@
 import { listMachines, loadConfig } from "../../engine/config.ts";
 import type { ListResult, LoadedConfig } from "../../engine/config.ts";
-import { NoHaltedRunError } from "../../engine/errors/no-halted-run.ts";
-import { NoPausedRunError } from "../../engine/errors/no-paused-run.ts";
 import { messageOf } from "../../engine/message.ts";
 import { Engine } from "../../engine/run.ts";
+import type { FolderRun } from "../../engine/run.ts";
+import type { RunSnapshot } from "../../engine/snapshot.ts";
+import type { RunnerTable } from "../../runner/runner.ts";
 import { runnerTable } from "../../runner/table.ts";
 import { VERSION_CONTROLS } from "../../vc/table.ts";
 import { ConfigProblemsError } from "../errors/config-problems.ts";
@@ -11,7 +12,7 @@ import type { Host } from "../host.ts";
 
 /**
  * The one way into the engine for everything in the mod that starts, answers,
- * retries, recovers or ends a run, such as the slash command, the agent tools
+ * retries, recovers, takes over or ends a run, such as the slash command, the agent tools
  * and the pane. Holds the session's one engine (ADR-0024).
  */
 export class Runs {
@@ -43,7 +44,10 @@ export class Runs {
    * @param inputs The run's inputs, keyed by name.
    * @returns The new run's id, while its first station works.
    * @throws {ConfigProblemsError} The config has problems, or defines no state machine with this name.
-   * @throws {RunInProgressError} The project folder has a run that has not ended.
+   * @throws {RunInProgressError} This session owns a run in the project folder that has not ended.
+   * @throws {RunOwnedElsewhereError} Another session owns a run in the project folder that has not ended.
+   * @throws {OwnerGoneError} The project folder's run has not ended and its owner is gone.
+   * @throws {UnidentifiedSessionError} The process this session runs in could not be identified.
    * @throws {MissingInputError} A required input has no value.
    * @throws {UnknownInputError} The state machine does not declare one of the inputs.
    */
@@ -66,16 +70,16 @@ export class Runs {
    * @param answer The user's answer.
    * @returns Resolves once the run is working again.
    * @throws {NoHaltedRunError} No run has this id, or it is not waiting for an answer.
+   * @throws {RunOwnedElsewhereError} Another session owns the run.
+   * @throws {OwnerGoneError} The run's owner is gone, and it has to be taken over first.
+   * @throws {UnidentifiedSessionError} The process this session runs in could not be identified.
    * @throws {ConfigProblemsError} The config has problems, or no longer defines the run's state machine.
    */
   async answer(id: string, answer: string): Promise<void> {
-    const run = await this.host.loadSnapshot(id);
-    if (run?.status !== "halted") throw new NoHaltedRunError(id);
-    const config = await this.configFor(run.machine.name);
     const active = await this.engine.answer({
       id,
       answer,
-      runners: runnerTable(config.runners),
+      loadRunners: (machine) => this.runnersFor(machine),
     });
     this.watch(active.finished);
   }
@@ -88,32 +92,31 @@ export class Runs {
    * @param startOver Whether to run the station in a new session, which the user has to have agreed to.
    * @returns Resolves once the run is working again.
    * @throws {NoPausedRunError} No run has this id, or it is not paused.
+   * @throws {RunOwnedElsewhereError} Another session owns the run.
+   * @throws {OwnerGoneError} The run's owner is gone, and it has to be taken over first.
+   * @throws {UnidentifiedSessionError} The process this session runs in could not be identified.
    * @throws {ConfigProblemsError} The config has problems, or no longer defines the run's state machine.
    */
   async retry(id: string, startOver: boolean): Promise<void> {
-    const run = await this.host.loadSnapshot(id);
-    if (run?.status !== "paused") throw new NoPausedRunError(id);
-    const config = await this.configFor(run.machine.name);
     const active = await this.engine.retry({
       id,
       startOver,
-      runners: runnerTable(config.runners),
+      loadRunners: (machine) => this.runnersFor(machine),
     });
     this.watch(active.finished);
   }
 
   /**
-   * Carry on the project folder's run when an earlier session died while one of
-   * its stations worked. Call it once, when the session starts. Reads the runner
-   * settings from the config again (ADR-0027), then leaves the run working in
-   * the background.
+   * Take over the project folder's run when its owner is gone, and carry it on
+   * when one of its stations was cut off. Call it once, when the session starts.
+   * Reads the runner settings from the config again (ADR-0027), then leaves the
+   * run working in the background.
    *
    * @returns Resolves once the run is working again or paused, or at once when there is nothing to recover.
+   * @throws {UnidentifiedSessionError} The run's owner is gone, and the process this session runs in could not be identified.
    */
   async recover(): Promise<void> {
-    const active = await this.engine.recover({
-      loadRunners: async (machine) => runnerTable((await this.configFor(machine)).runners),
-    });
+    const active = await this.engine.recover({ loadRunners: (machine) => this.runnersFor(machine) });
     if (active !== undefined) this.watch(active.finished);
   }
 
@@ -123,9 +126,41 @@ export class Runs {
    * @param id The run's id.
    * @returns Resolves once the run's processes have exited and it is saved as stopped.
    * @throws {NoUnfinishedRunError} No run has this id, or it has already ended.
+   * @throws {RunOwnedElsewhereError} Another session owns the run.
+   * @throws {OwnerGoneError} The run's owner is gone, and it has to be taken over first.
+   * @throws {UnidentifiedSessionError} The process this session runs in could not be identified.
    */
   async end(id: string): Promise<void> {
     await this.engine.end(id);
+  }
+
+  /**
+   * Take over a run whose owner is gone, for the pane's button and the main
+   * agent's tool. Leaves a cut-off run working in the background, and a halted
+   * or paused one waiting.
+   *
+   * @param id The run's id.
+   * @returns The run as it stands once this session owns it.
+   * @throws {NoUnfinishedRunError} No run has this id, or it has already ended.
+   * @throws {RunOwnedElsewhereError} Another session owns the run, or took it over first.
+   * @throws {UnidentifiedSessionError} The process this session runs in could not be identified.
+   */
+  async takeOver(id: string): Promise<RunSnapshot> {
+    const { run, recovering } = await this.engine.takeOver({
+      id,
+      loadRunners: (machine) => this.runnersFor(machine),
+    });
+    if (recovering !== undefined) this.watch(recovering.finished);
+    return run;
+  }
+
+  /**
+   * Look up the folder's unfinished run and who owns it, for the pane.
+   *
+   * @returns The run and its ownership, or `undefined` when the folder has no unfinished run.
+   */
+  async folderRun(): Promise<FolderRun | undefined> {
+    return this.engine.folderRun();
   }
 
   /**
@@ -135,6 +170,11 @@ export class Runs {
    */
   async machines(): Promise<ListResult> {
     return listMachines(this.host);
+  }
+
+  /** Build the runner table from the config as it is now, or throw the config's problems. */
+  private async runnersFor(machine: string): Promise<RunnerTable> {
+    return runnerTable((await this.configFor(machine)).runners);
   }
 
   /** Load the config for a state machine, or throw its problems. */

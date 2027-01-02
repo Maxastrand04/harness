@@ -70,6 +70,18 @@ export class NodeHost implements Host {
     return this.#home;
   }
 
+  async thisOwner(): Promise<never> {
+    return unused("thisOwner");
+  }
+
+  async ownerPresence(): Promise<never> {
+    return unused("ownerPresence");
+  }
+
+  async becomeOwner(): Promise<never> {
+    return unused("becomeOwner");
+  }
+
   async saveSnapshot(): Promise<never> {
     return unused("saveSnapshot");
   }
