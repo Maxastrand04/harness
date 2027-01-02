@@ -81,7 +81,7 @@ export const register: Register = (on) => {
         inputs?: Readonly<Record<string, string>>;
       };
       const id = await startInPane($, started, { machine, branch, inputs }, control);
-      return { id };
+      return `Started run ${id}`;
     }),
   );
 
