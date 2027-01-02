@@ -75,8 +75,12 @@ export const register: Register = (on) => {
 
   on("tool.call", { tool: "mcp__harness__start" }, ($, e) =>
     toolResult(runs, async (started) => {
-      const { machine, inputs = {} } = e as unknown as { machine: string; inputs?: Readonly<Record<string, string>> };
-      const id = await startInPane($, started, { machine, branch: undefined, inputs }, control);
+      const { machine, branch, inputs = {} } = e as unknown as {
+        machine: string;
+        branch?: string;
+        inputs?: Readonly<Record<string, string>>;
+      };
+      const id = await startInPane($, started, { machine, branch, inputs }, control);
       return { id };
     }),
   );

@@ -1,13 +1,15 @@
-import { listMachines, loadConfig } from "../engine/config.ts";
+import { listMachines, loadConfig, readWorktrees } from "../engine/config.ts";
 import type { ListResult, LoadedConfig, WorktreesResult } from "../engine/config.ts";
 import { messageOf } from "../engine/message.ts";
 import { Engine } from "../engine/run.ts";
 import type { FolderRun } from "../engine/run.ts";
-import type { RunSnapshot } from "../engine/snapshot.ts";
+import type { RunFolder, RunSnapshot } from "../engine/snapshot.ts";
 import type { RunnerTable } from "../runner/runner.ts";
 import { runnerTable } from "../runner/table.ts";
-import { VERSION_CONTROLS } from "../vc/table.ts";
+import { VERSION_CONTROLS, openWorktree } from "../vc/table.ts";
 import { ConfigProblemsError } from "./errors/config-problems.ts";
+import { MissingBranchError } from "./errors/missing-branch.ts";
+import { WorktreesOffError } from "./errors/worktrees-off.ts";
 import type { Host } from "./host.ts";
 
 /** What the user or the main agent asks for when starting a run, from the run command, the start form or the start tool. */
@@ -68,12 +70,33 @@ export class Runs {
    * @throws {MissingInputError} A required input has no value.
    * @throws {UnknownInputError} The state machine does not declare one of the inputs.
    */
-  async start({ machine, inputs }: RunRequest): Promise<string> {
-    const config = await this.configFor(machine);
+  async start({ machine, branch, inputs }: RunRequest): Promise<string> {
+    const setting = await this.worktrees();
+    if (!setting.ok) throw new ConfigProblemsError(setting.problems);
+    const named = branch === "" ? undefined : branch;
+    if (!setting.worktrees) {
+      if (named !== undefined) throw new WorktreesOffError(named);
+      return this.startIn({ path: this.projectFolder, worktree: undefined }, machine, inputs);
+    }
+    if (named === undefined) throw new MissingBranchError();
+
+    const worktree = await openWorktree(this.host, this.projectFolder, named);
+    try {
+      return await this.startIn({ path: worktree.folder, worktree: worktree.name }, machine, inputs);
+    } catch (error) {
+      // The start's own refusal is what the user has to hear, even when the worktree can't be taken back.
+      await worktree.undo().catch(() => {});
+      throw error;
+    }
+  }
+
+  /** Start a run in a folder, on the config as that folder has it. */
+  private async startIn(folder: RunFolder, machine: string, inputs: RunRequest["inputs"]): Promise<string> {
+    const config = await this.configFor(machine, folder.path);
     const active = await this.engine.start({
       machine: config.machine,
       inputs,
-      folder: { path: this.projectFolder, worktree: undefined },
+      folder,
       runners: runnerTable(config.runners),
     });
     this.watch(active.finished);
@@ -98,7 +121,7 @@ export class Runs {
     const active = await this.engine.answer({
       id,
       answer,
-      loadRunners: (machine) => this.runnersFor(machine),
+      loadRunners: (machine, folder) => this.runnersFor(machine, folder),
     });
     this.watch(active.finished);
   }
@@ -121,7 +144,7 @@ export class Runs {
     const active = await this.engine.retry({
       id,
       startOver,
-      loadRunners: (machine) => this.runnersFor(machine),
+      loadRunners: (machine, folder) => this.runnersFor(machine, folder),
     });
     this.watch(active.finished);
   }
@@ -136,7 +159,7 @@ export class Runs {
    * @throws {UnidentifiedSessionError} The run's owner is gone, and the process this session runs in could not be identified.
    */
   async recover(): Promise<void> {
-    const active = await this.engine.recover({ loadRunners: (machine) => this.runnersFor(machine) });
+    const active = await this.engine.recover({ loadRunners: (machine, folder) => this.runnersFor(machine, folder) });
     if (active !== undefined) this.watch(active.finished);
   }
 
@@ -168,7 +191,7 @@ export class Runs {
   async takeOver(id: string): Promise<RunSnapshot> {
     const { run, recovering } = await this.engine.takeOver({
       id,
-      loadRunners: (machine) => this.runnersFor(machine),
+      loadRunners: (machine, folder) => this.runnersFor(machine, folder),
     });
     if (recovering !== undefined) this.watch(recovering.finished);
     return run;
@@ -199,19 +222,19 @@ export class Runs {
    * @returns Whether worktrees are on, or the problems that keep the repo config from being read.
    */
   async worktrees(): Promise<WorktreesResult> {
-    throw new Error("Not implemented");
+    return readWorktrees(this.host, this.projectFolder);
   }
 
   /** Build the runner table from the config as it is now, or throw the config's problems. */
-  private async runnersFor(machine: string): Promise<RunnerTable> {
-    return runnerTable((await this.configFor(machine)).runners);
+  private async runnersFor(machine: string, folder: string): Promise<RunnerTable> {
+    return runnerTable((await this.configFor(machine, folder)).runners);
   }
 
-  /** Load the config for a state machine, or throw its problems. */
-  private async configFor(machine: string): Promise<LoadedConfig> {
+  /** Load the config for a state machine, with the repo config of `folder`, or throw its problems. */
+  private async configFor(machine: string, folder: string): Promise<LoadedConfig> {
     const loaded = await loadConfig({
       machine,
-      repoRoot: this.projectFolder,
+      repoRoot: folder,
       host: this.host,
       runners: runnerTable({}),
       versionControls: VERSION_CONTROLS,

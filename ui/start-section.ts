@@ -81,11 +81,11 @@ export function machineChoices(machines: readonly MachineSummary[]): readonly Ma
  * @returns The branch's field first when worktrees are on, then one field per declared input, in declaration order.
  */
 export function formFields(machine: MachineSummary, worktrees: boolean): readonly FormField[] {
-  return Object.entries(machine.inputs).map(([name, { required }]) => ({
-    kind: "input",
-    name,
-    label: required ? `${name} (required)` : name,
-  }));
+  const branch: FormField = { kind: "branch", name: "branch", label: "branch (required)" };
+  const inputs = Object.entries(machine.inputs).map(
+    ([name, { required }]): FormField => ({ kind: "input", name, label: required ? `${name} (required)` : name }),
+  );
+  return worktrees ? [branch, ...inputs] : inputs;
 }
 
 /**

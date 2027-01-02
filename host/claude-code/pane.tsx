@@ -6,6 +6,7 @@ import { PROBLEM_COLOUR, STATION_LOOKS } from "../../ui/look.ts";
 import { runSection } from "../../ui/run-section.ts";
 import type { Row } from "../../ui/section.ts";
 import { PANE_LABELS, formFields, haltView, machineChoices, problemView } from "../../ui/start-section.ts";
+import type { FormField } from "../../ui/start-section.ts";
 import type { Action, ResolvedKeybindings } from "../keybindings.ts";
 import type { Runs } from "../runs.ts";
 import { currentRun } from "./state.ts";
@@ -117,6 +118,8 @@ export class PaneControl {
   screen: Screen = { kind: "idle" };
   /** What the user typed in the start form, keyed by input name. */
   values: Record<string, string> = {};
+  /** What the user typed as the start form's branch, kept apart since an input may be called `branch`. */
+  branch = "";
   /** What the user typed as an answer. */
   answer = "";
   /** Why the last start, answer, retry, end or takeover was refused, or `undefined`. */
@@ -158,6 +161,7 @@ export class PaneControl {
   reset(): void {
     this.screen = { kind: "idle" };
     this.values = {};
+    this.branch = "";
     this.answer = "";
     this.refusal = undefined;
     this.focused = undefined;
@@ -238,12 +242,15 @@ export async function drawPane(
 
   const listed = await control.runs?.machines();
   const picked = pickedMachine(listed, control.screen);
-  if (picked !== undefined) control.showing(`form:${picked.name}`, firstOfForm(picked));
+  const setting = picked === undefined ? undefined : await control.runs?.worktrees();
+  // A repo config that can't be read shows no branch field, and the start says what is wrong with it.
+  const worktrees = setting?.ok === true && setting.worktrees;
+  if (picked !== undefined) control.showing(`form:${picked.name}`, firstOfForm(picked, worktrees));
   else control.showing("list", firstOfList(listed));
   return (
     <Box flexDirection="column">
       {run === undefined ? progress : null}
-      {listed === undefined ? null : <Picking {...part} listed={listed} />}
+      {listed === undefined ? null : <Picking {...part} listed={listed} worktrees={worktrees} />}
     </Box>
   );
 }
@@ -257,6 +264,8 @@ interface PartProps {
 interface ListedProps extends PartProps {
   /** What reading the config's state machines gave. */
   readonly listed: ListResult;
+  /** Whether a start has to name a branch. */
+  readonly worktrees: boolean;
 }
 
 /** Act on a run and draw the pane again, remembering why when it is refused. */
@@ -286,6 +295,7 @@ function Progress({ elements, run, now, ownership }: ProgressProps): RenderEleme
   const section = runSection(run, now, ownership);
   return (
     <Box flexDirection="column">
+      {section.above !== undefined ? <Text dimColor>{section.above}</Text> : null}
       <Box gap={1}>
         <Text bold>{section.title}</Text>
         {section.note !== undefined ? <Text dimColor>{section.note}</Text> : null}
@@ -343,9 +353,14 @@ function pickedMachine(listed: ListResult | undefined, screen: Screen): MachineS
 }
 
 /** The key of a start form's first control. */
-function firstOfForm(machine: MachineSummary): string {
-  const [field] = formFields(machine, false);
-  return field === undefined ? "start" : `input:${field.name}`;
+function firstOfForm(machine: MachineSummary, worktrees: boolean): string {
+  const [field] = formFields(machine, worktrees);
+  return field === undefined ? "start" : keyOf(field);
+}
+
+/** The key of a start form field's control. */
+function keyOf({ kind, name }: FormField): string {
+  return kind === "branch" ? "branch" : `input:${name}`;
 }
 
 /** The key of the first state machine's button, or `undefined` when the list has none. */
@@ -355,13 +370,13 @@ function firstOfList(listed: ListResult | undefined): string | undefined {
 }
 
 /** The config's problems, the start form of the machine picked, or the list to pick from. */
-function Picking({ listed, ...part }: ListedProps): RenderElement {
+function Picking({ listed, worktrees, ...part }: ListedProps): RenderElement {
   if (!listed.ok) return <Problems elements={part.elements} problems={listed.problems} />;
   const picked = pickedMachine(listed, part.control.screen);
   return picked === undefined ? (
     <MachineList {...part} machines={listed.machines} />
   ) : (
-    <StartForm {...part} machine={picked} />
+    <StartForm {...part} machine={picked} worktrees={worktrees} />
   );
 }
 
@@ -402,6 +417,7 @@ function MachineList({
           onPress={() => {
             control.screen = { kind: "form", machine: choice.name };
             control.values = {};
+            control.branch = "";
             control.refusal = undefined;
             redraw();
           }}
@@ -414,26 +430,39 @@ function MachineList({
   );
 }
 
-/** One field per input of the picked state machine, and the start button. */
-function StartForm({ machine, ...part }: PartProps & { machine: MachineSummary }): RenderElement {
+/** The branch's field when a start needs one, one field per input of the picked state machine, and the start button. */
+function StartForm({
+  machine,
+  worktrees,
+  ...part
+}: PartProps & { machine: MachineSummary; worktrees: boolean }): RenderElement {
   const { elements, control, redraw } = part;
   const { Box, Text, Button, Input } = elements;
-  const fields = formFields(machine, false);
-  const start = (): Promise<void> => attempt(part, () => control.runs?.start({ machine: machine.name, branch: undefined, inputs: filled(control.values) }));
+  const fields = formFields(machine, worktrees);
+  const typed = ({ kind, name }: FormField): string => (kind === "branch" ? control.branch : (control.values[name] ?? ""));
+  const type = ({ kind, name }: FormField, value: string): void => {
+    if (kind === "branch") control.branch = value;
+    else control.values[name] = value;
+  };
+  // An empty branch counts as none, which the start checks against the setting.
+  const start = (): Promise<void> =>
+    attempt(part, () =>
+      control.runs?.start({ machine: machine.name, branch: control.branch || undefined, inputs: filled(control.values) }),
+    );
   return (
     <Box flexDirection="column">
       <Text bold>{machine.name}</Text>
       {fields.map((field, index) => (
         <Input
-          key={`input:${field.name}`}
+          key={keyOf(field)}
           label={field.label}
           autoFocus={index === 0 ? true : undefined}
-          value={control.values[field.name] ?? ""}
+          value={typed(field)}
           onInput={(value) => {
-            control.values[field.name] = value;
+            type(field, value);
           }}
           onSubmit={(value) => {
-            control.values[field.name] = value;
+            type(field, value);
             void start();
           }}
         />
@@ -454,6 +483,7 @@ function StartForm({ machine, ...part }: PartProps & { machine: MachineSummary }
           onPress={() => {
             control.screen = { kind: "list" };
             control.values = {};
+            control.branch = "";
             control.refusal = undefined;
             redraw();
           }}

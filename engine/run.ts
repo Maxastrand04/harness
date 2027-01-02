@@ -12,6 +12,7 @@ import { NoHaltedRunError } from "./errors/no-halted-run.ts";
 import { NoPausedRunError } from "./errors/no-paused-run.ts";
 import { NoUnfinishedRunError } from "./errors/no-unfinished-run.ts";
 import { OwnerGoneError } from "./errors/owner-gone.ts";
+import { RunFolderMissingError } from "./errors/run-folder-missing.ts";
 import { RunInProgressError } from "./errors/run-in-progress.ts";
 import { RunOwnedElsewhereError } from "./errors/run-owned-elsewhere.ts";
 import { UnknownAgentHookError } from "./errors/unknown-agent-hook.ts";
@@ -224,6 +225,7 @@ export class Engine {
       const run = await this.host.loadSnapshot(request.id);
       if (run?.status !== "halted" || run.session === undefined) throw new NoHaltedRunError(request.id);
       await this.requireOwnership(run);
+      await this.requireFolder(run);
       const runners = await request.loadRunners(run.machine.name, run.folder.path);
       requireRunners(run.machine, runners);
       requireVersionControls(run.machine, this.versionControls);
@@ -265,6 +267,7 @@ export class Engine {
       const run = await this.host.loadSnapshot(request.id);
       if (run?.status !== "paused" || run.problem === undefined) throw new NoPausedRunError(request.id);
       await this.requireOwnership(run);
+      await this.requireFolder(run);
       const runners = await request.loadRunners(run.machine.name, run.folder.path);
       requireRunners(run.machine, runners);
       requireVersionControls(run.machine, this.versionControls);
@@ -382,6 +385,11 @@ export class Engine {
     if (ownership === "gone") throw new OwnerGoneError(run.id);
   }
 
+  /** Check that the folder `run` works in is still there, or throw the error that names it. */
+  private async requireFolder({ id, folder }: RunSnapshot): Promise<void> {
+    if (!(await this.host.folderExists(folder.path))) throw new RunFolderMissingError(id, folder.path);
+  }
+
   /** Who owns `run` as this session sees it. */
   private async ownershipOf(run: RunSnapshot, me: RunOwner | undefined): Promise<Ownership> {
     if (me !== undefined && sameOwner(run.owner, me)) return "this-session";
@@ -395,6 +403,7 @@ export class Engine {
 
     let runners: RunnerTable;
     try {
+      await this.requireFolder(run);
       runners = await request.loadRunners(run.machine.name, run.folder.path);
       requireRunners(run.machine, runners);
       requireVersionControls(run.machine, this.versionControls);
@@ -432,9 +441,9 @@ export class Engine {
   }
 
   /** What the run is driven through from here on, with a live run of its own. */
-  private wiringFor({ machine, inputs }: RunSnapshot, runners: RunnerTable, prior: RunProblem | undefined): Wiring {
+  private wiringFor({ machine, inputs, folder }: RunSnapshot, runners: RunnerTable, prior: RunProblem | undefined): Wiring {
     const live = new LiveRun();
-    const host = live.viewOf(this.host, inputEnvironment(machine, inputs));
+    const host = live.viewOf(this.host, inputEnvironment(machine, inputs), folder.path);
     return { host, runners, versionControls: this.versionControls, live, prior };
   }
 

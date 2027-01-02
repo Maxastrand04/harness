@@ -104,7 +104,7 @@ export interface LoadConfigOptions {
 export async function loadConfig(options: LoadConfigOptions): Promise<LoadResult> {
   const { machine: machineName, repoRoot, host, runners, versionControls } = options;
   const globalPath = await globalConfigPath(host);
-  const repoPath = `${withoutTrailingSlash(repoRoot)}/.harness/config.json`;
+  const repoPath = repoConfigPath(repoRoot);
 
   const globalFile = await readJson(host, globalPath, "required");
   const repoFile = await readJson(host, repoPath, "optional");
@@ -225,7 +225,15 @@ export type WorktreesResult =
  * @returns Whether worktrees are on, or the problems found reading the file.
  */
 export async function readWorktrees(host: Host, projectFolder: string): Promise<WorktreesResult> {
-  throw new Error("Not implemented");
+  const path = repoConfigPath(projectFolder);
+  const file = await readJson(host, path, "optional");
+  const problems = [...file.problems, ...schemaProblems(path, file.value, checkRepo)];
+  if (problems.length > 0) return { ok: false, problems };
+  return { ok: true, worktrees: (file.value as RepoConfig | undefined)?.worktrees ?? false };
+}
+
+function repoConfigPath(repoRoot: string): string {
+  return `${withoutTrailingSlash(repoRoot)}/.harness/config.json`;
 }
 
 // ---------------------------------------------------------------------------

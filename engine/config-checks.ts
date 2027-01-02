@@ -255,6 +255,6 @@ export const checkGlobal: Check = object({
 
 /** Checks a value against `repo-config.schema.json`, by hand (ADR-0017). */
 export const checkRepo: Check = object({
-  props: { $schema: anyText, validators: object({ extra: validator }) },
+  props: { $schema: anyText, validators: object({ extra: validator }), worktrees: trueOrFalse },
   extra: false,
 });

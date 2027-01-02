@@ -28,7 +28,7 @@ export function runSection(
   const moment: Moment = { now, ownerGone: ownership === "gone" };
 
   return {
-    above: undefined,
+    above: run.folder.worktree,
     title: run.machine.name,
     note: `${done} of ${names.length} done`,
     rows: names.flatMap((name) => [stationRow(run, name, moment), ...childRows(run, name, moment)]),
