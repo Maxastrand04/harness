@@ -90,7 +90,7 @@ export const register: Register = (on) => {
       const { run, answer } = e as unknown as { run: string; answer: string };
       await started.answer(run, answer);
       control.reset();
-      return { ok: true };
+      return `Answered run ${run}`;
     }),
   );
 
@@ -99,7 +99,7 @@ export const register: Register = (on) => {
       const { run, startOver = false } = e as unknown as { run: string; startOver?: boolean };
       await started.retry(run, startOver);
       control.reset();
-      return { ok: true };
+      return `Retried run ${run}`;
     }),
   );
 
@@ -108,7 +108,7 @@ export const register: Register = (on) => {
       const { run } = e as unknown as { run: string };
       await started.end(run);
       control.reset();
-      return { ok: true };
+      return `Ended run ${run}`;
     }),
   );
 
