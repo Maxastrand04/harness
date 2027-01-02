@@ -320,13 +320,12 @@ export class Engine {
    */
   async end(id: string): Promise<void> {
     return this.inTurn(async () => {
+      const working = this.working.get(id);
+      await working?.stop();
       const run = await this.host.loadSnapshot(id);
       if (run === undefined || run.status === "ended") throw new NoUnfinishedRunError(id);
-      await this.requireOwnership(run);
-      await this.working.get(id)?.stop();
-      const latest = await this.host.loadSnapshot(id);
-      if (latest === undefined || latest.status === "ended") throw new NoUnfinishedRunError(id);
-      await record(stoppedSnapshot(latest), this.host);
+      if (working === undefined) await this.requireOwnership(run);
+      await record(stoppedSnapshot(run), this.host);
     });
   }
 
