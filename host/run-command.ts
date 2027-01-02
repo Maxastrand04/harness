@@ -24,16 +24,16 @@ export function parseRunCommand(typed: string): RunRequest {
   const inputs: Record<string, string> = {};
   let branch: string | undefined;
   const rest = words[Symbol.iterator]();
-  for (const pair of rest) {
-    if (pair === BRANCH_FLAG) {
+  for (const word of rest) {
+    if (word === BRANCH_FLAG) {
       const name = withoutQuotes(rest.next().value ?? "");
-      if (name === "") throw new RunCommandError(pair, "Expected a branch name");
-      if (branch !== undefined) throw new RunCommandError(`${pair} ${name}`, "Duplicate branch");
+      if (name === "") throw new RunCommandError(word, "Expected a branch name");
+      if (branch !== undefined) throw new RunCommandError(`${word} ${name}`, "Duplicate branch");
       branch = name;
       continue;
     }
-    const [, name = "", value = ""] = (PAIR.exec(pair) ?? []).map(withoutQuotes);
-    if (name === "") throw new RunCommandError(pair, "Expected input=value");
+    const [, name = "", value = ""] = (PAIR.exec(word) ?? []).map(withoutQuotes);
+    if (name === "") throw new RunCommandError(word, "Expected input=value");
     if (Object.hasOwn(inputs, name)) throw new RunCommandError(name, "Duplicate input");
     inputs[name] = value;
   }

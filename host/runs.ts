@@ -16,7 +16,7 @@ import type { Host } from "./host.ts";
 export interface RunRequest {
   /** The state machine's name in the config. */
   readonly machine: string;
-  /** The branch the run works on, or `undefined` when none was named. */
+  /** The branch the run works on. `undefined` or empty when none was named. */
   readonly branch: string | undefined;
   /** The run's inputs, keyed by input name. */
   readonly inputs: Readonly<Record<string, string>>;
@@ -50,15 +50,14 @@ export class Runs {
   /**
    * Start a run, in a worktree on the named branch when the project's repo
    * config turns worktrees on, and in the project folder when it does not
-   * (ADR-0039). Leaves the run's stations working in the background. If the run
-   * later breaks because its snapshot can't be saved, the main agent gets a
-   * message saying so.
+   * (ADR-0039). Leaves its stations working in the background, and tells the
+   * main agent if its snapshot can't be saved later.
    *
    * @param request The state machine, the branch and the inputs.
    * @returns The new run's id, while its first station works.
    * @throws {WorktreesOffError} A branch is named while worktrees are off.
    * @throws {MissingBranchError} No branch is named while worktrees are on.
-   * @throws {NoRepoError} Worktrees are on and the project folder is in no git repo.
+   * @throws {NoRepoError} Worktrees are on and the project folder is in no repo.
    * @throws {UnknownBranchError} The branch exists neither locally nor on the remote.
    * @throws {BranchInUseError} The branch is checked out in a folder the harness did not make.
    * @throws {WorktreeFailedError} The worktree could not be made.
@@ -79,12 +78,18 @@ export class Runs {
       return this.startIn({ path: this.projectFolder, worktree: undefined }, machine, inputs);
     }
     if (named === undefined) throw new MissingBranchError();
+    return this.startOnBranch(named, machine, inputs);
+  }
 
-    const worktree = await openWorktree(this.host, this.projectFolder, named);
+  /**
+   * Start a run in the branch's worktree, and take a new worktree back when the
+   * start is refused. The caller gets that refusal, also when taking it back fails.
+   */
+  private async startOnBranch(branch: string, machine: string, inputs: RunRequest["inputs"]): Promise<string> {
+    const worktree = await openWorktree(this.host, this.projectFolder, branch);
     try {
       return await this.startIn({ path: worktree.folder, worktree: worktree.name }, machine, inputs);
     } catch (error) {
-      // The start's own refusal is what the user has to hear, even when the worktree can't be taken back.
       await worktree.undo().catch(() => {});
       throw error;
     }

@@ -225,10 +225,7 @@ export class Engine {
       const run = await this.host.loadSnapshot(request.id);
       if (run?.status !== "halted" || run.session === undefined) throw new NoHaltedRunError(request.id);
       await this.requireOwnership(run);
-      await this.requireFolder(run);
-      const runners = await request.loadRunners(run.machine.name, run.folder.path);
-      requireRunners(run.machine, runners);
-      requireVersionControls(run.machine, this.versionControls);
+      const runners = await this.runnersToCarryOn(run, request.loadRunners);
 
       if (run.haltedOn.length === 0) {
         const visit: Visit = {
@@ -267,10 +264,7 @@ export class Engine {
       const run = await this.host.loadSnapshot(request.id);
       if (run?.status !== "paused" || run.problem === undefined) throw new NoPausedRunError(request.id);
       await this.requireOwnership(run);
-      await this.requireFolder(run);
-      const runners = await request.loadRunners(run.machine.name, run.folder.path);
-      requireRunners(run.machine, runners);
-      requireVersionControls(run.machine, this.versionControls);
+      const runners = await this.runnersToCarryOn(run, request.loadRunners);
 
       const wiring = this.wiringFor(run, runners, run.problem);
       const retried = retriedSnapshot(run, run.problem, request.startOver);
@@ -283,8 +277,8 @@ export class Engine {
   /**
    * Take over the folder's run when its owner is gone, and carry it on when it
    * was cut off in the middle of a station. Pauses it when its folder no longer
-   * exists. Call it once, when the host starts.
-   * Saves and sends progress at every transition (ADR-0008, ADR-0038).
+   * exists. Call it once, when the host starts. Saves and sends progress at every
+   * transition (ADR-0008, ADR-0038).
    *
    * @param request How to build the runner table.
    * @returns The run's id and a promise of where the run stops next, or `undefined` when there is nothing to carry on.
@@ -385,9 +379,13 @@ export class Engine {
     if (ownership === "gone") throw new OwnerGoneError(run.id);
   }
 
-  /** Check that the folder `run` works in is still there, or throw the error that names it. */
-  private async requireFolder({ id, folder }: RunSnapshot): Promise<void> {
+  /** Build the runner table a stored run carries on with, or throw the error that says why it can't carry on. */
+  private async runnersToCarryOn({ id, folder, machine }: RunSnapshot, loadRunners: LoadRunners): Promise<RunnerTable> {
     if (!(await this.host.folderExists(folder.path))) throw new RunFolderMissingError(id, folder.path);
+    const runners = await loadRunners(machine.name, folder.path);
+    requireRunners(machine, runners);
+    requireVersionControls(machine, this.versionControls);
+    return runners;
   }
 
   /** Who owns `run` as this session sees it. */
@@ -403,10 +401,7 @@ export class Engine {
 
     let runners: RunnerTable;
     try {
-      await this.requireFolder(run);
-      runners = await request.loadRunners(run.machine.name, run.folder.path);
-      requireRunners(run.machine, runners);
-      requireVersionControls(run.machine, this.versionControls);
+      runners = await this.runnersToCarryOn(run, request.loadRunners);
     } catch (error) {
       const paused = withPartState(run, (part) => part === unfinished, "paused");
       return this.pauseRecovery(paused, { ...step, printed: messageOf(error) });

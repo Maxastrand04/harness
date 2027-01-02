@@ -14,7 +14,7 @@
     "worktrees": {
       "type": "boolean",
       "default": false,
-      "description": "Whether every run in this project works in a git worktree of its own, on the branch its start names (ADR-0039)."
+      "description": "Whether every run in this project works in a worktree of its own, on the branch its start names (ADR-0039)."
     }
   }
 }

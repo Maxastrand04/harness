@@ -120,8 +120,8 @@ export interface Host {
   homeFolder(): Promise<string>;
 
   /**
-   * Check whether a folder exists. The engine calls it before it carries a run
-   * on in the run's own folder, which the user may have deleted.
+   * Check whether a folder exists. Called before a run carries on in its own
+   * folder and before a worktree is used again, since the user may have deleted it.
    *
    * @param path The folder's absolute path.
    * @returns `true` when a folder is there, and `false` when nothing or a file is.

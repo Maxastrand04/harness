@@ -159,12 +159,45 @@ export class PaneControl {
    * @returns Nothing.
    */
   reset(): void {
-    this.screen = { kind: "idle" };
+    this.move({ kind: "idle" });
+    this.answer = "";
+    this.focused = undefined;
+  }
+
+  /**
+   * Go to another screen with an empty start form and no refusal. Call it when
+   * the user opens a state machine's form or leaves it.
+   *
+   * @param screen The screen to go to.
+   * @returns Nothing.
+   */
+  move(screen: Screen): void {
+    this.screen = screen;
     this.values = {};
     this.branch = "";
-    this.answer = "";
     this.refusal = undefined;
-    this.focused = undefined;
+  }
+
+  /**
+   * Give what the user has typed in a start form field. Call it at every drawing.
+   *
+   * @param field The field.
+   * @returns The text, empty when nothing is typed.
+   */
+  typedIn({ kind, name }: FormField): string {
+    return kind === "branch" ? this.branch : (this.values[name] ?? "");
+  }
+
+  /**
+   * Remember what the user typed in a start form field. Call it at every change.
+   *
+   * @param field The field.
+   * @param text Everything in the field now.
+   * @returns Nothing.
+   */
+  type({ kind, name }: FormField, text: string): void {
+    if (kind === "branch") this.branch = text;
+    else this.values[name] = text;
   }
 }
 
@@ -242,9 +275,7 @@ export async function drawPane(
 
   const listed = await control.runs?.machines();
   const picked = pickedMachine(listed, control.screen);
-  const setting = picked === undefined ? undefined : await control.runs?.worktrees();
-  // A repo config that can't be read shows no branch field, and the start says what is wrong with it.
-  const worktrees = setting?.ok === true && setting.worktrees;
+  const worktrees = picked !== undefined && (await asksForBranch(control.runs));
   if (picked !== undefined) control.showing(`form:${picked.name}`, firstOfForm(picked, worktrees));
   else control.showing("list", firstOfList(listed));
   return (
@@ -352,6 +383,12 @@ function pickedMachine(listed: ListResult | undefined, screen: Screen): MachineS
   return listed.machines.find(({ name }) => name === screen.machine);
 }
 
+/** Whether the start form has a branch field. It has none when the repo config can't be read, which the start then reports. */
+async function asksForBranch(runs: Runs | undefined): Promise<boolean> {
+  const setting = await runs?.worktrees();
+  return setting?.ok === true && setting.worktrees;
+}
+
 /** The key of a start form's first control. */
 function firstOfForm(machine: MachineSummary, worktrees: boolean): string {
   const [field] = formFields(machine, worktrees);
@@ -415,10 +452,7 @@ function MachineList({
           key={`machine:${choice.name}`}
           autoFocus={index === 0 ? true : undefined}
           onPress={() => {
-            control.screen = { kind: "form", machine: choice.name };
-            control.values = {};
-            control.branch = "";
-            control.refusal = undefined;
+            control.move({ kind: "form", machine: choice.name });
             redraw();
           }}
         >
@@ -439,15 +473,9 @@ function StartForm({
   const { elements, control, redraw } = part;
   const { Box, Text, Button, Input } = elements;
   const fields = formFields(machine, worktrees);
-  const typed = ({ kind, name }: FormField): string => (kind === "branch" ? control.branch : (control.values[name] ?? ""));
-  const type = ({ kind, name }: FormField, value: string): void => {
-    if (kind === "branch") control.branch = value;
-    else control.values[name] = value;
-  };
-  // An empty branch counts as none, which the start checks against the setting.
   const start = (): Promise<void> =>
     attempt(part, () =>
-      control.runs?.start({ machine: machine.name, branch: control.branch || undefined, inputs: filled(control.values) }),
+      control.runs?.start({ machine: machine.name, branch: control.branch, inputs: filled(control.values) }),
     );
   return (
     <Box flexDirection="column">
@@ -457,12 +485,12 @@ function StartForm({
           key={keyOf(field)}
           label={field.label}
           autoFocus={index === 0 ? true : undefined}
-          value={typed(field)}
+          value={control.typedIn(field)}
           onInput={(value) => {
-            type(field, value);
+            control.type(field, value);
           }}
           onSubmit={(value) => {
-            type(field, value);
+            control.type(field, value);
             void start();
           }}
         />
@@ -481,10 +509,7 @@ function StartForm({
           label={PANE_LABELS.back}
           hotkey={hotkeyOf(control, "pane.back")}
           onPress={() => {
-            control.screen = { kind: "list" };
-            control.values = {};
-            control.branch = "";
-            control.refusal = undefined;
+            control.move({ kind: "list" });
             redraw();
           }}
         />
