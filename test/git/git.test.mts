@@ -5,7 +5,7 @@ import { existsSync } from "node:fs";
 import { chmod, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 
-import type { Host } from "../../host/host.ts";
+import type { Host, HostProcess } from "../../host/host.ts";
 import { BranchInUseError } from "../../vc/errors/branch-in-use.ts";
 import { NoRepoError } from "../../vc/errors/no-repo.ts";
 import { UnknownBranchError } from "../../vc/errors/unknown-branch.ts";
@@ -252,7 +252,51 @@ describe("refusing a worktree", { concurrency: true }, () => {
     await assert.rejects(it.open("login"), WorktreeFailedError);
     assert.equal(existsSync(it.worktree("login")), false);
   });
+
+  test("without removing one that another start made first", async (t) => {
+    /** Two sessions can start on one branch at the same moment, and the winner's run works there. */
+    const it = await bench(t);
+    await it.git(it.project, "branch", "login");
+    const late = beforeAdding(it, () => it.open("login"));
+    await assert.rejects(openWorktree(late, it.project, "login"), WorktreeFailedError);
+    assert.equal(existsSync(it.worktree("login")), true);
+  });
+
+  test("while another start is still making it", async (t) => {
+    /** Its files may be missing, and it goes away again if that start fails. */
+    const it = await bench(t);
+    await it.git(it.project, "branch", "login");
+    const hook = join(it.project, ".git", "hooks", "post-checkout");
+    await it.write(hook, '#!/bin/sh\ntouch "$HOME/making"\nwhile [ ! -e "$HOME/go" ]; do sleep 0.02; done\n');
+    await chmod(hook, 0o755);
+    const first = it.open("login");
+    while (!existsSync(join(it.home, "making"))) await new Promise((resolve) => setTimeout(resolve, 10));
+    const second = await it.open("login").catch((error: unknown) => error);
+    await it.write(join(it.home, "go"), "");
+    await first;
+    assert.ok(second instanceof WorktreeFailedError);
+  });
 });
+
+/** The bench's host, but something else happens right before git is asked to add a worktree. */
+function beforeAdding(it: Bench, happen: () => Promise<unknown>): Host {
+  return {
+    homeFolder: () => it.host.homeFolder(),
+    folderExists: (path: string) => it.host.folderExists(path),
+    startProcess: (command, args, environment, folder) => {
+      const start = (): HostProcess => it.host.startProcess(command, args, environment, folder);
+      if (args[0] !== "worktree" || args[1] !== "add") return start();
+      const started = happen().then(start);
+      return {
+        output: (async function* () {
+          yield* (await started).output;
+        })(),
+        exited: started.then(({ exited }) => exited),
+        stop() {},
+      };
+    },
+  } as Pick<Host, "homeFolder" | "folderExists" | "startProcess"> as Host;
+}
 
 describe("undoing an opened worktree", { concurrency: true }, () => {
   test("removes one that was made for it", async (t) => {

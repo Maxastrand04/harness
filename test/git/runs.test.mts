@@ -202,6 +202,22 @@ describe("a refused start on a branch", { concurrency: true }, () => {
     assert.equal(existsSync(join(b.it.worktree("login"), "station-output")), true);
   });
 
+  test("leaves the worktree it made when another start's run works there", async (t) => {
+    /** Another session can find the new worktree and start its run first. */
+    const b = await runBench(t);
+    await b.replies("halt");
+    const { host, project } = b.it;
+    const other = new Runs(host, project, async () => {});
+    const thisOwner = host.thisOwner.bind(host);
+    host.thisOwner = async () => {
+      host.thisOwner = thisOwner;
+      await host.untilStopped(() => other.start({ machine: "quick", branch: "login", inputs: {} }));
+      return thisOwner();
+    };
+    await assert.rejects(b.start(), RunInProgressError);
+    assert.equal(existsSync(join(b.it.worktree("login"), "station-output")), true);
+  });
+
   test("says when the project folder has no git", async (t) => {
     /** With worktrees on, no run can start there. */
     const b = await runBench(t);

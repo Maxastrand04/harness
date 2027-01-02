@@ -29,7 +29,7 @@ export async function finish(process: HostProcess): Promise<FinishedProcess> {
 }
 
 /**
- * Run a shell command from a config file in the project root and wait for it to
+ * Run a shell command from a config file in the run's folder and wait for it to
  * end. Call it for a command the user wrote, such as a validator's.
  *
  * @param command The shell command, passed to the shell unchanged.

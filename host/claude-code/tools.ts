@@ -27,7 +27,7 @@ export const START_TOOL: ToolSpec = {
       branch: {
         type: "string",
         description:
-          "The existing git branch the run works on, in a worktree of its own. Required when the project's .harness/config.json sets worktrees to true, and refused otherwise. Use the branch the user or your instructions named, and never make one up.",
+          "The existing branch the run works on, in a folder of its own. Required when the project's .harness/config.json sets worktrees to true, and refused otherwise. Use the branch the user or your instructions named, and never make one up.",
       },
       inputs: {
         type: "object",

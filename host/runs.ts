@@ -7,6 +7,7 @@ import type { RunFolder, RunSnapshot } from "../engine/snapshot.ts";
 import type { RunnerTable } from "../runner/runner.ts";
 import { runnerTable } from "../runner/table.ts";
 import { VERSION_CONTROLS, openWorktree } from "../vc/table.ts";
+import type { Worktree } from "../vc/vc.ts";
 import { ConfigProblemsError } from "./errors/config-problems.ts";
 import { MissingBranchError } from "./errors/missing-branch.ts";
 import { WorktreesOffError } from "./errors/worktrees-off.ts";
@@ -83,16 +84,22 @@ export class Runs {
 
   /**
    * Start a run in the branch's worktree, and take a new worktree back when the
-   * start is refused. The caller gets that refusal, also when taking it back fails.
+   * start is refused, unless another start's run works there by then. The caller
+   * gets that refusal, also when taking it back fails.
    */
   private async startOnBranch(branch: string, machine: string, inputs: RunRequest["inputs"]): Promise<string> {
     const worktree = await openWorktree(this.host, this.projectFolder, branch);
     try {
       return await this.startIn({ path: worktree.folder, worktree: worktree.name }, machine, inputs);
     } catch (error) {
-      await worktree.undo().catch(() => {});
+      await this.takeBack(worktree).catch(() => {});
       throw error;
     }
+  }
+
+  private async takeBack(worktree: Worktree): Promise<void> {
+    const unfinished = await this.host.loadUnfinished();
+    if (unfinished?.folder.path !== worktree.folder) await worktree.undo();
   }
 
   /** Start a run in a folder, on the config as that folder has it. */

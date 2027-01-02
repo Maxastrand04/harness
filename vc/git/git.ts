@@ -10,6 +10,9 @@ import type { Worktree } from "../vc.ts";
 /** What `git ls-remote --exit-code` exits with when the remote has no such branch. */
 const NOT_ON_REMOTE = 2;
 
+/** How the note starts that a worktree is locked with while a start makes it. An id of that start follows. */
+const BEING_MADE = "harness is making this worktree";
+
 /**
  * Get the git worktree for a branch, making it under `~/.harness/worktrees/`
  * when there is none yet. Call it at every start in a project with worktrees on.
@@ -23,7 +26,7 @@ const NOT_ON_REMOTE = 2;
  * @throws {NoRepoError} The project folder is in no git repo.
  * @throws {UnknownBranchError} The branch exists neither locally nor on the remote.
  * @throws {BranchInUseError} The branch is checked out in a folder the harness did not make.
- * @throws {WorktreeFailedError} Git could not fetch the branch or make the worktree.
+ * @throws {WorktreeFailedError} Git could not fetch the branch or make the worktree, or another start is still making it.
  */
 export async function openGitWorktree(host: Host, projectFolder: string, branch: string): Promise<Worktree> {
   const git: Git = (...args) => finish(host.startProcess("git", args, {}, projectFolder));
@@ -38,11 +41,14 @@ export async function openGitWorktree(host: Host, projectFolder: string, branch:
 
   await requireLocalBranch(git, branch);
 
-  const held = folderHolding(branch, worktrees);
+  const held = worktreeOn(branch, worktrees);
   if (held !== undefined) {
-    if (!isHarnessFolder(held, place)) throw new BranchInUseError(branch, held);
-    if (await host.folderExists(held)) return { folder, name: branch, undo: async () => {} };
-    await remove(git, branch, held);
+    if (!isHarnessFolder(held.folder, place)) throw new BranchInUseError(branch, held.folder);
+    if (await host.folderExists(held.folder)) {
+      if (held.locked?.startsWith(BEING_MADE)) throw new WorktreeFailedError(branch, stillBeingMade(held.folder));
+      return { folder, name: branch, undo: async () => {} };
+    }
+    await remove(git, branch, held.folder);
   }
 
   await add(git, branch, folder);
@@ -62,9 +68,14 @@ function repoName([main]: readonly ListedWorktree[], projectFolder: string): str
   return (main?.folder ?? projectFolder).split("/").pop()?.replace(/\.git$/, "") ?? "";
 }
 
-/** The folder a branch is checked out in, or `undefined` when none has it. */
-function folderHolding(branch: string, worktrees: readonly ListedWorktree[]): string | undefined {
-  return worktrees.find((worktree) => worktree.branch === branch)?.folder;
+/** The worktree a branch is checked out in, or `undefined` when none has it. */
+function worktreeOn(branch: string, worktrees: readonly ListedWorktree[]): ListedWorktree | undefined {
+  return worktrees.find((worktree) => worktree.branch === branch);
+}
+
+/** What the user reads when another start has not finished the worktree, or died before it could. */
+function stillBeingMade(folder: string): string {
+  return `another start is still making it. If none is, run: git worktree unlock "${folder}"`;
 }
 
 /**
@@ -89,13 +100,19 @@ async function requireLocalBranch(git: Git, branch: string): Promise<void> {
   if (!isLocal) await fetchBranch(git, branch);
 }
 
-/** Make the worktree. Takes away what git leaves behind when it fails, such as after a failing checkout hook. */
+/**
+ * Make the worktree. Takes away what git leaves behind when it fails, such as
+ * after a failing checkout hook. The lock's note tells this start's worktree
+ * from one another start made at the same moment, which has to stay.
+ */
 async function add(git: Git, branch: string, folder: string): Promise<void> {
-  const added = await git("worktree", "add", folder, branch);
-  if (added.exitCode === 0) return;
-  const left = folderHolding(branch, parseWorktrees((await listWorktrees(git)).text));
-  if (left !== undefined) await remove(git, branch, left);
-  throw new WorktreeFailedError(branch, added.text);
+  const note = `${BEING_MADE}, start ${crypto.randomUUID()}`;
+  const added = await git("worktree", "add", "--lock", "--reason", note, folder, branch);
+  const made = added.exitCode === 0 ? await git("worktree", "unlock", folder) : added;
+  if (made.exitCode === 0) return;
+  const left = worktreeOn(branch, parseWorktrees((await listWorktrees(git)).text));
+  if (left?.locked === note) await remove(git, branch, left.folder);
+  throw new WorktreeFailedError(branch, made.text);
 }
 
 /** One folder git has a checkout in. */
@@ -103,6 +120,8 @@ interface ListedWorktree {
   readonly folder: string;
   /** The branch checked out there, or `undefined` when it is on none. */
   readonly branch: string | undefined;
+  /** The note it is locked with, or `undefined` when it has none. */
+  readonly locked: string | undefined;
 }
 
 /** Read what `git worktree list --porcelain` prints: a block of lines per worktree, with an empty line between. */
@@ -112,7 +131,8 @@ function parseWorktrees(printed: string): ListedWorktree[] {
     const valueOf = (key: string): string | undefined =>
       lines.find((line) => line.startsWith(`${key} `))?.slice(key.length + 1);
     const folder = valueOf("worktree");
-    return folder === undefined ? [] : [{ folder, branch: valueOf("branch")?.replace(/^refs\/heads\//, "") }];
+    const branch = valueOf("branch")?.replace(/^refs\/heads\//, "");
+    return folder === undefined ? [] : [{ folder, branch, locked: valueOf("locked") }];
   });
 }
 
@@ -137,8 +157,11 @@ async function fetchBranch(git: Git, branch: string): Promise<void> {
   throw new UnknownBranchError(branch);
 }
 
-/** Take a worktree away, with whatever is in it, also when the user deleted its folder by hand. The branch stays. */
+/**
+ * Take a worktree away, with whatever is in it, also when the user deleted its
+ * folder by hand. The branch stays. The second `--force` is for a locked one.
+ */
 async function remove(git: Git, branch: string, folder: string): Promise<void> {
-  const removed = await git("worktree", "remove", "--force", folder);
+  const removed = await git("worktree", "remove", "--force", "--force", folder);
   if (removed.exitCode !== 0) throw new WorktreeFailedError(branch, removed.text);
 }
