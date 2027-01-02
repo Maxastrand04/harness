@@ -36,6 +36,8 @@ interface World {
   refusesPanes: boolean;
   /** The text of the global config file, or `undefined` when there is no such file. */
   config: string | undefined;
+  /** How many times the mod read the global config file. */
+  configReads: number;
 }
 
 interface Report {
@@ -115,6 +117,7 @@ function world(on: On, env: Record<string, string> = { HOME: "/home/user" }): Wo
     scripts: [],
     refusesPanes: false,
     config: CONFIGURED,
+    configReads: 0,
   };
   mock.env(on, env);
   answerRunPs(on, it.processes);
@@ -132,7 +135,13 @@ function world(on: On, env: Record<string, string> = { HOME: "/home/user" }): Wo
     return { value: { isPlaced: true } };
   });
 
-  on("fs.read", (_, e) => (e.path === CONFIG && it.config !== undefined ? { value: it.config } : { deny: "ENOENT" }));
+  on("fs.read", (_, e) => {
+    if (e.path === CONFIG && it.config !== undefined) {
+      it.configReads += 1;
+      return { value: it.config };
+    }
+    return { deny: "ENOENT" };
+  });
   on("fs.exists", (_, e) => ({ value: e.path === CONFIG && it.config !== undefined }));
   on("fs.stat", (_, e) =>
     e.path === CONFIG && it.config !== undefined
@@ -1350,6 +1359,24 @@ describe("the pane while another session owns the run", () => {
     await settle($);
     expect(await pane.find({ key: "machine:quick" })).toBeDefined();
   });
+
+  test("stops redrawing once the other session's run has ended", async ($, on) => {
+    /** Stale session state from another session's running run must not keep the 1-second timer redrawing. */
+    const it = await besideOwner($, on, othersRun("running"));
+    const pane = await mountPane($);
+    put(
+      it.store,
+      `folder:${PROJECT}`,
+      othersRun("running", { status: "ended", outcome: "pass", stations: { build: "pass" } }),
+    );
+    await it.clock.advance(A_WHILE);
+    await settle($);
+    expect(await pane.find({ key: "machine:quick" })).toBeDefined();
+    const readsAfterEnd = it.configReads;
+    await it.clock.advance(A_WHILE);
+    await settle($);
+    expect(it.configReads).toBe(readsAfterEnd);
+  });
 });
 
 describe("the pane once the owner is gone", () => {
@@ -1408,5 +1435,27 @@ describe("the pane once the owner is gone", () => {
     );
     await press($, pane, "take-over");
     expect(await shown(pane)).toMatch(ANOTHER_OWNS);
+  });
+
+  test("does not leak a lost take-over refusal onto the machine list once that run ends", async ($, on) => {
+    /** A refusal from losing a take-over race must clear once the pane switches to the other-session view. */
+    const it = await ownerGoes($, on, othersRun("halted"));
+    const pane = await mountPane($);
+    it.processes.started.set(300, "Fri Jan  1 12:00:00 2027");
+    put(
+      it.store,
+      `folder:${PROJECT}`,
+      othersRun("halted", { owner: { processId: 300, startedAt: "Fri Jan  1 12:00:00 2027" } }),
+    );
+    await press($, pane, "take-over");
+    put(
+      it.store,
+      `folder:${PROJECT}`,
+      othersRun("halted", { status: "ended", outcome: "pass", stations: { build: "pass" } }),
+    );
+    await it.clock.advance(A_WHILE);
+    await settle($);
+    expect(await pane.find({ key: "machine:quick" })).toBeDefined();
+    expect(await shown(pane)).not.toMatch(ANOTHER_OWNS);
   });
 });

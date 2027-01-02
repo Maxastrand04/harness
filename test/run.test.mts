@@ -415,7 +415,7 @@ function answer(
   text: string,
   runners: RunnerTable,
 ): Promise<ActiveRun> {
-  return engine.answer({ id, answer: text, runners });
+  return engine.answer({ id, answer: text, loadRunners: async () => runners });
 }
 
 /** Give a halted run an answer and wait until it stops again. */
@@ -438,7 +438,7 @@ async function retryToStop(
   startOver = false,
   versionControls: VersionControlTable = hub(),
 ): Promise<RunEnd> {
-  const active = await new Engine(host, versionControls).retry({ id, startOver, runners });
+  const active = await new Engine(host, versionControls).retry({ id, startOver, loadRunners: async () => runners });
   return active.finished;
 }
 
@@ -2870,7 +2870,7 @@ describe("retrying a paused run", () => {
     /** A new engine that only has the stored run can still retry it. */
     const { host, runners, calls, id } = await pausedAtResume(pass());
     const restarted = new Engine(host, hub());
-    await (await restarted.retry({ id, startOver: false, runners })).finished;
+    await (await restarted.retry({ id, startOver: false, loadRunners: async () => runners })).finished;
     assert.equal(calls[2]?.prompt, "postgres");
   });
 });
@@ -2977,7 +2977,10 @@ describe("a retry or answer that is refused", () => {
   test("refuses to retry a run that does not exist", async () => {
     /** An unknown id names no paused run. */
     const { runners } = fakeRunners({ fake: [] });
-    await assert.rejects(new Engine(new FakeHost(), hub()).retry({ id: "ghost", startOver: false, runners }), NoPausedRunError);
+    await assert.rejects(
+      new Engine(new FakeHost(), hub()).retry({ id: "ghost", startOver: false, loadRunners: async () => runners }),
+      NoPausedRunError,
+    );
   });
 
   test("refuses to retry a halted run", async () => {
@@ -3001,8 +3004,8 @@ describe("a retry or answer that is refused", () => {
     const { host, runners, id } = await pausedAtStart(machine(ONE_STATION), pass(), pass());
     const engine = new Engine(host, hub());
     const both = await Promise.allSettled([
-      engine.retry({ id, startOver: false, runners }),
-      engine.retry({ id, startOver: false, runners }),
+      engine.retry({ id, startOver: false, loadRunners: async () => runners }),
+      engine.retry({ id, startOver: false, loadRunners: async () => runners }),
     ]);
     const refusals = both.flatMap((result) => (result.status === "rejected" ? [result.reason] : []));
     assert.deepEqual(
@@ -3020,7 +3023,10 @@ describe("a retry or answer that is refused", () => {
   test("refuses a retry when a station's runner is missing", async () => {
     /** The runner table is checked before the run moves. */
     const { host, id } = await pausedAtStart();
-    await assert.rejects(new Engine(host, hub()).retry({ id, startOver: false, runners: {} }), UnknownRunnerError);
+    await assert.rejects(
+      new Engine(host, hub()).retry({ id, startOver: false, loadRunners: async () => ({}) }),
+      UnknownRunnerError,
+    );
   });
 
   test("refuses a retry when a CI validator's module is missing", async () => {
@@ -3077,7 +3083,7 @@ function hookEnv(...outcomes: Outcome[]) {
     answer: async (text: string): Promise<RunEnd> => (await answer(engine, latest().id, text, runners)).finished,
     retry: async (startOver = false): Promise<RunEnd> => {
       assert.equal(latest().status, "paused");
-      return (await engine.retry({ id: latest().id, startOver, runners })).finished;
+      return (await engine.retry({ id: latest().id, startOver, loadRunners: async () => runners })).finished;
     },
     end: (): Promise<void> => engine.end(latest().id),
   };
@@ -4274,11 +4280,11 @@ class PartBench {
   }
 
   answer(text: string): Promise<RunEnd | undefined> {
-    return reach(this.engine.answer({ id: this.latest().id, answer: text, runners: this.runners }));
+    return reach(this.engine.answer({ id: this.latest().id, answer: text, loadRunners: async () => this.runners }));
   }
 
   retry(startOver = false): Promise<RunEnd | undefined> {
-    return reach(this.engine.retry({ id: this.latest().id, startOver, runners: this.runners }));
+    return reach(this.engine.retry({ id: this.latest().id, startOver, loadRunners: async () => this.runners }));
   }
 
   recover(loadRunners = async (): Promise<RunnerTable> => this.runners): Promise<RunEnd | undefined> {
@@ -5082,9 +5088,10 @@ const startIn = ({ engine, runners }: FolderSession) => engine.start({ machine: 
 const recoverIn = ({ engine, runners }: FolderSession) => engine.recover({ loadRunners: async () => runners });
 const takeOverIn = ({ engine, runners }: FolderSession, id: string) =>
   engine.takeOver({ id, loadRunners: async () => runners });
-const answerIn = ({ engine, runners }: FolderSession, id: string) => engine.answer({ id, answer: "yes", runners });
+const answerIn = ({ engine, runners }: FolderSession, id: string) =>
+  engine.answer({ id, answer: "yes", loadRunners: async () => runners });
 const retryIn = ({ engine, runners }: FolderSession, id: string) =>
-  engine.retry({ id, startOver: false, runners });
+  engine.retry({ id, startOver: false, loadRunners: async () => runners });
 
 async function runOwnedByA(step: OwnerStep) {
   const folder = new SharedFolder();
@@ -5411,5 +5418,39 @@ describe("looking up the folder's run", () => {
     const { folder } = await runOwnedByA("asks");
     folder.cannotTell = true;
     assert.equal((await folderSession(folder, SESSION_B).engine.folderRun())?.ownership, "another-session");
+  });
+
+  test("checks ownership before loading runners on answer", async () => {
+    const { folder, id } = await runOwnedByA("asks");
+    let loaded = false;
+    await assert.rejects(
+      folderSession(folder, SESSION_B).engine.answer({
+        id,
+        answer: "yes",
+        loadRunners: async () => {
+          loaded = true;
+          throw new Error("broken config");
+        },
+      }),
+      errorNaming(RunOwnedElsewhereError, id),
+    );
+    assert.equal(loaded, false);
+  });
+
+  test("checks ownership before loading runners on retry", async () => {
+    const { folder, id } = await runOwnedByA("breaks");
+    let loaded = false;
+    await assert.rejects(
+      folderSession(folder, SESSION_B).engine.retry({
+        id,
+        startOver: false,
+        loadRunners: async () => {
+          loaded = true;
+          throw new Error("broken config");
+        },
+      }),
+      errorNaming(RunOwnedElsewhereError, id),
+    );
+    assert.equal(loaded, false);
   });
 });

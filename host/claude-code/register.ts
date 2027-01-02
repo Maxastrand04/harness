@@ -140,6 +140,9 @@ async function startInPane(
   inputs: Readonly<Record<string, string>>,
   control: PaneControl,
 ): Promise<string> {
+  if (await isStationSession($)) {
+    throw new Error("A station's own agent session cannot start a run.");
+  }
   const id = await runs.start(machine, inputs);
   control.reset();
   await openPane($);

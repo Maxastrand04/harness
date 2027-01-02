@@ -79,8 +79,8 @@ export interface AnswerRequest {
   readonly id: string;
   /** The user's answer to the halted station's question. */
   readonly answer: string;
-  /** Every runner a station may name. */
-  readonly runners: RunnerTable;
+  /** Build the runner table for the run's state machine from the config as it is now (ADR-0027). */
+  readonly loadRunners: (machine: string) => Promise<RunnerTable>;
 }
 
 /** What `Engine.retry` needs to continue a paused run. */
@@ -93,8 +93,8 @@ export interface RetryRequest {
    * the user has agreed (ADR-0008).
    */
   readonly startOver: boolean;
-  /** Every runner a station may name. */
-  readonly runners: RunnerTable;
+  /** Build the runner table for the run's state machine from the config as it is now (ADR-0027). */
+  readonly loadRunners: (machine: string) => Promise<RunnerTable>;
 }
 
 /** What `Engine.recover` needs to carry on a run whose host died. */
@@ -216,7 +216,8 @@ export class Engine {
       const run = await this.host.loadSnapshot(request.id);
       if (run?.status !== "halted" || run.session === undefined) throw new NoHaltedRunError(request.id);
       await this.requireOwnership(run);
-      requireRunners(run.machine, request.runners);
+      const runners = await request.loadRunners(run.machine.name);
+      requireRunners(run.machine, runners);
       requireVersionControls(run.machine, this.versionControls);
 
       if (run.haltedOn.length === 0) {
@@ -225,10 +226,10 @@ export class Engine {
           station: run.current,
           resume: { session: run.session, message: request.answer },
         };
-        return this.launch(visit, request.runners);
+        return this.launch(visit, runners);
       }
 
-      const wiring = this.wiringFor(run, request.runners, undefined);
+      const wiring = this.wiringFor(run, runners, undefined);
       const answered = withFailedValidatorsAnswered(run, run.session, request.answer);
       await record(answered, wiring.host);
       return this.track(run.id, runFromExit(answered, 0, wiring), wiring.live);
@@ -255,10 +256,11 @@ export class Engine {
       const run = await this.host.loadSnapshot(request.id);
       if (run?.status !== "paused" || run.problem === undefined) throw new NoPausedRunError(request.id);
       await this.requireOwnership(run);
-      requireRunners(run.machine, request.runners);
+      const runners = await request.loadRunners(run.machine.name);
+      requireRunners(run.machine, runners);
       requireVersionControls(run.machine, this.versionControls);
 
-      const wiring = this.wiringFor(run, request.runners, run.problem);
+      const wiring = this.wiringFor(run, runners, run.problem);
       const retried = retriedSnapshot(run, run.problem, request.startOver);
       await record(retried, wiring.host);
       const ending = request.startOver ? runFromEnter(retried, 0, wiring) : repeatStep(retried, run.problem, wiring);

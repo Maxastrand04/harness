@@ -99,7 +99,7 @@ async function harnessPane($: EngineInterface) {
  */
 export function keepTimerTicking($: EngineInterface, control: PaneControl): void {
   $.clock.every(1_000, async () => {
-    if (hasRunningStation(await currentRun($)) || control.watchingOther) $.ui.invalidate("ui.render");
+    if (control.needsTick) $.ui.invalidate("ui.render");
   });
 }
 
@@ -131,8 +131,8 @@ export class PaneControl {
   readonly shownWarnings = new Set<string>();
   /** Whether a start, answer, retry, end or takeover request from the pane is currently in flight. */
   busy = false;
-  /** Whether the pane last showed a run that belongs to another session or whose owner is gone. */
-  watchingOther = false;
+  /** Whether the last drawn screen needs a 1-second redraw, for a running timer or another session's run. */
+  needsTick = false;
 
   /**
    * Note which screen is drawn. Claude Code gives a new screen's first control
@@ -186,11 +186,12 @@ export async function drawPane(
   const last = await currentRun($);
   const run = folder?.run ?? (control.runs === undefined || last?.status === "ended" ? last : undefined);
   const ownership = folder?.ownership ?? "this-session";
-  control.watchingOther = ownership !== "this-session";
+  control.needsTick = ownership !== "this-session" || hasRunningStation(run);
   const part: PartProps = { elements, control, redraw: () => void $.ui.invalidate("ui.render") };
   const progress = <Progress elements={elements} run={run} now={await $.clock.now()} ownership={ownership} />;
 
   if (run !== undefined && ownership === "another-session") {
+    control.refusal = undefined;
     control.showing("other-session", undefined);
     return progress;
   }

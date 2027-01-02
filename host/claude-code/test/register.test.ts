@@ -1649,6 +1649,17 @@ describe("the main agent's tools on a run this session does not own", () => {
       expect((await call($, tool, input)).text).toMatch(TAKE_OVER_FIRST);
     });
   }
+
+  for (const [tool, status, input] of [
+    ["answer", "halted", { run: "run-1", answer: "yes" }],
+    ["retry", "paused", { run: "run-1" }],
+  ] as const) {
+    test(`${tool} reports ownership even when the config file is broken`, async ($, on) => {
+      const it = await openBesideOwner($, on, othersRun(status));
+      it.files.set(CONFIG, "{");
+      expect((await call($, tool, input)).text).toMatch(ANOTHER_OWNS);
+    });
+  }
 });
 
 describe("the take_over tool", () => {
@@ -1680,5 +1691,26 @@ describe("the take_over tool", () => {
     await open($);
     await settle($);
     expect((await call($, "take_over", { run: "run-1" })).text).toMatch(/station's (own )?(agent|session)/i);
+  });
+
+  test("start tool is refused to a station's own agent", async ($, on) => {
+    /** A station's session must never start and own a nested run. */
+    const it = world(on);
+    it.variables["HARNESS_CHILD"] = "1";
+    await open($);
+    await settle($);
+    const reply = await call($, "start", { machine: "quick" });
+    expect(reply.failed).toBe(true);
+    expect(reply.text).toMatch(/station's (own )?(agent|session)/i);
+    expect(it.sessions).toHaveLength(0);
+  });
+
+  test("/run is refused to a station's own agent", async ($, on) => {
+    const it = world(on);
+    it.variables["HARNESS_CHILD"] = "1";
+    await open($);
+    await settle($);
+    expect(await type($, "quick")).toMatch(/station's (own )?(agent|session)/i);
+    expect(it.sessions).toHaveLength(0);
   });
 });
