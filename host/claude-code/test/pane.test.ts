@@ -2,6 +2,9 @@ import { describe, expect, mock, test } from "claude-code/testing";
 import type { Engine, MockClock } from "claude-code/testing";
 import type { EngineInterface, On, RenderInput } from "claude-code";
 import type { RunOwner, RunSnapshot, StationState } from "../../../engine/snapshot.ts";
+import { MissingFileError } from "../../errors/missing-file.ts";
+import type { Host } from "../../host.ts";
+import { Runs } from "../../runs.ts";
 import { PANE_ID, PaneControl, drawPane, focusPane, togglePane } from "../pane.tsx";
 import { ProcessTable, THIS_PROCESS, THIS_START, answerRunPs, spawnedPs } from "./process-table.ts";
 
@@ -1246,18 +1249,27 @@ describe("the control that has focus first", () => {
 // ---------------------------------------------------------------------------
 
 describe("the focused control on a new screen", () => {
-  const machine = (name: string, inputs: object) => ({ name, stations: ["build"], inputs });
-  const listed = { ok: true, machines: [machine("ticketed", { ticket: { required: true } }), machine("quick", {})] };
+  const machine = (inputs: object) => ({ start: "build", defaultVisitLimit: 3, inputs, stations: { build: {} } });
+  const config = JSON.stringify({
+    runners: { claude: {} },
+    stations: { build: { skill: "build-it", runner: "claude", model: "opus" } },
+    stateMachines: { ticketed: machine({ ticket: { required: true } }), quick: machine({}) },
+  });
 
   /** A pane in a folder whose latest run is the one given, if any. */
   function paneOn(run?: RunSnapshot) {
     const control = new PaneControl();
-    const unfinished = run === undefined || run.status === "ended" ? undefined : { run, ownership: "this-session" };
-    control.runs = {
-      machines: async () => listed,
-      worktrees: async () => ({ ok: true, worktrees: false }),
-      folderRun: async () => unfinished,
-    } as unknown as PaneControl["runs"];
+    const host = {
+      loadUnfinished: async () => (run?.status === "ended" ? undefined : run),
+      thisOwner: async () => THIS_SESSION,
+      environmentVariable: async () => undefined,
+      homeFolder: async () => "/home/user",
+      readTextFile: async (path: string) => {
+        if (path === CONFIG) return config;
+        throw new MissingFileError(path);
+      },
+    } as unknown as Host;
+    control.runs = new Runs(host, PROJECT, async () => {});
     const element = () => null;
     const $ = {
       ui: { resolve: () => ({ Box: element, Text: element, Button: element, Input: element }), invalidate: () => {} },
